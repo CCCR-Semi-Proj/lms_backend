@@ -1,0 +1,52 @@
+"""튜터가 의존하는 외부 기능의 인터페이스.
+
+AI-01에서는 fakes.py의 가짜를 끼운다. 진짜 검색(pgvector)과 모델(LiteLLM→Bedrock)은
+같은 인터페이스로 바꿔 끼운다. 그래프 코드는 바꾸지 않는다.
+"""
+
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Protocol, TypedDict
+
+
+class Chunk(TypedDict):
+    """검색 결과 청크 하나(DOCUMENT_CHUNKS 한 행에 해당). 체크포인터에 저장되므로 단순한 값만 쓴다."""
+
+    chunk_id: str  # "{doc_id}:{doc_version}:{chunk_no}". 모델이 인용할 때 쓰는 키
+    unit_id: str
+    doc_id: str
+    doc_version: int
+    chunk_no: int
+    title: str  # 문서 버전 제목
+    text: str
+    score: float
+
+
+def make_chunk_id(doc_id: str, doc_version: int, chunk_no: int) -> str:
+    return f"{doc_id}:{doc_version}:{chunk_no}"
+
+
+class Retriever(Protocol):
+    """단원 범위 안에서 질문과 관련된 청크를 찾는다.
+
+    unit_ids는 하네스(before_tool)가 고정한 값이다. 구현은 이 범위 밖의 청크를 돌려주면 안 된다.
+    """
+
+    def search(self, *, query: str, course_id: str, unit_ids: Sequence[str]) -> list[Chunk]: ...
+
+
+@dataclass(frozen=True)
+class LLMReply:
+    """모델 응답. cited_chunk_ids는 모델이 근거로 썼다고 밝힌 청크 ID이며 검증 전 값이다."""
+
+    answer: str
+    cited_chunk_ids: tuple[str, ...]
+    input_tokens: int | None
+    output_tokens: int | None
+    model: str | None = None
+
+
+class LLM(Protocol):
+    """근거 청크만으로 답하는 모델. 프롬프트 조립은 구현 쪽에서 한다."""
+
+    def generate(self, *, question: str, chunks: Sequence[Chunk], max_output_tokens: int) -> LLMReply: ...
