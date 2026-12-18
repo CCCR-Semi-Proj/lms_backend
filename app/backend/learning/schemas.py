@@ -1,3 +1,4 @@
+from datetime import datetime
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -38,3 +39,34 @@ class SectionDetail(BaseModel):
 
 class UnitDetail(UnitSummary):
     sections: list[SectionDetail]
+
+
+class UnitProgress(BaseModel):
+    unitId: str
+    title: str
+    sortOrder: int
+    progressRate: float
+    quizAccuracy: float | None
+    quizAttempts: int
+    completed: bool
+
+
+class CoachSuggestion(BaseModel):
+    id: str
+    unitId: str
+    title: str
+    detail: str
+
+
+class ProgressReport(BaseModel):
+    userId: str
+    courseId: str
+    overallProgress: float
+    completedUnits: int
+    totalUnits: int
+    quizAccuracy: float | None
+    studyStreakDays: int
+    units: list[UnitProgress]
+    weakUnitIds: list[str]
+    coach: list[CoachSuggestion]
+    updatedAt: datetime

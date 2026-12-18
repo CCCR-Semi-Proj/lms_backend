@@ -1,12 +1,13 @@
 from secrets import token_hex
 from typing import Annotated, NoReturn
 
-from fastapi import APIRouter, Depends, Path, Request
+from fastapi import APIRouter, Depends, Path, Query, Request
 
 from app.backend.auth.accounts import AuthDatabase, User
 from app.backend.auth.router import get_current_user
 from app.backend.errors import ApiError, ApiErrorBody, ApiRoute, get_request_id
-from app.backend.learning.schemas import Course, UnitDetail, UnitSummary
+from app.backend.learning.progress import build_progress
+from app.backend.learning.schemas import Course, ProgressReport, UnitDetail, UnitSummary
 
 router = APIRouter(
     tags=["learning"],
@@ -24,13 +25,13 @@ def require_learner(user: Annotated[User, Depends(get_current_user)]) -> User:
 Learner = Annotated[User, Depends(require_learner)]
 
 
-def reject_unenrolled(
+def audit_access_denied(
     db: AuthDatabase,
     learner: User,
     request: Request,
     target_type: str,
     target_id: str,
-) -> NoReturn:
+) -> None:
     db.execute(
         """
         INSERT INTO audit_logs (
@@ -46,6 +47,12 @@ def reject_unenrolled(
     )
     # Keep the audit entry when the 403 unwinds the database dependency.
     db.commit()
+
+
+def reject_unenrolled(
+    db: AuthDatabase, learner: User, request: Request, target_type: str, target_id: str,
+) -> NoReturn:
+    audit_access_denied(db, learner, request, target_type, target_id)
     raise ApiError(403, "NOT_ENROLLED", "이 과목에 수강 등록되어 있지 않습니다.")
 
 
@@ -191,3 +198,27 @@ def complete_section(
     result = UnitSummary.model_validate(summary)
     db.commit()
     return result
+
+
+@router.get("/learners/{userId}/progress", response_model=ProgressReport)
+def get_progress(
+    user_id: Annotated[str, Path(alias="userId")],
+    learner: Learner,
+    db: AuthDatabase,
+    request: Request,
+    course_id: Annotated[str | None, Query(alias="courseId")] = None,
+) -> ProgressReport:
+    if user_id not in ("me", learner.id):
+        audit_access_denied(db, learner, request, "progress", user_id)
+        raise ApiError(403, "FORBIDDEN_OWNER", "본인의 진도만 조회할 수 있습니다.")
+
+    if course_id is None:
+        if not learner.courseIds:
+            reject_unenrolled(db, learner, request, "progress", learner.id)
+        course_id = learner.courseIds[0]
+
+    rows = read_unit_summaries(db, learner.id, course_id)
+    if not rows:
+        reject_unenrolled(db, learner, request, "course", course_id)
+    summaries = [UnitSummary.model_validate(row) for row in rows if row["id"] is not None]
+    return build_progress(db, learner.id, course_id, summaries)

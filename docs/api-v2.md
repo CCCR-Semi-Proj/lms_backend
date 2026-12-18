@@ -266,6 +266,7 @@ ID는 문자열이며 프론트는 형식을 해석하지 않는다.
 **용도**: 내 진도 보고서(진도율, 단원 문제 정답률, 약점 단원, 학습 코치 제안). "진도 보기" 화면 전체 데이터다.
 
 `userId`는 본인 ID 또는 `me`. 다른 ID면 `403 FORBIDDEN_OWNER` + 감사 로그 `access.denied`.
+`courseId`를 생략하면 과목 ID순으로 첫 수강 과목을 조회한다. 미수강 과목을 지정하거나 수강 과목이 없으면 `403 NOT_ENROLLED`를 반환한다.
 
 ```json
 {
@@ -281,11 +282,13 @@ ID는 문자열이며 프론트는 형식을 해석하지 않는다.
 
 | 필드 (모두 계산) | 계산 |
 | --- | --- |
-| `overallProgress` | 완료 섹션 수 ÷ 전체 섹션 수 |
+| `overallProgress` | 완료 섹션 수 ÷ 전체 섹션 수. 섹션이 없으면 `0` |
+| `units[].progressRate` | 단원에서 완료한 섹션 수 ÷ 해당 단원의 섹션 수. 섹션이 없으면 `0` |
 | `quizAccuracy` | 내 QUIZ_ATTEMPTS의 `final_score ÷ max_score` 평균(객관식 1·0, 서술형 최종 점수 비율). 없으면 `null` |
 | `units[].quizAttempts` | 제출한 UNIT_QUIZ_SESSIONS 회차 수 |
 | `weakUnitIds` | `quizAccuracy < 0.7`인 단원 |
-| `studyStreakDays` | SECTION_COMPLETIONS·QUIZ_ATTEMPTS 날짜로 계산 (목은 고정값) |
+| `studyStreakDays` | 선택한 과목의 SECTION_COMPLETIONS·QUIZ_ATTEMPTS를 한국 시간 날짜로 집계한다. 오늘 기록이 없으면 어제부터 세며, 같은 날짜는 한 번만 센다 (목은 고정값) |
+| `coach` | 약점 단원 복습과 표시 순서상 첫 미완료 단원 학습을 제안한다 |
 
 ---
 
