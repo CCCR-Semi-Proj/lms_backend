@@ -87,7 +87,7 @@ MVP 기능의 DB 연결에는 `PGOPTIONS="-c search_path=lms_mvp,public"`을 지
 
 - `GET /api/v1/courses`는 내 수강 과목 목록을 반환합니다.
 - `GET /api/v1/courses/{courseId}/units`는 단원 목록과 내가 완료한 섹션을 반환합니다. 미수강 과목은 `403 NOT_ENROLLED`를 반환합니다.
-- `GET /api/v1/units/{unitId}`는 단원 요약과 각 섹션의 본문 및 원본 문서 버전 정보를 반환합니다.
+- `GET /api/v1/units/{unitId}`는 단원 요약과 각 섹션의 마크다운 본문을 반환합니다.
 
 ## 환경 분리
 

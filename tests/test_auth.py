@@ -172,13 +172,9 @@ def test_unit_list_and_detail_track_only_the_current_learners_completions(auth):
         """
         INSERT INTO units (unit_id, course_id, sort_order, title, summary)
         VALUES ('u2', 'saa', 2, '두 번째 단원', NULL), ('u1', 'saa', 1, '첫 단원', '요약');
-        INSERT INTO documents VALUES ('doc', 'u1', 'first.md');
-        INSERT INTO document_versions (doc_id, version, title, s3_key, status, updated_at)
-        VALUES ('doc', 1, '원본 제목', 'first.md', 'completed', now()),
-            ('doc', 2, '개정 제목', 'second.md', 'completed', now());
-        INSERT INTO sections (section_id, unit_id, doc_id, doc_version, kind, sort_order, title, body)
-        VALUES ('s2', 'u1', 'doc', 1, 'lesson', 1, '앞 섹션', E'## 소제목\\n- 첫 항목'),
-            ('s1', 'u1', 'doc', 2, 'reference', 2, '뒤 섹션', '본문');
+        INSERT INTO sections (section_id, unit_id, key, kind, sort_order, title, body)
+        VALUES ('s2', 'u1', 'intro', 'lesson', 1, '앞 섹션', E'## 소제목\\n- 첫 항목'),
+            ('s1', 'u1', 'reference', 'reference', 2, '뒤 섹션', '본문');
         INSERT INTO users (user_id, email, name, role, password_hash)
         SELECT 'other', 'other@lms.test', '다른 수강생', 'learner', password_hash
         FROM users WHERE user_id = 'learner';
@@ -201,11 +197,9 @@ def test_unit_list_and_detail_track_only_the_current_learners_completions(auth):
     sections = [
         {
             "id": "s2", "sortOrder": 1, "kind": "lesson", "title": "앞 섹션", "body": "## 소제목\n- 첫 항목",
-            "source": {"docId": "doc", "docVersion": 1, "title": "원본 제목"},
         },
         {
             "id": "s1", "sortOrder": 2, "kind": "reference", "title": "뒤 섹션", "body": "본문",
-            "source": {"docId": "doc", "docVersion": 2, "title": "개정 제목"},
         },
     ]
     detail = client.get("/api/v1/units/u1", headers=headers)

@@ -113,16 +113,12 @@ def get_unit(
                 'sortOrder', s.sort_order,
                 'kind', s.kind,
                 'title', s.title,
-                'body', s.body,
-                'source', jsonb_build_object(
-                    'docId', d.doc_id, 'docVersion', d.version, 'title', d.title
-                )
+                'body', s.body
             ) END AS section
         FROM units u
         LEFT JOIN course_memberships m ON m.course_id = u.course_id AND m.user_id = %s
         LEFT JOIN sections s ON s.unit_id = u.unit_id AND m.user_id IS NOT NULL
         LEFT JOIN section_completions sc ON sc.section_id = s.section_id AND sc.user_id = m.user_id
-        LEFT JOIN document_versions d ON d.doc_id = s.doc_id AND d.version = s.doc_version
         WHERE u.unit_id = %s
         ORDER BY s.sort_order, s.section_id
         """,
