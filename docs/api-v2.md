@@ -332,8 +332,10 @@ ID는 문자열이며 프론트는 형식을 해석하지 않는다.
 | `citations` | `TUTOR_TURNS.citations`. 생성 당시 발췌문 보존. `unitTitle`·`sectionTitle`은 조인 |
 | `block` | 이 턴(`turn_id`)의 `HARNESS_EVENTS` 중 `outcome = blocked` |
 | `usage` | `LLM_USAGE`를 `request_id`로 합산 |
-- 검색 범위: study = 완료 단원 + `unitId`, exam = 완료 단원만.
-- 관문 순서(목): PRE-PII-01(마스킹) → PRE-INJ-01 → LIM-USER-01 → RAG 검색 → POST-EXAM-01(exam) → POST-SEC-02 → 모델 호출 → POST-SAFE-01.
+- 시험 여부는 요청 `mode`가 아니라 서버의 EXAM_SESSIONS 상태로 판단한다. 진행 중인 시험이 있으면 exam 정책을 적용한다.
+- 검색 범위: study = 완료 단원 + 서버가 확인한 `unitId`, exam = 완료 단원만. 외부 MCP 검색에도 같은 범위와 시험 정책을 적용한다.
+- 관문 순서: 인증·권한·시험 상태 확인 → PRE-PII-01(마스킹) → PRE-INJ-01 → 시험·보안 관련 입력 검사 → LIM-USER-01 → LangGraph 실행(RAG·MCP·LLM 호출, LIM-STEP-01·LIM-TOKEN-01) → POST-EXAM-01(exam) → POST-SEC-02 → POST-SAFE-01 → 응답. 출력 검사 전 답변은 사용자에게 노출하지 않는다.
+- 같은 하네스를 튜터 외 LLM 기능에도 적용하고 기능별 정책은 구분한다. 시험 중에는 다른 LLM 기능으로도 정답을 우회할 수 없다.
 - 인젝션 차단은 SECURITY_INCIDENTS도 만든다(`event_id` 연결).
 - 오류: `403 NOT_ENROLLED`, `409 EXAM_NOT_ACTIVE`, `400 INVALID_EXAM_QUESTION`
 
@@ -583,6 +585,7 @@ ID는 문자열이며 프론트는 형식을 해석하지 않는다.
 | `exceptionConsumedAt`, `releasedAt` | `exception_consumed_at`, `released_at` |
 | `regenerated` | `regenerated_turn_id` → TUTOR_TURNS. **`releasedAt` 전에는 응답에 넣지 않는다** |
 - 본인의 차단 이벤트(`outcome = blocked`)만 신고한다. 같은 이벤트로 다시 신고하면 기존 신고를 200으로 돌려준다(ERD `event_id` 유일).
+- AI 분류는 근거가 부족하면 `undecided`다.
 
 ### GET `/block-reports` — 수강생
 
@@ -624,7 +627,7 @@ ID는 문자열이며 프론트는 형식을 해석하지 않는다.
 }
 ```
 
-- 카메라가 준비되지 않으면 `412 CAMERA_REQUIRED`.
+- `camera.ready`는 카메라 권한 획득, 영상 프레임 수신, ONNX 모델 로딩, 최초 추론 성공 후에만 `true`로 보낸다. 준비되지 않으면 `412 CAMERA_REQUIRED`.
 - 학습자당 진행 중 시험 하나(`UNIQUE(user_id) WHERE status = 'in_progress'`). 이미 있으면 그 세션을 돌려준다.
 - 문항: 과목의 **활성 객관식**에서 무작위 10개(EXAM_SESSION_QUESTIONS). 응답에는 `prompt`·`choices`만 준다.
 - `title`·`rules`는 시작 시점 값을 저장한다.
@@ -688,6 +691,8 @@ ID는 문자열이며 프론트는 형식을 해석하지 않는다.
 | `source: exam_ui` | `ui_heartbeat_at`만. 검출 상태는 바꾸지 않는다 |
 | `source: inference` | `inference_heartbeat_at`. `sentAt`이 `last_sent_at`보다 늦을 때만 `client_state`, `state_since`, `model_version`, `fps`, `confidence`, `last_inference_at`, `last_sent_at` |
 
+- 상태 판정은 서버 수신 시각을 기준으로 한다. `sentAt`은 순서 검사에만, `stateSince`·`lastInferenceAt`은 참고용으로만 쓴다.
+
 오류: `409 SESSION_CLOSED`
 
 ---
@@ -740,7 +745,7 @@ AI가 유지를 제안해도 강사는 `correct`와 임의 점수를 보낼 수 
 
 | 재개 작업 | 처리 |
 | --- | --- |
-| `false_positive` · 학습 | `status = false_positive`. 신고에 묶인 **1회용 예외**로 그 규칙만 건너뛰고 답변 재생성(새 TUTOR_TURNS) → `regenerated_turn_id`, `exception_consumed_at`, `released_at`. 감사 `harness.exception.applied` |
+| `false_positive` · 학습 | `status = false_positive`. 신고 ID에 묶인 **1회용 예외**로 승인된 차단 규칙 하나만 건너뛰고 나머지 하네스 검사를 거쳐 답변 재생성(새 TUTOR_TURNS) → `regenerated_turn_id`, `exception_consumed_at`, `released_at`. 감사 `harness.exception.applied`. 필수 권한 검사·개인정보 보호·시험 중 정답 비노출은 우회하지 않는다 |
 | `false_positive` · 시험 진행 중 | `status = false_positive`. 시험 제출 때 재생성·공개 |
 | `false_positive` · 시험 종료 후 | 바로 재생성·공개 |
 | `uphold` | `status = upheld` |
@@ -811,6 +816,7 @@ v1은 계정을 DB 초기화로 넣고, 계정 생성 API는 두지 않는다.
 ```
 
 - 수정은 기존 행을 바꾸지 않고 **새 버전 행을 추가**한다. 모든 API 파드는 다음 요청부터 새 버전을 쓴다(DB 운영값 우선).
+- 필수 권한 검사, 개인정보 보호(PRE-PII-01), 시험 중 정답 비노출(POST-EXAM-01)은 비활성화할 수 없다.
 - 집계(계산, 버전 구분 없이 `rule_id` 기준): `blockCount` = HARNESS_EVENTS `outcome = blocked` 수, `falsePositiveCount` = AI가 오탐으로 분류한 신고 수, `confirmedFalsePositives` = `status = false_positive` 신고 수.
 - 오류: `404`, `400 NO_THRESHOLD`
 
@@ -910,9 +916,9 @@ GET `/admin/vision/board` — 프론트는 `refreshSec`(5초)마다 부른다.
 }
 ```
 
-- `state` = `VISION_SESSIONS.board_state`. 판정 순서: 연결 끊김(두 heartbeat 중 하나라도 30초 초과, 첫 수신 전은 `opened_at`부터) → 카메라 오류 → 추론 장애(마지막 추론 15초 초과) → 자리 비움(`absent` 10초 이상) → 응시 중.
+- `state` = `VISION_SESSIONS.board_state`. 판정 순서: 연결 끊김(두 heartbeat 중 하나라도 서버 수신 후 30초 초과, 첫 수신 전은 `opened_at`부터) → 카메라 오류 → 추론 장애(마지막 정상 추론 결과가 15초 넘게 갱신되지 않음) → 자리 비움(서버가 기록한 `absent` 전이 후 10초 이상) → 응시 중.
 - `lastHeartbeatAt` = 두 heartbeat 중 오래된 시각. `events` = VISION_BOARD_EVENTS.
-- 상태 판정·이벤트 기록·n8n 알람은 서버의 주기 작업(5초)이 한다(목은 이 API를 부를 때 판정).
+- 상태 판정·이벤트 기록·n8n 알람은 서버의 주기 작업(5초)이 한다(목은 이 API를 부를 때 판정). 연결 끊김은 마지막 수신 후 35초 이내 화면 표시를 목표로 한다.
 - `models`(엣지 모델 측정값)는 DB 밖(벤치마크 결과 파일).
 
 ---
