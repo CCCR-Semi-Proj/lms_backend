@@ -128,7 +128,7 @@ ID는 문자열이며 프론트는 형식을 해석하지 않는다.
 | GET | `/auth/test-accounts` | 공개 | 테스트 계정 (목 전용) | — |
 | GET | `/courses` | 수강생 | 내 수강 과목 | COURSES, COURSE_MEMBERSHIPS |
 | GET | `/courses/{courseId}/units` | 수강생 | 단원 목록 + 내 진행 | UNITS, SECTIONS, SECTION_COMPLETIONS |
-| GET | `/units/{unitId}` | 수강생 | 단원 상세 | UNITS, SECTIONS, DOCUMENT_VERSIONS |
+| GET | `/units/{unitId}` | 수강생 | 단원 상세 | UNITS, SECTIONS |
 | POST | `/units/{unitId}/sections/{sectionId}/complete` | 수강생 | 섹션 완료 | SECTION_COMPLETIONS |
 | GET | `/learners/{userId}/progress` | 수강생(본인) | 진도 보고서 | SECTION_COMPLETIONS, QUIZ_ATTEMPTS, UNIT_QUIZ_SESSIONS |
 | POST | `/tutor/ask` | 수강생 | 튜터 질문 | TUTOR_THREADS, TUTOR_TURNS, HARNESS_EVENTS, LLM_USAGE, DOCUMENT_CHUNKS |
@@ -154,7 +154,10 @@ ID는 문자열이며 프론트는 형식을 해석하지 않는다.
 | PATCH | `/admin/users/{id}` | 관리자 | 역할·활성·과목 변경 | USERS, COURSE_MEMBERSHIPS |
 | GET | `/admin/permissions` | 관리자 | 역할별 API·MCP 권한표 | (코드) |
 | GET | `/admin/units` | 관리자 | 단원 목록 | UNITS, DOCUMENTS |
+| POST | `/admin/units` | 관리자 | 단원 생성 | UNITS |
 | PATCH | `/admin/units/{id}` | 관리자 | 단원 수정 | UNITS |
+| GET | `/admin/units/{id}/sections` | 관리자 | 단원의 섹션 목록(본문 포함) | SECTIONS |
+| POST | `/admin/units/{id}/sections:import` | 관리자 | 섹션 일괄 등록(JSON) | SECTIONS |
 | GET | `/admin/contents` | 관리자 | 문서 버전·처리 상태 | DOCUMENTS, DOCUMENT_VERSIONS, DOCUMENT_CHUNKS |
 | POST | `/admin/contents` | 관리자 | 문서 업로드 등록 | DOCUMENTS, DOCUMENT_VERSIONS |
 | POST | `/admin/contents/{docId}/reprocess` | 관리자 | 최신 버전 재처리 | DOCUMENT_VERSIONS |
@@ -236,19 +239,18 @@ ID는 문자열이며 프론트는 형식을 해석하지 않는다.
 
 ### GET `/units/{unitId}` — 수강생
 
-**용도**: 단원 하나의 본문(섹션 목록·내용·원본 문서). 학습 화면에서 단원을 열 때 쓴다.
+**용도**: 단원 하나의 본문(섹션 목록·내용). 학습 화면에서 단원을 열 때 쓴다.
 
 200: `UnitDetail` = `UnitSummary` + `sections`
 
 ```json
 "sections": [{
   "id": "saa-u1-s1", "sortOrder": 1, "kind": "lesson", "title": "…",
-  "body": "## 소제목\n문단\n- 목록",
-  "source": { "docId": "doc-global-infra", "docVersion": 1, "title": "글로벌 인프라 개요" }
+  "body": "## 소제목\n문단\n- 목록"
 }]
 ```
 
-- `source`: `SECTIONS.(doc_id, doc_version)` → `DOCUMENT_VERSIONS.title`.
+- `body`: 마크다운 원문(GFM). 섹션은 문서 버전을 직접 참조하지 않는다. 근거가 필요하면 `DOCUMENT_CHUNKS`를 단원 범위로 유사도 검색한다.
 - 오류: `404 NOT_FOUND`, `403 NOT_ENROLLED`
 
 ### POST `/units/{unitId}/sections/{sectionId}/complete` — 수강생
@@ -320,7 +322,6 @@ ID는 문자열이며 프론트는 형식을 해석하지 않는다.
 // answered일 때
 "citations": [{
   "unitId": "saa-u3", "unitTitle": "VPC 네트워킹",
-  "sectionId": "saa-u3-s2", "sectionTitle": "보안 그룹과 NACL",
   "docId": "doc-vpc", "docVersion": 1, "title": "VPC 보안 개요",
   "excerpt": "보안 그룹은 상태 저장 방화벽이다 …", "score": 0.79
 }],
@@ -330,7 +331,7 @@ ID는 문자열이며 프론트는 형식을 해석하지 않는다.
 | 필드 | ERD |
 | --- | --- |
 | `safeMessage` | `TUTOR_TURNS.safe_message`. 개인정보 마스킹 후 저장·모델 전달에 쓴 질문. 원문은 저장하지 않는다 |
-| `citations` | `TUTOR_TURNS.citations`. 생성 당시 발췌문 보존. `unitTitle`·`sectionTitle`은 조인 |
+| `citations` | `TUTOR_TURNS.citations`. 생성 당시 발췌문 보존. `unitTitle`은 조인 |
 | `block` | 이 턴(`turn_id`)의 `HARNESS_EVENTS` 중 `outcome = blocked` |
 | `usage` | `LLM_USAGE`를 `request_id`로 합산 |
 - 시험 여부는 요청 `mode`가 아니라 서버의 EXAM_SESSIONS 상태로 판단한다. 진행 중인 시험이 있으면 exam 정책을 적용한다.
@@ -773,7 +774,10 @@ v1은 계정을 DB 초기화로 넣고, 계정 생성 API는 두지 않는다.
 | API | 용도 | 요청 | 응답 |
 | --- | --- | --- | --- |
 | GET `/admin/units` | 단원 목록(관리용, 연결된 문서 수 포함). | — | `{ id, courseId, sortOrder, title, summary, sectionCount, docCount }[]` |
+| POST `/admin/units` | 단원을 만든다. | `{ courseId, title, summary?, sortOrder }` | 단원(`sectionCount: 0`). 감사 `unit.create` |
 | PATCH `/admin/units/{id}` | 단원 제목·요약을 고친다. | `{ title?, summary? }` | 단원. 감사 `unit.update` |
+| GET `/admin/units/{id}/sections` | 관리자 화면에서 한 단원의 섹션을 순서대로 확인한다(학습자용 `GET /units/{unitId}`는 수강생 전용이라 관리자가 쓰지 못한다). | — | `{ id, key, sortOrder, title, kind, body }[]`. 단원이 없으면 `404` |
+| POST `/admin/units/{id}/sections:import` | 섹션을 JSON으로 한꺼번에 등록한다. 같은 `key`는 수정, 없는 `key`는 추가한다. 삭제는 하지 않는다. | `{ sections: { key, title, kind, body }[] }` | `{ created, updated }`. 감사 `section.import` |
 | GET `/admin/contents` | 업로드한 학습 자료의 버전별 처리 상태(청크 수, 오류, 시도 횟수). | — | `ContentDocument[]` (문서 버전 단위) |
 | POST `/admin/contents` | 학습 자료를 등록하고 전처리·임베딩을 시작한다. | `{ fileName, title, unitId }` | `ContentDocument` (`processing`). 감사 `content.upload` |
 | POST `/admin/contents/{docId}/reprocess` | 처리에 실패한 자료를 다시 처리한다. | — | `ContentDocument` (`attempts + 1`). 감사 `content.reprocess` |
@@ -787,6 +791,12 @@ v1은 계정을 DB 초기화로 넣고, 계정 생성 API는 두지 않는다.
 }
 ```
 
+- 섹션 일괄 등록(`sections:import`) 규칙
+  - 요청 예: `{ "sections": [{ "key": "vpc-subnet", "title": "서브넷과 라우팅", "kind": "lesson", "body": "## 서브넷\n…" }] }`
+  - 배열 순서가 `sort_order`다. `(unit_id, key)`로 upsert하므로 같은 파일을 다시 올려도 중복이 생기지 않는다(`SECTIONS.key`, `UNIQUE(unit_id, key)`).
+  - 추가·수정만 한다. 요청에 없는 기존 섹션은 지우지 않아 `SECTION_COMPLETIONS`가 어긋나지 않는다.
+  - `kind`는 `lesson`·`lab`·`reference`, `body`는 크기 상한 안의 마크다운. 오류: `400 INVALID_SECTION`, `400 DUPLICATE_KEY`, `404`, `403`(강사·수강생 거부)
+  - 섹션은 학습 화면용이며 문서·RAG와 무관하다. 섹션 본문은 청킹·임베딩하지 않고, 튜터·출제의 근거는 업로드한 문서(`DOCUMENT_CHUNKS`)에서만 찾는다.
 - 문서의 단원은 `DOCUMENTS.unit_id`로 고정이다. 같은 문서를 다시 올리면 `version`이 오른다.
 - `chunkCount`(계산) = 그 버전의 DOCUMENT_CHUNKS 수. 재처리는 `(doc_id, doc_version, chunk_no)`로 upsert해 중복이 생기지 않는다.
 - 실제 파일 업로드는 S3 presigned URL 발급 → 브라우저 직접 업로드 → S3 이벤트로 Lambda 처리로 확장한다(엔드포인트 추가 합의 필요).
@@ -875,7 +885,7 @@ GET `/admin/audit-logs` (최근 200건, 최신순)
 ```
 
 - `actorUserId`는 실제 사용자일 때만. 시스템·에이전트는 `actorName`(`system`, `appeal-graph`, `guardrail-graph`)과 `actorRole`로 구분한다.
-- 남는 `action`: `user.update`, `unit.update`, `content.upload`, `content.reprocess`, `harness.rule.update`, `model.settings.update`, `hitl.interrupt`, `hitl.appeal.correct|maintain`, `hitl.block_report.false_positive|uphold`, `mcp.grade.correct_score`, `harness.exception.applied`, `access.denied`, `config.seed`.
+- 남는 `action`: `user.update`, `unit.create`, `unit.update`, `section.import`, `content.upload`, `content.reprocess`, `harness.rule.update`, `model.settings.update`, `hitl.interrupt`, `hitl.appeal.correct|maintain`, `hitl.block_report.false_positive|uphold`, `mcp.grade.correct_score`, `harness.exception.applied`, `access.denied`, `config.seed`.
 
 ### 10.6 모델 비교·트레이스 (DB 밖)
 
