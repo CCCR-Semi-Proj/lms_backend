@@ -1,5 +1,6 @@
 import sys
 from argparse import Namespace
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from secrets import token_urlsafe
 from uuid import uuid4
@@ -13,7 +14,7 @@ from fastapi.testclient import TestClient
 from psycopg import sql
 
 from app.backend.auth import accounts, bootstrap_admin
-from app.backend.auth.security import JWT_ALGORITHM, password_hash
+from app.backend.auth.security import JWT_ALGORITHM, issue_access_token, password_hash
 from app.main import app
 
 PASSWORD = "example-test-account-password"
@@ -244,3 +245,123 @@ def test_unit_detail_checks_authentication_role_and_enrollment(auth):
     response = client.get(url, headers=headers)
     assert response.status_code == 403
     assert response.json()["code"] == "FORBIDDEN_ROLE"
+
+
+def test_admin_content_access_and_validation(auth):
+    client, db, _ = auth
+    units = "/api/v1/admin/units"
+    sections = f"{units}/missing/sections"
+    unit = {"courseId": "saa", "title": "Networks", "sortOrder": 1}
+    assert client.get(units).status_code == 401
+
+    headers = bearer(issue_access_token("learner"))
+    for role in ("learner", "instructor"):
+        db.execute("UPDATE users SET role = %s WHERE user_id = 'learner'", (role,))
+        for response in (
+            client.get(units, headers=headers),
+            client.post(units, headers=headers, json=unit),
+            client.get(sections, headers=headers),
+            client.post(f"{sections}:import", headers=headers, json={"sections": []}),
+        ):
+            assert response.status_code == 403
+            assert response.json()["code"] == "FORBIDDEN_ROLE"
+
+    db.execute("UPDATE users SET role = 'admin' WHERE user_id = 'learner'")
+    assert client.get(sections, headers=headers).status_code == 404
+    for fields, status_code, code in (
+        ({"courseId": "missing"}, 400, "INVALID_COURSE"),
+        ({"sortOrder": True}, 400, "INVALID_UNIT"),
+        ({"title": " "}, 400, "INVALID_UNIT"),
+        ({}, 200, None),
+        ({}, 409, "DUPLICATE_ORDER"),
+    ):
+        response = client.post(units, headers=headers, json={**unit, **fields})
+        assert response.status_code == status_code
+        if code:
+            assert response.json()["code"] == code
+    assert len(client.get(units, headers=headers).json()) == 1
+    assert db.execute("SELECT count(*) FROM audit_logs").fetchone() == (1,)
+
+
+def test_admin_section_import_keeps_ids_completions_and_audits_updates(auth):
+    client, db, _ = auth
+    db.execute("UPDATE users SET role = 'admin' WHERE user_id = 'learner'")
+    headers = {**bearer(issue_access_token("learner")), "X-Request-Id": "req_admin_content"}
+    units = "/api/v1/admin/units"
+    unit = client.post(
+        units, headers=headers, json={"courseId": "saa", "title": " Networks ", "sortOrder": 1},
+    ).json()
+    assert unit["title"] == "Networks"
+    assert unit["sectionCount"] == unit["docCount"] == 0
+    sections = f"{units}/{unit['id']}/sections"
+    assert client.get(sections, headers=headers).json() == []
+
+    intro = {"key": "intro", "title": "Introduction", "kind": "lesson", "body": "  # Markdown\n"}
+    lab = {"key": "lab", "title": "Lab", "kind": "lab", "body": "## Instructions"}
+    result = client.post(f"{sections}:import", headers=headers, json={"sections": [lab, intro]})
+    assert result.json() == {"created": 2, "updated": 0}
+    first_sections = client.get(sections, headers=headers).json()
+    assert [(row["key"], row["sortOrder"]) for row in first_sections] == [("lab", 1), ("intro", 2)]
+    intro_id = first_sections[1]["id"]
+    db.execute("INSERT INTO section_completions VALUES ('learner', %s, now())", (intro_id,))
+
+    for invalid, code in (
+        ([intro, {**intro, "key": " intro "}], "DUPLICATE_KEY"),
+        ([intro, {**lab, "key": "x" * 256}], "INVALID_SECTION"),
+        ([intro, {**lab, "body": "x" * 50_001}], "INVALID_SECTION"),
+        ([intro, {**lab, "kind": "unknown"}], "INVALID_SECTION"),
+    ):
+        response = client.post(f"{sections}:import", headers=headers, json={"sections": invalid})
+        assert response.status_code == 400
+        assert response.json()["code"] == code
+    assert client.get(sections, headers=headers).json() == first_sections
+
+    for _ in range(2):
+        result = client.post(f"{sections}:import", headers=headers, json={"sections": [intro]})
+        assert result.json() == {"created": 0, "updated": 1}
+    assert client.get(sections, headers=headers).json() == [
+        {**first_sections[1], "sortOrder": 1},
+        {**first_sections[0], "sortOrder": 2},
+    ]
+    assert first_sections[1]["body"] == intro["body"]
+    assert db.execute("SELECT section_id FROM section_completions").fetchone() == (intro_id,)
+    assert client.get(units, headers=headers).json() == [{**unit, "sectionCount": 2}]
+
+    logs = db.execute(
+        """
+        SELECT action, actor_user_id, target_id, request_id, before_data, after_data
+        FROM audit_logs ORDER BY created_at
+        """
+    ).fetchall()
+    assert [row[0] for row in logs] == ["unit.create", "section.import", "section.import", "section.import"]
+    assert all(row[1:4] == ("learner", unit["id"], headers["X-Request-Id"]) for row in logs)
+    assert logs[0][4:] == (None, unit)
+    for snapshot, order in zip(logs[2][4:], (2, 1)):
+        intro_snapshot = snapshot["sections"][0]
+        assert intro_snapshot["id"] == intro_id
+        assert intro_snapshot["sortOrder"] == order
+        assert "bodySha256" in intro_snapshot
+        assert "body" not in intro_snapshot
+
+
+def test_concurrent_admin_content_requests_keep_order_and_keys_unique(auth):
+    client, db, _ = auth
+    db.execute("UPDATE users SET role = 'admin' WHERE user_id = 'learner'")
+    headers = bearer(issue_access_token("learner"))
+    units = "/api/v1/admin/units"
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        payload = {"courseId": "saa", "title": "Networks", "sortOrder": 1}
+        requests = [workers.submit(client.post, units, headers=headers, json=payload) for _ in range(2)]
+        responses = sorted((request.result() for request in requests), key=lambda response: response.status_code)
+        assert [response.status_code for response in responses] == [200, 409]
+
+        sections = f"{units}/{responses[0].json()['id']}/sections"
+        payload = {"sections": [{"key": "intro", "title": "Introduction", "kind": "lesson", "body": "# Intro"}]}
+        requests = [
+            workers.submit(client.post, f"{sections}:import", headers=headers, json=payload) for _ in range(2)
+        ]
+        results = sorted((request.result().json() for request in requests), key=lambda result: result["created"])
+        assert results == [{"created": 0, "updated": 1}, {"created": 1, "updated": 0}]
+
+    assert len(client.get(sections, headers=headers).json()) == 1
