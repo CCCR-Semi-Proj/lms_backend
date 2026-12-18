@@ -46,6 +46,23 @@ DB 중지 명령은 `docker compose stop db`입니다. 데이터는 Docker 볼�
 `{"title":"파이썬 기초"}`를 보내고 GET /api/v1/courses 또는 GET /api/v1/courses/{course_id}로 조회합니다.
 GET /health는 API 프로세스 상태만 확인합니다. 현재 인증과 권한 검사는 구현 전입니다.
 
+## MVP 데이터베이스 마이그레이션
+
+기존 강의 예제는 `public.courses`를 사용합니다. MVP 스키마는 같은 Compose PostgreSQL의
+`lms_mvp` 스키마에 적용합니다.
+
+```powershell
+uv sync --locked
+docker compose up -d --wait db
+uv run --locked alembic -x schema=lms_mvp upgrade head
+uv run --locked alembic -x schema=lms_mvp current
+```
+
+MVP 기능의 DB 연결에는 `PGOPTIONS="-c search_path=lms_mvp,public"`을 지정합니다.
+기존 강의 예제는 기본 연결 설정으로 실행합니다. 직접 전달한 SQL로 빈 대상 스키마를
+이미 초기화한 환경에서는 스키마를 대조한 후 같은 대상으로
+`alembic -x schema=lms_mvp stamp 0001_lms_mvp`를 실행합니다.
+
 ## 환경 분리
 
 로컬은 .env를 사용합니다. AWS에서는 프라이빗 서브넷의 RDS PostgreSQL Multi-AZ를 대상으로
