@@ -1,4 +1,4 @@
-<!-- 제목 예시 [T-07] 강의 목록 조회 API 구현. 브랜치와 명세서의 작업 번호를 사용하세요. -->
+<!-- Match the issue title prefix. Choose from [AI], [Harness], [YOLO], [Backend]. Example: [Backend] Implement the login API -->
 ## 관련 작업
 
 - 작업 번호 및 요구사항 코드
@@ -18,7 +18,8 @@
 
 ## 확인 사항
 
-- [ ] 작업 번호가 명세서, 브랜치, PR 제목에서 일치합니다.
+- [ ] The issue and PR titles use the same role prefix.
+- [ ] The task ID in the issue and PR matches the work plan.
 - [ ] 변경 범위에 해당하는 테스트와 권한 검사를 수행했습니다.
 - [ ] 비밀값과 개인정보가 코드, 로그, 첨부 자료에 없습니다.
 - [ ] 필요한 문서와 작업 내역을 갱신하고 AI 도구를 사용했다면 요청 및 수정 내용을 기록했습니다.

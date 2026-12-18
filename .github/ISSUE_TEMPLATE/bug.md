@@ -1,16 +1,18 @@
 ---
 name: 버그 신고
 about: 재현 방법과 기대 결과를 공유합니다.
-title: '[T-XX] '
+title: '[Role] '
 labels: ''
 assignees: ''
 ---
 
 <!--
-제목의 T-XX를 일정표의 작업 번호로 바꾸고 요약을 적어 주세요.
-예시 `[T-07] 수강생 계정에서 강의 목록 조회 시 500 오류`
-담당자는 Assignees에 지정해 주세요. 비밀번호, 토큰, 개인정보는 첨부하지 마세요.
+Replace [Role] with one of [AI], [Harness], [YOLO], [Backend].
+Example: [Backend] Fix HTTP 500 when listing courses
+Select an assignee. Remove credentials, tokens and personal data.
 -->
+
+- Task ID: <!-- e.g. T-07 -->
 
 ## 발생 환경
 
