@@ -4,7 +4,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException
 
 from app.database import get_db
-from app.schemas import Course, CourseCreate
+from app.backend.learning.schemas import Course, CourseCreate
 
 router = APIRouter(prefix="/courses", tags=["courses"])
 Database = Annotated[Connection, Depends(get_db)]
