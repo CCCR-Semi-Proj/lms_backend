@@ -257,7 +257,9 @@ ID는 문자열이며 프론트는 형식을 해석하지 않는다.
 
 **용도**: 섹션 하나를 "완료"로 표시한다. 단원의 모든 섹션을 완료하면 단원 완료가 되고, 그 단원의 문제 풀기와 튜터 검색 범위가 열린다.
 
-본문 없음. 200: 갱신된 `UnitSummary`. SECTION_COMPLETIONS `(user_id, section_id)`가 이미 있으면 그대로 200.
+본문 없음. 200: 갱신된 `UnitSummary`. SECTION_COMPLETIONS `(user_id, section_id)`가 이미 있으면 최초 완료 시각을 유지하고 현재 단원 상태를 반환한다.
+
+- 오류: `401 UNAUTHORIZED`, `403 FORBIDDEN_ROLE`, `403 NOT_ENROLLED`, `404 NOT_FOUND`(단원이 없거나 해당 단원에 섹션이 없음)
 
 ### GET `/learners/{userId}/progress?courseId=saa` — 수강생(본인)
 

@@ -70,8 +70,15 @@ def list_course_units(
     db: AuthDatabase,
     request: Request,
 ):
+    rows = read_unit_summaries(db, learner.id, course_id)
+    if not rows:
+        reject_unenrolled(db, learner, request, "course", course_id)
+    return [row for row in rows if row["id"] is not None]
+
+
+def read_unit_summaries(db: AuthDatabase, user_id: str, course_id: str, unit_id: str | None = None):
     # Start from enrollment to distinguish empty courses from denied access.
-    rows = db.execute(
+    return db.execute(
         """
         SELECT u.unit_id AS id, u.course_id AS "courseId", u.sort_order AS "sortOrder",
             u.title, u.summary, count(s.section_id) AS "sectionCount",
@@ -83,17 +90,15 @@ def list_course_units(
             count(s.section_id) > 0 AND count(sc.section_id) = count(s.section_id) AS completed
         FROM course_memberships m
         LEFT JOIN units u ON u.course_id = m.course_id
+            AND (%s::text IS NULL OR u.unit_id = %s)
         LEFT JOIN sections s ON s.unit_id = u.unit_id
         LEFT JOIN section_completions sc ON sc.section_id = s.section_id AND sc.user_id = m.user_id
         WHERE m.user_id = %s AND m.course_id = %s
         GROUP BY u.unit_id
         ORDER BY u.sort_order, u.unit_id
         """,
-        (learner.id, course_id),
+        (unit_id, unit_id, user_id, course_id),
     ).fetchall()
-    if not rows:
-        reject_unenrolled(db, learner, request, "course", course_id)
-    return [row for row in rows if row["id"] is not None]
 
 
 @router.get("/units/{unitId}", response_model=UnitDetail, responses={404: {"model": ApiErrorBody}})
@@ -141,3 +146,48 @@ def get_unit(
         "completedSectionIds": completed_section_ids,
         "completed": bool(sections) and len(sections) == len(completed_section_ids),
     })
+
+
+@router.post(
+    "/units/{unitId}/sections/{sectionId}/complete",
+    response_model=UnitSummary,
+    responses={404: {"model": ApiErrorBody}},
+)
+def complete_section(
+    unit_id: Annotated[str, Path(alias="unitId")],
+    section_id: Annotated[str, Path(alias="sectionId")],
+    learner: Learner,
+    db: AuthDatabase,
+    request: Request,
+) -> UnitSummary:
+    unit = db.execute("SELECT course_id FROM units WHERE unit_id = %s FOR SHARE", (unit_id,)).fetchone()
+    if unit is None:
+        raise ApiError(404, "NOT_FOUND", "단원을 찾을 수 없습니다.")
+
+    course_id = unit["course_id"]
+    membership = db.execute(
+        "SELECT 1 FROM course_memberships WHERE user_id = %s AND course_id = %s FOR KEY SHARE",
+        (learner.id, course_id),
+    ).fetchone()
+    if membership is None:
+        reject_unenrolled(db, learner, request, "unit", unit_id)
+
+    section = db.execute(
+        "SELECT 1 FROM sections WHERE section_id = %s AND unit_id = %s FOR SHARE",
+        (section_id, unit_id),
+    ).fetchone()
+    if section is None:
+        raise ApiError(404, "NOT_FOUND", "이 단원에서 섹션을 찾을 수 없습니다.")
+
+    db.execute(
+        """
+        INSERT INTO section_completions (user_id, section_id, completed_at)
+        VALUES (%s, %s, now())
+        ON CONFLICT (user_id, section_id) DO NOTHING
+        """,
+        (learner.id, section_id),
+    )
+    (summary,) = read_unit_summaries(db, learner.id, course_id, unit_id)
+    result = UnitSummary.model_validate(summary)
+    db.commit()
+    return result
