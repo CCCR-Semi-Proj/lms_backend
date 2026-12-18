@@ -1,0 +1,972 @@
+# LMS API 명세 초안 V2
+
+> 기준: ERD 초안(PostgreSQL 업무 테이블 33개)과 `feat/erd-align` 브랜치의 프로토타입 코드.
+> 원본: 타입 `src/api/types`, 호출 함수 `src/api/endpoints/index.ts`, 목 동작 `src/mocks/handlers`.
+> 기능 설명은 「LMS 기능 명세」 페이지를 본다. 이 문서·타입·ERD 중 하나를 바꾸면 **같은 PR에서 나머지도** 고친다.
+
+
+---
+
+## 1. 공통 규격
+
+### 1.1 ERD와 API 필드의 대응
+
+| 규칙 | 예 |
+| --- | --- |
+| 필드 이름은 ERD 컬럼을 camelCase로 옮긴다 | `round_no` → `roundNo`, `chosen_choice` → `chosenChoice` |
+| 각 객체의 기본 키는 `id`로 내려준다 | `Appeal.id` = `appeal_id`, `UnitQuizSession.id` = `session_id` |
+| 추적 식별자만 ERD·로그와 같은 snake_case | `request_id`, `trace_id`, `thread_id`, `approval_id`, `exam_session_id` |
+| 조인으로 채우는 표시용 필드는 타입 주석에 "(조인)"으로 표시 | `unitTitle`, `userName`, `decidedByName` |
+| 저장하지 않고 계산하는 필드는 "계산"으로 표시 | 진도율, 정답률, 규칙별 차단 건수, 회차 결과 |
+| 서버 전용 컬럼은 응답에 넣지 않는다 | `password_hash`, `private_grading_material`, 루브릭 `acceptedAnswer`, 제출 전 `correct_choice` |
+| 시각은 ISO-8601 문자열(UTC), 금액은 USD 숫자 | `"2026-12-18T01:00:00.000Z"`, `0.00609` |
+
+### 1.2 요청 헤더
+
+| 헤더 | 필수 | 설명 |
+| --- | --- | --- |
+| `Authorization: Bearer <token>` | 공개 API 외 전부 | 목 토큰은 `mock.<userId>` |
+| `X-Request-Id` | 전부 | 프론트가 요청마다 만든다(`req_` + 16자리). 서버는 이 값을 `request_id`로 하네스 이벤트·LLM 사용량·감사 로그·오류 응답에 남긴다 |
+| `Idempotency-Key` | 🔑 표시 API | 상태를 바꾸는 HITL 요청의 중복 실행 방지 |
+
+### 1.3 중복 실행 방지 (ERD: IDEMPOTENCY_RECORDS)
+
+- 키 범위 = **요청자(`actor_user_id`) + 작업(`operation`, 메서드·경로) + `Idempotency-Key`**. 다른 사람·다른 작업의 같은 키는 서로 영향이 없다.
+- 같은 범위·같은 키로 다시 오면:
+    - 본문 해시(`request_hash`)가 같으면 처리하지 않고 저장된 응답(`response_status`, `response_body`)을 그대로 돌려준다. 응답 헤더 `Idempotent-Replayed: true`.
+    - 본문이 다르면 `422 IDEMPOTENCY_KEY_REUSED`.
+- 실패한 응답은 저장하지 않는다(같은 키로 다시 시도 가능).
+- 처리 중(`status` = 처리 중)인 키로 또 오면 `409 IDEMPOTENCY_IN_PROGRESS`를 권장한다(목은 동기 처리라 해당 없음).
+- 키가 달라도 업무 규칙으로 한 번 더 막는다. 예: 이미 결정한 이의신청은 `409 ALREADY_DECIDED`.
+
+### 1.4 강사 결정은 비동기 (ERD: WORKFLOW_JOBS)
+
+강사 결정 API는 결정을 기록하고 **재개 작업**을 등록한 뒤 바로 `202 Accepted`로 응답한다. 점수 정정·답변 재생성은 작업자가 같은 `thread_id`로 LangGraph를 재개해 처리한다.
+
+```json
+// 202
+{
+  "job": {
+    "jobType": "resume_appeal",          // resume_appeal | resume_block_report
+    "subjectId": "apl-…",
+    "thread_id": "thr_appeal_…",
+    "status": "queued",                  // queued | running | succeeded | retryable_failed | needs_check
+    "attempts": 0,
+    "createdAt": "…", "updatedAt": "…"
+  },
+  "item": { "...Appeal 또는 BlockReport": "" }
+}
+```
+
+- `(job_type, subject_id)`가 기본 키라 신청·신고마다 재개 작업은 하나뿐이다. 결정 액션은 작업 `payload`에만 둔다.
+- 작업이 끝나기 전에는 `decision`은 있지만 `status`가 아직 `pending_instructor`다. 화면은 "반영 중"으로 표시하고 다시 조회한다.
+- 목은 결정 1.5초 뒤 다음 요청이 올 때 작업을 처리한다.
+
+### 1.5 오류 응답
+
+```json
+{ "code": "FORBIDDEN_ROLE", "message": "이 작업은 관리자 역할만 할 수 있습니다.", "request_id": "req_3f1c9a0b2d4e5f60" }
+```
+
+`message`는 화면에 그대로 보여 줄 수 있는 문장이다. 프론트는 `401`이면 로그아웃시킨다.
+
+| 상태 | code | 의미 |
+| --- | --- | --- |
+| 400 | `EMPTY_ANSWER` `EMPTY_REASON` `EMPTY_FILE` `INVALID_SCORE` `INVALID_UNIT` `NO_THRESHOLD` `UNKNOWN_MODEL` | 입력값 오류 |
+| 400 | `INVALID_ANSWER` `INVALID_CHOICE` `DUPLICATE_ANSWER` `QUESTION_NOT_IN_SESSION` `INVALID_EXAM_QUESTION` | 답안 형식·범위 오류 |
+| 400 | `NOT_APPEALABLE` | 객관식 답안 이의신청 |
+| 401 | `UNAUTHORIZED` `INVALID_CREDENTIALS` | 토큰 없음·만료·비활성 계정, 로그인 실패 |
+| 403 | `FORBIDDEN_ROLE` | 역할이 허용되지 않음 |
+| 403 | `FORBIDDEN_OWNER` | 다른 사용자의 데이터 |
+| 403 | `NOT_ENROLLED` | COURSE_MEMBERSHIPS에 없는 과목 |
+| 403 | `NOT_ASSIGNED_COURSE` | 강사가 담당 외 과목 건을 처리 |
+| 404 | `NOT_FOUND` `NO_QUESTION` | 대상 없음 |
+| 409 | `ALREADY_DECIDED` `ALREADY_APPEALED` `ALREADY_SUBMITTED` `ALREADY_PROCESSING` | 이미 처리됨 |
+| 409 | `NO_COMPLETED_UNITS` `UNIT_NOT_COMPLETED` | 완료 단원 조건 위반 |
+| 409 | `EXAM_NOT_ACTIVE` `EXAM_IN_PROGRESS` `SESSION_CLOSED` | 시험 상태 불일치 |
+| 412 | `CAMERA_REQUIRED` | 카메라 없이 시험 시작 |
+| 422 | `IDEMPOTENCY_KEY_REUSED` | 같은 키·다른 본문 |
+| 500 | `INTERNAL` | 서버 오류 |
+
+### 1.6 권한 검사 순서
+
+1. 토큰 확인 → `401 UNAUTHORIZED`
+2. 역할 확인 → `403 FORBIDDEN_ROLE`
+3. 리소스 범위 → `403 FORBIDDEN_OWNER` / `NOT_ENROLLED` / `NOT_ASSIGNED_COURSE`. 과목 범위는 **매 요청마다 COURSE_MEMBERSHIPS**로 확인한다(토큰에 과목 목록을 넣지 않는다)
+4. 상태 → `409`
+
+범위 위반은 감사 로그에 `access.denied`로 남긴다.
+
+### 1.7 ID 형식 (목 기준)
+
+| 대상 (ERD) | 예시 |
+| --- | --- |
+| USERS | `u-learner-1` |
+| COURSES / UNITS / SECTIONS | `saa` / `saa-u1` / `saa-u1-s1` |
+| QUESTIONS (서술형 / 객관식) | `q-saa-u1` / `c-u1-01`, `ex-saa-1` |
+| UNIT_QUIZ_SESSIONS | `ses-…` (시드: `ses-seed-001`) |
+| QUIZ_ATTEMPTS | `att-…` |
+| APPEALS / BLOCK_REPORTS (= approval_id) | `apl-…` / `rpt-…` |
+| TUTOR_THREADS / TUTOR_TURNS | `thr_…` / `turn-…` |
+| HARNESS_EVENTS | `evt-…` |
+| 이의신청·신고 thread_id | `thr_appeal_…` / `thr_report_…` |
+| EXAM_SESSIONS / EXAM_SESSION_QUESTIONS | `exs-…` / 회차 안에서 `eq-01`~ |
+| SECURITY_INCIDENTS / AUDIT_LOGS | `inc-…` / `aud-…` |
+
+ID는 문자열이며 프론트는 형식을 해석하지 않는다.
+
+---
+
+## 2. 엔드포인트와 ERD 테이블
+
+🔑 = `Idempotency-Key` 사용. "공개" = 로그인 없이 호출.
+
+| 메서드 | 경로 | 역할 | 설명 | 주요 테이블 |
+| --- | --- | --- | --- | --- |
+| POST | `/auth/login` | 공개 | 로그인 | USERS |
+| GET | `/auth/me` | 모두 | 내 정보 | USERS, COURSE_MEMBERSHIPS |
+| GET | `/auth/test-accounts` | 공개 | 테스트 계정 (목 전용) | — |
+| GET | `/courses` | 수강생 | 내 수강 과목 | COURSES, COURSE_MEMBERSHIPS |
+| GET | `/courses/{courseId}/units` | 수강생 | 단원 목록 + 내 진행 | UNITS, SECTIONS, SECTION_COMPLETIONS |
+| GET | `/units/{unitId}` | 수강생 | 단원 상세 | UNITS, SECTIONS, DOCUMENT_VERSIONS |
+| POST | `/units/{unitId}/sections/{sectionId}/complete` | 수강생 | 섹션 완료 | SECTION_COMPLETIONS |
+| GET | `/learners/{userId}/progress` | 수강생(본인) | 진도 보고서 | SECTION_COMPLETIONS, QUIZ_ATTEMPTS, UNIT_QUIZ_SESSIONS |
+| POST | `/tutor/ask` | 수강생 | 튜터 질문 | TUTOR_THREADS, TUTOR_TURNS, HARNESS_EVENTS, LLM_USAGE, DOCUMENT_CHUNKS |
+| POST | `/units/{unitId}/quiz-sessions` | 수강생 | 확인 문제 회차 시작 | QUESTIONS, UNIT_QUIZ_SESSIONS, UNIT_QUIZ_SESSION_ITEMS |
+| GET | `/quiz-sessions` | 수강생 | 내 회차 목록 | UNIT_QUIZ_SESSIONS |
+| GET | `/quiz-sessions/{sessionId}` | 수강생 | 회차 상세·결과 | UNIT_QUIZ_SESSIONS, ITEMS, QUIZ_ATTEMPTS |
+| POST | `/quiz-sessions/{sessionId}/submit` | 수강생 | 회차 제출·채점 | QUIZ_ATTEMPTS |
+| GET | `/quiz-attempts` | 수강생 | 내 답안 기록 | QUIZ_ATTEMPTS |
+| POST | `/appeals` 🔑 | 수강생 | 서술형 이의신청 | APPEALS |
+| GET | `/appeals` | 수강생 | 내 이의신청 | APPEALS |
+| POST | `/block-reports` 🔑 | 수강생 | 차단 신고 | BLOCK_REPORTS |
+| GET | `/block-reports` | 수강생 | 내 신고 | BLOCK_REPORTS, TUTOR_TURNS |
+| POST | `/exams/sessions` | 수강생 | 모의시험 시작 | EXAM_SESSIONS, EXAM_SESSION_QUESTIONS, VISION_SESSIONS |
+| GET | `/exams/sessions/current` | 수강생 | 진행 중 시험 | EXAM_SESSIONS |
+| POST | `/exams/sessions/{examSessionId}/submit` | 수강생 | 시험 제출 | EXAM_ANSWERS |
+| GET | `/exams/sessions/{examSessionId}/result` | 수강생 | 시험 결과 | EXAM_ANSWERS, QUESTIONS, BLOCK_REPORTS |
+| POST | `/vision/events` | 수강생 | 자리 확인 상태·heartbeat | VISION_SESSIONS |
+| GET | `/hitl/appeals` | 강사 | 담당 과목 이의신청 | APPEALS, WORKFLOW_JOBS |
+| GET | `/hitl/block-reports` | 강사 | 담당 과목 신고 | BLOCK_REPORTS, WORKFLOW_JOBS |
+| POST | `/hitl/appeals/{id}/decision` 🔑 | 강사 | 이의신청 결정 (202) | APPEALS, WORKFLOW_JOBS |
+| POST | `/hitl/block-reports/{id}/decision` 🔑 | 강사 | 신고 결정 (202) | BLOCK_REPORTS, WORKFLOW_JOBS |
+| GET | `/admin/users` | 관리자 | 계정 목록 | USERS, COURSE_MEMBERSHIPS |
+| PATCH | `/admin/users/{id}` | 관리자 | 역할·활성·과목 변경 | USERS, COURSE_MEMBERSHIPS |
+| GET | `/admin/permissions` | 관리자 | 역할별 API·MCP 권한표 | (코드) |
+| GET | `/admin/units` | 관리자 | 단원 목록 | UNITS, DOCUMENTS |
+| PATCH | `/admin/units/{id}` | 관리자 | 단원 수정 | UNITS |
+| GET | `/admin/contents` | 관리자 | 문서 버전·처리 상태 | DOCUMENTS, DOCUMENT_VERSIONS, DOCUMENT_CHUNKS |
+| POST | `/admin/contents` | 관리자 | 문서 업로드 등록 | DOCUMENTS, DOCUMENT_VERSIONS |
+| POST | `/admin/contents/{docId}/reprocess` | 관리자 | 최신 버전 재처리 | DOCUMENT_VERSIONS |
+| GET | `/admin/harness/rules` | 관리자 | 규칙 현재 버전·집계 | HARNESS_RULES, HARNESS_RULE_VERSIONS, HARNESS_EVENTS, BLOCK_REPORTS |
+| PATCH | `/admin/harness/rules/{id}` | 관리자 | 규칙 변경(새 버전) | HARNESS_RULE_VERSIONS |
+| GET | `/admin/harness/rules/{id}/versions` | 관리자 | 규칙 변경 이력 | HARNESS_RULE_VERSIONS |
+| GET | `/admin/harness/review-queue` | 관리자 | 반복 오탐 검토 목록 | BLOCK_REPORTS |
+| GET | `/admin/harness/incidents` | 관리자 | 보안 사건 | SECURITY_INCIDENTS |
+| GET | `/admin/models/settings` | 관리자 | 모델·사용량 설정 | MODEL_CONFIGS, FEATURE_MODELS, LLM_MODELS, LLM_USAGE |
+| PUT | `/admin/models/settings` | 관리자 | 설정 변경(새 버전) | MODEL_CONFIGS, FEATURE_MODELS |
+| GET | `/admin/audit-logs` | 관리자 | 감사 로그 | AUDIT_LOGS |
+| GET | `/admin/evals/dashboard` | 관리자 | 모델 비교·판정 지표 | (DB 밖: 평가 결과) + APPEALS |
+| GET | `/admin/traces` | 관리자 | 최근 트레이스 | (DB 밖: OpenTelemetry) |
+| GET | `/admin/traces/{requestId}` | 관리자 | 트레이스 상세 | (DB 밖: OpenTelemetry) |
+| GET | `/admin/system/status` | 관리자 | 배포·파드 상태 | (DB 밖: 쿠버네티스 API) |
+| GET | `/admin/vision/board` | 관리자 | 비전 관제 상태판 | VISION_SESSIONS, VISION_BOARD_EVENTS |
+
+---
+
+## 3. 인증
+
+### POST `/auth/login` — 공개
+
+**용도**: 이메일·비밀번호로 로그인하고 토큰과 내 정보를 받는다. 화면은 역할에 맞는 첫 화면으로 이동한다.
+
+```json
+// 요청
+{ "email": "learner1@lms.test", "password": "••••" }
+// 200
+{
+  "token": "mock.u-learner-1",
+  "user": { "id": "u-learner-1", "name": "김하늘", "email": "learner1@lms.test", "role": "learner", "courseIds": ["saa"] }
+}
+```
+
+- 서버는 `USERS.password_hash`로 검증하고 `last_login_at`을 갱신한다. 목 시드 계정은 비밀번호를 검사하지 않는다.
+- `courseIds`(계산): COURSE_MEMBERSHIPS. 수강생은 수강 과목, 강사는 담당 과목, 관리자는 빈 배열.
+- 비활성(`active = false`) 계정은 `401 INVALID_CREDENTIALS`.
+
+### GET `/auth/me` — 모두
+
+**용도**: 지금 로그인한 사용자 정보(역할, 수강·담당 과목)를 다시 받는다. 새로고침 뒤 로그인 상태 확인과 주기적 갱신에 쓴다.
+
+200: `User` (위와 같은 형태).
+
+### GET `/auth/test-accounts` — 공개, 목 전용
+
+**용도**: 로그인 화면에 테스트 계정 목록을 보여 주기 위한 목 전용 API. 운영 백엔드에는 없다.
+
+`{ email, name, role, description }[]`. 운영 백엔드는 구현하지 않는다.
+
+---
+
+## 4. 학습
+
+### GET `/courses` — 수강생
+
+**용도**: 내가 수강 중인 과목 목록. 화면 위쪽 과목 선택기에 쓴다.
+
+200: `Course[]` = `[{ "id": "saa", "title": "AWS SAA-C03 자격시험 대비" }]` (COURSES ∩ 내 COURSE_MEMBERSHIPS)
+
+### GET `/courses/{courseId}/units` — 수강생
+
+**용도**: 과목의 단원 목록과 단원별 내 진행 상태(완료한 섹션). "내 학습" 화면의 단원 카드에 쓴다.
+
+```json
+[{
+  "id": "saa-u1", "courseId": "saa", "sortOrder": 1,
+  "title": "글로벌 인프라: 리전과 가용 영역", "summary": "…",
+  "sectionCount": 3,
+  "completedSectionIds": ["saa-u1-s1", "saa-u1-s2", "saa-u1-s3"],
+  "completed": true
+}]
+```
+
+- `completedSectionIds`: 내 SECTION_COMPLETIONS. `completed`(계산) = 모든 섹션 완료.
+- 오류: `403 NOT_ENROLLED`
+
+### GET `/units/{unitId}` — 수강생
+
+**용도**: 단원 하나의 본문(섹션 목록·내용·원본 문서). 학습 화면에서 단원을 열 때 쓴다.
+
+200: `UnitDetail` = `UnitSummary` + `sections`
+
+```json
+"sections": [{
+  "id": "saa-u1-s1", "sortOrder": 1, "kind": "lesson", "title": "…",
+  "body": "## 소제목\n문단\n- 목록",
+  "source": { "docId": "doc-global-infra", "docVersion": 1, "title": "글로벌 인프라 개요" }
+}]
+```
+
+- `source`: `SECTIONS.(doc_id, doc_version)` → `DOCUMENT_VERSIONS.title`.
+- 오류: `404 NOT_FOUND`, `403 NOT_ENROLLED`
+
+### POST `/units/{unitId}/sections/{sectionId}/complete` — 수강생
+
+**용도**: 섹션 하나를 "완료"로 표시한다. 단원의 모든 섹션을 완료하면 단원 완료가 되고, 그 단원의 문제 풀기와 튜터 검색 범위가 열린다.
+
+본문 없음. 200: 갱신된 `UnitSummary`. SECTION_COMPLETIONS `(user_id, section_id)`가 이미 있으면 그대로 200.
+
+### GET `/learners/{userId}/progress?courseId=saa` — 수강생(본인)
+
+**용도**: 내 진도 보고서(진도율, 단원 문제 정답률, 약점 단원, 학습 코치 제안). "진도 보기" 화면 전체 데이터다.
+
+`userId`는 본인 ID 또는 `me`. 다른 ID면 `403 FORBIDDEN_OWNER` + 감사 로그 `access.denied`.
+
+```json
+{
+  "userId": "u-learner-1", "courseId": "saa",
+  "overallProgress": 0.58, "completedUnits": 3, "totalUnits": 6,
+  "quizAccuracy": 0.87, "studyStreakDays": 5,
+  "units": [{ "unitId": "saa-u1", "title": "…", "sortOrder": 1, "progressRate": 1, "quizAccuracy": 0.86, "quizAttempts": 2, "completed": true }],
+  "weakUnitIds": [],
+  "coach": [{ "id": "c-next", "unitId": "saa-u4", "title": "다음 학습: 「…」", "detail": "…" }],
+  "updatedAt": "…"
+}
+```
+
+| 필드 (모두 계산) | 계산 |
+| --- | --- |
+| `overallProgress` | 완료 섹션 수 ÷ 전체 섹션 수 |
+| `quizAccuracy` | 내 QUIZ_ATTEMPTS의 `final_score ÷ max_score` 평균(객관식 1·0, 서술형 최종 점수 비율). 없으면 `null` |
+| `units[].quizAttempts` | 제출한 UNIT_QUIZ_SESSIONS 회차 수 |
+| `weakUnitIds` | `quizAccuracy < 0.7`인 단원 |
+| `studyStreakDays` | SECTION_COMPLETIONS·QUIZ_ATTEMPTS 날짜로 계산 (목은 고정값) |
+
+---
+
+## 5. AI 튜터
+
+### POST `/tutor/ask` — 수강생
+
+**용도**: AI 튜터에게 질문하고 답변과 근거 문서를 받는다. 하네스 관문(마스킹·차단)을 거치고, 차단되면 사유와 신고용 이벤트 ID를 준다. 모의시험 중에는 시험 모드로 부른다.
+
+```json
+// 요청
+{
+  "courseId": "saa",
+  "threadId": "thr_1a2b3c4d",     // 생략하면 새 TUTOR_THREADS 생성
+  "unitId": "saa-u3",             // 지금 보는 단원 (study)
+  "message": "김하늘인데 보안그룹을 다 열면 어떻게 되나요?",
+  "mode": "study",                // study | exam
+  "examSessionId": "exs-…",       // exam이면 필수
+  "examQuestionId": "eq-03"       // exam: 회차 안의 문항 ID
+}
+```
+
+200: `TutorResponse` (TUTOR_TURNS 한 행). **차단도 200**이고 `status`로 구분한다.
+
+```json
+{
+  "turnId": "turn-…",
+  "status": "blocked",                                   // answered | not_found | blocked
+  "safeMessage": "[이름]인데 보안그룹을 다 열면 어떻게 되나요?",
+  "answer": "보안 통제를 해제하거나 우회하는 방법은 안내할 수 없어요. …",
+  "citations": [],
+  "block": { "eventId": "evt-…", "ruleId": "POST-SEC-02", "ruleVersion": 1, "ruleName": "공격 절차 안내 금지", "stage": "post", "reason": "…" },
+  "request_id": "req_…", "trace_id": "…", "thread_id": "thr_…", "exam_session_id": null,
+  "createdAt": "…"
+}
+// answered일 때
+"citations": [{
+  "unitId": "saa-u3", "unitTitle": "VPC 네트워킹",
+  "sectionId": "saa-u3-s2", "sectionTitle": "보안 그룹과 NACL",
+  "docId": "doc-vpc", "docVersion": 1, "title": "VPC 보안 개요",
+  "excerpt": "보안 그룹은 상태 저장 방화벽이다 …", "score": 0.79
+}],
+"usage": { "model": "bedrock/claude-sonnet", "inputTokens": 980, "outputTokens": 210, "latencyMs": 1430, "costUsd": 0.00609 }
+```
+
+| 필드 | ERD |
+| --- | --- |
+| `safeMessage` | `TUTOR_TURNS.safe_message`. 개인정보 마스킹 후 저장·모델 전달에 쓴 질문. 원문은 저장하지 않는다 |
+| `citations` | `TUTOR_TURNS.citations`. 생성 당시 발췌문 보존. `unitTitle`·`sectionTitle`은 조인 |
+| `block` | 이 턴(`turn_id`)의 `HARNESS_EVENTS` 중 `outcome = blocked` |
+| `usage` | `LLM_USAGE`를 `request_id`로 합산 |
+- 검색 범위: study = 완료 단원 + `unitId`, exam = 완료 단원만.
+- 관문 순서(목): PRE-PII-01(마스킹) → PRE-INJ-01 → LIM-USER-01 → RAG 검색 → POST-EXAM-01(exam) → POST-SEC-02 → 모델 호출 → POST-SAFE-01.
+- 인젝션 차단은 SECURITY_INCIDENTS도 만든다(`event_id` 연결).
+- 오류: `403 NOT_ENROLLED`, `409 EXAM_NOT_ACTIVE`, `400 INVALID_EXAM_QUESTION`
+
+---
+
+## 6. 단원별 확인 문제
+
+### 6.1 출제 규칙 (ERD: QUESTIONS)
+
+| 개념 | 규칙 |
+| --- | --- |
+| 문항 | 객관식(`mcq`) 또는 서술형(`essay`). **문항마다 단원 하나**(`unit_id`) |
+| 객관식 | 보기 2개 이상, 정답 1개(`correct_choice`, 0부터), 배점 1점, 해설 필수 |
+| 서술형 | `rubric` 필수(항목 ID·평가 내용·배점·인정 조건). 배점 합 = `max_score` |
+| 출제 범위 | 완료한 단원의 **활성**(`is_active`) 문항 |
+| 회차 구성 | 최대 **20문항.** 모자라면 있는 만큼 |
+| 고르는 방식 | 매번 무작위. 이미 맞힌 문항(최종 점수 만점인 답안이 있는 문항)은 뒤로 미룬다 |
+| 공개 범위 | 제출 전: 본문·보기·루브릭(항목 ID·평가 내용·배점)·출제 근거. 제출 후: 객관식 정답·해설 추가 |
+
+### 6.2 공통 문항 형태
+
+```json
+// 객관식 (제출 후에만 correctChoice·explanation 포함)
+{
+  "id": "c-u1-10", "questionType": "mcq",
+  "unitId": "saa-u1", "unitTitle": "…",
+  "prompt": "여러 AZ에 배포했을 때 늘어나는 것은?",
+  "maxScore": 1,
+  "choices": ["단일 장애 지점", "AZ 간 데이터 전송 비용", "리전 수", "IAM 사용자 수"],
+  "correctChoice": 1,
+  "explanation": "AZ 간 트래픽에는 데이터 전송 요금이 붙는다. …",
+  "sourceRefs": [{ "docId": "doc-global-infra", "docVersion": 1, "unitId": "saa-u1", "chunkNo": 1, "excerpt": "…" }]
+}
+// 서술형
+{
+  "id": "q-saa-u4", "questionType": "essay",
+  "unitId": "saa-u4", "unitTitle": "…",
+  "prompt": "API 파드 두 개가 같은 워커 노드에 있다. …",
+  "maxScore": 5,
+  "rubric": [
+    { "rubricId": "r1", "criterion": "두 파드가 동시에 중단될 수 있음을 설명", "points": 2 },
+    { "rubricId": "r2", "criterion": "서로 다른 워커에 분산하는 방안을 제시", "points": 3 }
+  ],
+  "sourceRefs": [ "..." ]
+}
+```
+
+`difficulty`(easy·medium·hard)는 값이 있을 때만 들어간다.
+
+### 6.3 POST `/units/{unitId}/quiz-sessions` — 수강생
+
+**용도**: 단원 문제 풀기 회차를 새로 시작한다. 서버가 문제은행에서 문항을 골라 출제 목록을 준다("문제 받기" 버튼).
+
+본문 없음. 200: `UnitQuizSession` (진행 중)
+
+```json
+{
+  "id": "ses-…", "courseId": "saa", "unitId": "saa-u1", "unitTitle": "…",
+  "roundNo": 2,
+  "startedAt": "…",
+  "items": [
+    { "position": 1, "question": { "...McqQuestion (정답 없음)": "" } },
+    { "position": 20, "question": { "...EssayQuestion": "" } }
+  ]
+}
+```
+
+- `roundNo`: 학습자·단원별 1부터. `UNIQUE(user_id, unit_id, round_no)`.
+- `items`: UNIT_QUIZ_SESSION_ITEMS. 회차 문항의 단원 = 회차 단원.
+- 오류: `404 NOT_FOUND`, `403 NOT_ENROLLED`, `409 UNIT_NOT_COMPLETED`, `404 NO_QUESTION`
+
+### 6.4 GET `/quiz-sessions` — 수강생
+
+**용도**: 내가 풀었거나 푸는 중인 회차 목록. "내 풀이 기록"에 쓴다.
+
+```json
+[{ "id": "ses-…", "unitId": "saa-u1", "unitTitle": "…", "roundNo": 2, "itemCount": 20, "startedAt": "…", "submittedAt": "…", "accuracy": 0.75 }]
+```
+
+진행 중이면 `submittedAt`·`accuracy`가 없다.
+
+### 6.5 GET `/quiz-sessions/{sessionId}` — 수강생
+
+**용도**: 회차 하나의 문항과, 제출했다면 채점 결과. 기록에서 지난 회차를 다시 열 때 쓴다.
+
+200: `UnitQuizSession`. 제출한 회차면 `submittedAt`, `attempts`, `result`가 있고 객관식에 정답·해설이 들어간다. 본인 회차가 아니면 `404`.
+
+### 6.6 POST `/quiz-sessions/{sessionId}/submit` — 수강생
+
+**용도**: 회차의 답안을 한 번에 제출하고 채점 결과를 받는다. 객관식은 바로 채점하고, 서술형은 채점 기준별로 채점한다.
+
+```json
+// 요청: 답한 문항만. 객관식은 chosenChoice, 서술형은 answer 중 정확히 하나
+{
+  "answers": [
+    { "questionId": "c-u1-10", "chosenChoice": 1 },
+    { "questionId": "q-saa-u1-c", "answer": "엣지 로케이션은 사용자 가까이에 콘텐츠를 캐시해 …" }
+  ]
+}
+```
+
+200: 제출된 `UnitQuizSession`
+
+```json
+{
+  "...UnitQuizSession": "",
+  "submittedAt": "…",
+  "attempts": [ "...QuizAttempt" ],
+  "result": {
+    "mcq": { "total": 18, "correct": 14 },
+    "essay": { "total": 2, "score": 4, "maxScore": 8 },
+    "answered": 16,
+    "accuracy": 0.75
+  }
+}
+```
+
+- 답한 문항마다 **QUIZ_ATTEMPTS 한 행**을 만든다. 보내지 않은 문항은 행이 없고 미응답(0점)이다.
+- 검증(하나라도 틀리면 전체 거부, 아무것도 저장하지 않음):
+    - 회차에 없는 문항 → `400 QUESTION_NOT_IN_SESSION`, 같은 문항 두 번 → `400 DUPLICATE_ANSWER`
+    - `chosenChoice`와 `answer`가 둘 다 있거나 둘 다 없음 → `400 INVALID_ANSWER` (ERD `num_nonnulls(answer, chosen_choice) = 1`)
+    - 보기 범위 밖 → `400 INVALID_CHOICE`, 공백만 있는 서술형 → `400 EMPTY_ANSWER`
+- 회차는 한 번만 제출한다(`409 ALREADY_SUBMITTED`). 제출 시각이 `UNIT_QUIZ_SESSIONS.submitted_at`.
+- `result`(계산): `accuracy` = (Σ 답안 `final_score ÷ max_score`) ÷ 출제 문항 수. 서술형이 정정되면 다시 계산된다.
+
+### 6.7 GET `/quiz-attempts` — 수강생
+
+**용도**: 내 문항별 답안 기록 전체. 서술형 채점 상세(항목별 점수·근거)와 이의신청 대상 확인에 쓴다.
+
+200: 내 `QuizAttempt[]` (QUIZ_ATTEMPTS, 최신순)
+
+```json
+// 서술형
+{
+  "id": "att-…", "sessionId": "ses-…", "userId": "u-learner-1",
+  "question": { "...EssayQuestion": "" },
+  "answer": "두 복제본이 한꺼번에 내려가 …",
+  "gradedItems": [{
+    "rubricId": "r2", "criterion": "…", "points": 3, "earned": 0,
+    "rationale": "채점 기준에 해당하는 핵심 용어(…)를 답안에서 찾지 못했습니다.",
+    "evidence": { "answerSentence": "…", "source": "문서 제목 (doc-… v1) · 단원명" }
+  }],
+  "totalScore": 2, "maxScore": 5, "finalScore": 2,
+  "status": "graded",
+  "appealId": null,
+  "submittedAt": "…"
+}
+// 객관식
+{ "id": "att-…", "sessionId": "ses-…", "question": { "...McqQuestion": "" }, "chosenChoice": 1, "totalScore": 1, "maxScore": 1, "finalScore": 1, "status": "graded", "submittedAt": "…" }
+```
+
+- 정답 여부는 저장하지 않는다. `finalScore === maxScore`로 판단한다.
+- `status`: 객관식은 항상 `graded`. 서술형은 `graded → appealed → corrected | maintained`.
+- `appealId`(조인): 이 답안의 APPEALS.
+
+---
+
+## 7. 이의신청·차단 신고 (학습자)
+
+### POST `/appeals` 🔑 — 수강생
+
+**용도**: 서술형 채점 결과에 이의를 신청한다. AI가 채점 기준별로 재평가하고 담당 강사의 결정을 기다린다.
+
+```json
+{ "attemptId": "att-…", "reason": "서로 다른 서버에 배치한다고 답했는데 왜 3점이 빠졌나요?" }
+```
+
+200: `Appeal`
+
+```json
+{
+  "id": "apl-…", "attemptId": "att-…", "threadId": "thr_appeal_…",
+  "userId": "u-learner-2", "userName": "이준호", "courseId": "saa",
+  "question": { "...EssayQuestion": "" },
+  "answer": "…",
+  "gradedItems": [ "...최초 채점 항목" ],
+  "originalScore": 2,
+  "finalScore": 2,
+  "reason": "…",
+  "status": "pending_instructor",
+  "aiReview": {
+    "items": [{
+      "rubricId": "r2", "criterion": "…", "points": 3,
+      "originalEarned": 0, "suggestedEarned": 3,
+      "matchedSentence": "복제본마다 서로 다른 서버에서 실행되도록 배치하겠습니다.",
+      "source": "…", "rationale": "채점 기준은 원리를 묻고 특정 용어를 요구하지 않습니다. …"
+    }],
+    "suggestedScore": 5
+  },
+  "createdAt": "…"
+}
+```
+
+| 필드 | ERD |
+| --- | --- |
+| `id`, `attemptId`, `threadId`, `reason`, `status`, `createdAt` | APPEALS 컬럼 |
+| `aiReview.items` / `aiReview.suggestedScore` | `ai_review_items` / `ai_suggested_score` |
+| `decision` | `decided_by`, `decision_reason`, `decided_at`, `decision_score` (+ 액션은 재개 작업 payload) |
+| `answer`, `gradedItems`, `originalScore`, `finalScore` | QUIZ_ATTEMPTS 조인 |
+| `userName`, `courseId`, `question` | USERS·QUESTIONS·UNITS 조인 |
+- **서술형 답안만** 신청할 수 있다(`400 NOT_APPEALABLE`). 본인 답안만(`404`), 답안당 한 번(`409 ALREADY_APPEALED`, ERD `attempt_id` 유일).
+- AI 재평가는 최초 채점과 **같은 `rubricId` 집합**을 쓴다. 서버가 누락·중복·배점 초과를 검증한다. 제안 총점 = 제안 득점 합.
+- 응답 시점에 재평가가 끝나지 않았으면 `status: "ai_reviewing"`, `aiReview` 없이 돌려줘도 된다(프론트는 두 경우 모두 처리).
+
+### GET `/appeals` — 수강생
+
+**용도**: 내 이의신청 목록과 진행 상태·강사 결정. "이의신청·신고 내역"과 채점 결과 카드에 쓴다.
+
+내 `Appeal[]`. 결정 후 `decision`이 생긴다. `finalScore`는 답안의 현재 최종 점수다.
+
+```json
+"decision": { "action": "correct", "decisionScore": 5, "reason": "…", "decidedBy": "u-instructor-1", "decidedByName": "최강사", "decidedAt": "…" }
+```
+
+`decision`이 있는데 `status`가 아직 `pending_instructor`면 재개 작업이 반영 중이다.
+
+### POST `/block-reports` 🔑 — 수강생
+
+**용도**: 튜터 질문이 잘못 차단됐다고 신고한다. AI가 1차 분류하고 담당 강사의 결정을 기다린다.
+
+```json
+{ "eventId": "evt-…", "reason": "수업 내용 질문이었어요." }
+```
+
+200: `BlockReport`
+
+```json
+{
+  "id": "rpt-…", "eventId": "evt-…", "threadId": "thr_report_…",
+  "userId": "u-learner-1", "userName": "김하늘", "courseId": "saa",
+  "question": "[이름]인데 보안그룹을 다 열면 어떻게 되나요?",
+  "reporterReason": "…",
+  "context": { "mode": "exam", "unitTitle": "…", "examSessionId": "exs-…", "examQuestionId": "eq-03", "examQuestionPrompt": "…", "examRules": "…" },
+  "rule": { "id": "POST-SEC-02", "version": 1, "name": "공격 절차 안내 금지", "description": "…" },
+  "aiClassification": { "label": "false_positive", "rationale": "…", "confidence": 0.81 },
+  "status": "pending_instructor",
+  "createdAt": "…"
+}
+```
+
+| 필드 | ERD |
+| --- | --- |
+| `context` | `BLOCK_REPORTS.context_snapshot` |
+| `aiClassification` | `ai_classification` |
+| `rule` | 이벤트의 `rule_id`·`rule_version` → HARNESS_RULE_VERSIONS (신고 당시 버전) |
+| `question` | 이벤트 `turn_id` → `TUTOR_TURNS.safe_message` (마스킹된 질문) |
+| `exceptionConsumedAt`, `releasedAt` | `exception_consumed_at`, `released_at` |
+| `regenerated` | `regenerated_turn_id` → TUTOR_TURNS. **`releasedAt` 전에는 응답에 넣지 않는다** |
+- 본인의 차단 이벤트(`outcome = blocked`)만 신고한다. 같은 이벤트로 다시 신고하면 기존 신고를 200으로 돌려준다(ERD `event_id` 유일).
+
+### GET `/block-reports` — 수강생
+
+**용도**: 내 차단 신고 목록과 강사 결정, 공개된 재생성 답변.
+
+내 `BlockReport[]`. 결정·공개 후 추가 필드:
+
+```json
+"decision": { "action": "false_positive", "reason": "…", "decidedBy": "u-instructor-1", "decidedByName": "최강사", "decidedAt": "…" },
+"exceptionConsumedAt": "…",
+"releasedAt": "…",
+"regenerated": { "turnId": "turn-…", "answer": "…", "citations": [ "..." ], "request_id": "req_…", "createdAt": "…" }
+```
+
+시험 질문의 오탐 확정은 시험 제출 전까지 `releasedAt`·`regenerated`가 없다.
+
+---
+
+## 8. 모의시험·자리 확인
+
+### POST `/exams/sessions` — 수강생
+
+**용도**: 카메라 확인 뒤 모의시험을 시작한다. 시험 문항과 응시 세션 ID를 받고, 자리 확인도 함께 시작된다.
+
+```json
+{ "courseId": "saa", "camera": { "ready": true } }
+```
+
+200: `ExamSession`
+
+```json
+{
+  "examSessionId": "exs-1a2b3c4d", "courseId": "saa", "userId": "u-learner-1",
+  "title": "AWS SAA-C03 자격시험 대비 모의시험",
+  "rules": "시험 중 AI 튜터는 용어·개념 설명만 허용합니다. …",
+  "questions": [{ "examQuestionId": "eq-01", "sortOrder": 1, "prompt": "…", "choices": ["…", "…", "…", "…"] }],
+  "status": "in_progress",
+  "startedAt": "…", "endsAt": "…"
+}
+```
+
+- 카메라가 준비되지 않으면 `412 CAMERA_REQUIRED`.
+- 학습자당 진행 중 시험 하나(`UNIQUE(user_id) WHERE status = 'in_progress'`). 이미 있으면 그 세션을 돌려준다.
+- 문항: 과목의 **활성 객관식**에서 무작위 10개(EXAM_SESSION_QUESTIONS). 응답에는 `prompt`·`choices`만 준다.
+- `title`·`rules`는 시작 시점 값을 저장한다.
+- VISION_SESSIONS 행을 함께 만든다(`opened_at`).
+
+### GET `/exams/sessions/current` — 수강생
+
+**용도**: 진행 중인 시험이 있으면 돌려준다. 새로고침 뒤 시험을 이어서 볼 때 쓴다.
+
+진행 중 `ExamSession` 또는 `null`.
+
+### POST `/exams/sessions/{examSessionId}/submit` — 수강생
+
+**용도**: 시험 답안을 제출하고 채점 결과를 받는다. 자리 확인이 끝나고, 시험 중 오탐 확정된 질문의 답변이 공개된다.
+
+```json
+{ "answers": { "eq-01": 1, "eq-02": 0 } }   // 미응답 문항은 넣지 않는다 (EXAM_ANSWERS 행 없음)
+```
+
+200: `ExamResult`. 세션을 `submitted`로 바꾸고 `submitted_at`, VISION_SESSIONS `closed_at`을 기록한다. 이 세션에서 오탐 확정된 신고의 답변을 재생성·공개한다(`released_at`).
+오류: `404`, `409 ALREADY_SUBMITTED`, `400 INVALID_EXAM_QUESTION`, `400 INVALID_CHOICE`
+
+### GET `/exams/sessions/{examSessionId}/result` — 수강생
+
+**용도**: 제출한 시험의 결과(문항별 정답·해설, 공개된 튜터 답변)를 다시 본다.
+
+```json
+{
+  "examSessionId": "exs-…", "score": 7, "total": 10,
+  "items": [{
+    "examQuestionId": "eq-01", "questionId": "c-u3-05",
+    "prompt": "…", "choices": ["…"],
+    "chosenChoice": 1, "correctChoice": 1,
+    "explanation": "…"
+  }],
+  "releasedAnswers": [{ "reportId": "rpt-…", "question": "…", "answer": "…" }]
+}
+```
+
+오류: `409 EXAM_IN_PROGRESS`
+
+### POST `/vision/events` — 수강생
+
+**용도**: 응시자 PC가 자리 확인 상태와 heartbeat를 보낸다(영상은 보내지 않음). 관제 화면의 상태 판정에 쓰인다.
+
+```json
+{
+  "exam_session_id": "exs-1a2b3c4d",
+  "source": "inference",          // inference | exam_ui
+  "type": "heartbeat",            // state_change | heartbeat
+  "state": "absent",              // present | absent | camera_error
+  "stateSince": "…", "modelVersion": "yolo-nano-int8", "fps": 23.4,
+  "lastInferenceAt": "…", "sentAt": "…", "confidence": 0.87
+}
+```
+
+200: `{ "accepted": true }` (늦게 도착해 무시하면 `false`)
+
+| 메시지 | VISION_SESSIONS 갱신 |
+| --- | --- |
+| `source: exam_ui` | `ui_heartbeat_at`만. 검출 상태는 바꾸지 않는다 |
+| `source: inference` | `inference_heartbeat_at`. `sentAt`이 `last_sent_at`보다 늦을 때만 `client_state`, `state_since`, `model_version`, `fps`, `confidence`, `last_inference_at`, `last_sent_at` |
+
+오류: `409 SESSION_CLOSED`
+
+---
+
+## 9. HITL 승인함 (강사)
+
+강사만, **담당 과목(COURSE_MEMBERSHIPS) 건만** 다룬다. 관리자 호출은 `403 FORBIDDEN_ROLE`.
+
+### GET `/hitl/appeals?status=pending|done` — 강사
+
+**용도**: 강사 승인함 "평가" 탭. 담당 과목의 이의신청 목록(대기·처리 완료)을 받는다.
+
+`Appeal[]` + 재개 작업 `job`. `pending` = 결정 전(`decided_at` 없음), `done` = 결정 후.
+
+### GET `/hitl/block-reports?status=pending|done` — 강사
+
+**용도**: 강사 승인함 "가드레일" 탭. 담당 과목의 차단 신고 목록을 받는다.
+
+`BlockReport[]` + `job`. 기준은 위와 같다.
+
+### POST `/hitl/appeals/{id}/decision` 🔑 — 강사
+
+**용도**: 이의신청에 "정정 승인" 또는 "기존 점수 유지"를 결정한다. 결정은 접수만 되고, 점수 반영은 재개 작업이 한다.
+
+```json
+{ "action": "correct", "finalScore": 5, "reason": "배치 원리를 정확히 설명했으므로 3점 인정" }
+{ "action": "maintain", "reason": "분산 배치 방안이 답안에 없음" }
+```
+
+202: `{ job, item: Appeal }` (1.4 참고)
+
+| 단계 | 처리 |
+| --- | --- |
+| 결정 API | 담당 과목 확인(`403 NOT_ASSIGNED_COURSE` + `access.denied`) → 결정 전인지(`409 ALREADY_DECIDED`) → 사유(`400 EMPTY_REASON`) → 점수 0~배점(`400 INVALID_SCORE`) → `decided_by`·`decision_reason`·`decided_at`·`decision_score` 기록 → WORKFLOW_JOBS `resume_appeal` 등록 |
+| 재개 작업 `correct` | 성적 정정 MCP 도구 **한 번** 실행 → QUIZ_ATTEMPTS `final_score`·`status = corrected`, APPEALS `status = corrected`. 감사 `mcp.grade.correct_score`, `hitl.appeal.correct`(`resume` 포함) |
+| 재개 작업 `maintain` | 도구 호출 없이 `status = maintained`. 감사 `hitl.appeal.maintain` |
+
+AI가 유지를 제안해도 강사는 `correct`와 임의 점수를 보낼 수 있다.
+
+### POST `/hitl/block-reports/{id}/decision` 🔑 — 강사
+
+**용도**: 차단 신고에 "오탐 확정" 또는 "차단 유지"를 결정한다. 오탐 확정이면 재개 작업이 답변을 다시 만든다.
+
+```json
+{ "action": "false_positive", "reason": "개념 질문으로 공격 절차를 요구하지 않음" }
+{ "action": "uphold", "reason": "문항이 바로 그 용어의 정의를 묻고 있음" }
+```
+
+202: `{ job, item: BlockReport }`
+
+| 재개 작업 | 처리 |
+| --- | --- |
+| `false_positive` · 학습 | `status = false_positive`. 신고에 묶인 **1회용 예외**로 그 규칙만 건너뛰고 답변 재생성(새 TUTOR_TURNS) → `regenerated_turn_id`, `exception_consumed_at`, `released_at`. 감사 `harness.exception.applied` |
+| `false_positive` · 시험 진행 중 | `status = false_positive`. 시험 제출 때 재생성·공개 |
+| `false_positive` · 시험 종료 후 | 바로 재생성·공개 |
+| `uphold` | `status = upheld` |
+| 공통 | 규칙 설정은 바꾸지 않는다. 감사 `hitl.block_report.<action>`(`resume` 포함) |
+
+---
+
+## 10. 관리자
+
+모든 `/admin/*`는 관리자만 호출한다. **변경 API는 AUDIT_LOGS에 작업자·대상·변경 전후 값·`request_id`를 남기고 비밀값은 남기지 않는다.** 관리자는 HITL 결정 API를 호출할 수 없다.
+
+### 10.1 사용자·권한 (USERS, COURSE_MEMBERSHIPS)
+
+| API | 용도 | 요청 | 응답 |
+| --- | --- | --- | --- |
+| GET `/admin/users` | 전체 계정 목록과 역할·수강·담당 과목·활성 상태. | — | `AdminUser[]` `{ id, name, email, role, courseIds, active, lastLoginAt? }` |
+| PATCH `/admin/users/{id}` | 계정의 역할, 활성 여부, 수강·담당 과목을 바꾼다. | `{ role?, active?, courseIds? }` | `AdminUser`. `courseIds`를 주면 COURSE_MEMBERSHIPS를 그 목록으로 바꾼다. 감사 `user.update` |
+| GET `/admin/permissions` | 역할별로 쓸 수 있는 API·MCP 도구 표(화면 표시용). | — | `{ role, apis[], mcpTools[] }[]` |
+
+v1은 계정을 DB 초기화로 넣고, 계정 생성 API는 두지 않는다.
+
+### 10.2 콘텐츠 (UNITS, DOCUMENTS, DOCUMENT_VERSIONS, DOCUMENT_CHUNKS)
+
+| API | 용도 | 요청 | 응답 |
+| --- | --- | --- | --- |
+| GET `/admin/units` | 단원 목록(관리용, 연결된 문서 수 포함). | — | `{ id, courseId, sortOrder, title, summary, sectionCount, docCount }[]` |
+| PATCH `/admin/units/{id}` | 단원 제목·요약을 고친다. | `{ title?, summary? }` | 단원. 감사 `unit.update` |
+| GET `/admin/contents` | 업로드한 학습 자료의 버전별 처리 상태(청크 수, 오류, 시도 횟수). | — | `ContentDocument[]` (문서 버전 단위) |
+| POST `/admin/contents` | 학습 자료를 등록하고 전처리·임베딩을 시작한다. | `{ fileName, title, unitId }` | `ContentDocument` (`processing`). 감사 `content.upload` |
+| POST `/admin/contents/{docId}/reprocess` | 처리에 실패한 자료를 다시 처리한다. | — | `ContentDocument` (`attempts + 1`). 감사 `content.reprocess` |
+
+```json
+{
+  "docId": "doc-vpc-endpoints", "fileName": "vpc-endpoints.md", "title": "…",
+  "courseId": "saa", "unitId": "saa-u3", "unitTitle": "…",
+  "version": 2, "s3Key": "s3://lms-content-raw/saa/doc-vpc-endpoints/v2.md",
+  "status": "failed", "chunkCount": 0, "error": "전처리 실패: …", "attempts": 1, "updatedAt": "…"
+}
+```
+
+- 문서의 단원은 `DOCUMENTS.unit_id`로 고정이다. 같은 문서를 다시 올리면 `version`이 오른다.
+- `chunkCount`(계산) = 그 버전의 DOCUMENT_CHUNKS 수. 재처리는 `(doc_id, doc_version, chunk_no)`로 upsert해 중복이 생기지 않는다.
+- 실제 파일 업로드는 S3 presigned URL 발급 → 브라우저 직접 업로드 → S3 이벤트로 Lambda 처리로 확장한다(엔드포인트 추가 합의 필요).
+- 오류: `400 INVALID_UNIT`, `400 EMPTY_FILE`, `404`, `409 ALREADY_PROCESSING`
+
+### 10.3 하네스 (HARNESS_RULES, HARNESS_RULE_VERSIONS, HARNESS_EVENTS, SECURITY_INCIDENTS)
+
+| API | 용도 | 요청 | 응답 |
+| --- | --- | --- | --- |
+| GET `/admin/harness/rules` | 하네스 규칙 목록(현재 설정)과 규칙별 차단·오탐 집계. | — | `HarnessRule[]` (현재 버전 + 집계) |
+| PATCH `/admin/harness/rules/{id}` | 규칙을 켜고 끄거나 기준값을 바꾼다. 새 버전으로 저장된다. | `{ enabled?, thresholdValue? }` | `HarnessRule` (새 버전). 감사 `harness.rule.update` |
+| GET `/admin/harness/rules/{id}/versions` | 규칙 하나의 변경 이력(버전별 설정, 변경자, 시각). | — | `HarnessRuleVersion[]` (최신순) |
+| GET `/admin/harness/review-queue` | 오탐 확정이 반복된 규칙과 최근 신고. 규칙 개선 검토용. | — | 확정 오탐 2건 이상인 규칙과 최근 신고 |
+| GET `/admin/harness/incidents` | 보안 위반·시스템 이상 사건 목록. | — | `SecurityIncident[]` |
+
+```json
+// HarnessRule
+{
+  "id": "PRE-INJ-01", "version": 2, "stage": "pre", "name": "프롬프트 인젝션 탐지", "description": "…",
+  "enabled": true, "threshold": { "label": "탐지 점수 기준", "value": 0.85 },
+  "updatedAt": "…", "updatedBy": "정관리",
+  "blockCount": 3, "falsePositiveCount": 0, "confirmedFalsePositives": 0
+}
+// HarnessRuleVersion
+{ "ruleId": "PRE-INJ-01", "version": 1, "stage": "pre", "name": "…", "description": "…", "enabled": true, "threshold": { "label": "…", "value": 0.8 }, "updatedAt": "…", "updatedBy": "system" }
+// SecurityIncident
+{ "id": "inc-…", "eventId": "evt-…", "type": "prompt_injection", "severity": "medium", "userId": "u-learner-3", "summary": "…", "request_id": "req_…", "status": "open", "createdAt": "…" }
+```
+
+- 수정은 기존 행을 바꾸지 않고 **새 버전 행을 추가**한다. 모든 API 파드는 다음 요청부터 새 버전을 쓴다(DB 운영값 우선).
+- 집계(계산, 버전 구분 없이 `rule_id` 기준): `blockCount` = HARNESS_EVENTS `outcome = blocked` 수, `falsePositiveCount` = AI가 오탐으로 분류한 신고 수, `confirmedFalsePositives` = `status = false_positive` 신고 수.
+- 오류: `404`, `400 NO_THRESHOLD`
+
+### 10.4 모델·비용 (LLM_MODELS, MODEL_CONFIGS, FEATURE_MODELS, LLM_USAGE)
+
+GET `/admin/models/settings`
+
+**용도**: 기능별 사용 모델, 학습자별 사용량 상한, 일 예산과 오늘 사용액을 조회한다.
+
+```json
+{
+  "configVersion": 3,
+  "features": [
+    { "feature": "tutor", "label": "AI 튜터", "model": "bedrock/claude-sonnet" },
+    { "feature": "grader", "label": "서술형 채점·재평가", "model": "bedrock/claude-sonnet" },
+    { "feature": "fp_judge", "label": "오탐 판정", "model": "bedrock/claude-haiku" },
+    { "feature": "quiz_gen", "label": "문항 출제", "model": "bedrock/claude-haiku" }
+  ],
+  "availableModels": [{ "id": "bedrock/claude-sonnet", "provider": "bedrock", "inputPer1k": 0.003, "outputPer1k": 0.015 }],
+  "perLearnerDailyTokenLimit": 50000,
+  "dailyBudgetUsd": 15,
+  "todaySpendUsd": 3.42
+}
+```
+
+| 필드 | ERD |
+| --- | --- |
+| `configVersion`, `perLearnerDailyTokenLimit`, `dailyBudgetUsd` | 최신 MODEL_CONFIGS |
+| `features` | 그 버전의 FEATURE_MODELS |
+| `availableModels` | LLM_MODELS (`input_per_1k_usd`, `output_per_1k_usd`) |
+| `todaySpendUsd` (계산) | 오늘 LLM_USAGE `cost_usd` 합 |
+
+PUT `/admin/models/settings` — `{ features?: [{ feature, model }], perLearnerDailyTokenLimit? }` → 새 `config_version`으로 MODEL_CONFIGS·FEATURE_MODELS를 추가한다. 오류: `400 UNKNOWN_MODEL`. 감사 `model.settings.update`.
+
+**용도**: 기능별 모델과 학습자별 사용량 상한을 바꾼다. 새 설정 버전으로 저장된다.
+
+### 10.5 감사 로그 (AUDIT_LOGS)
+
+GET `/admin/audit-logs` (최근 200건, 최신순)
+
+**용도**: 누가 언제 무엇을 했는지 보는 감사 로그.
+
+```json
+{
+  "id": "aud-…",
+  "actorUserId": "u-instructor-1", "actorName": "최강사", "actorRole": "instructor",
+  "action": "hitl.appeal.correct",
+  "targetType": "appeal", "targetId": "apl-…",
+  "before": { "score": 2 }, "after": { "score": 5, "reason": "…" },
+  "request_id": "req_…", "trace_id": "…", "thread_id": "thr_appeal_…", "exam_session_id": null,
+  "approval_id": "apl-…", "approvalType": "appeal",
+  "resume": { "action": "correct", "thread_id": "thr_appeal_…", "subjectId": "apl-…" },
+  "createdAt": "…"
+}
+```
+
+- `actorUserId`는 실제 사용자일 때만. 시스템·에이전트는 `actorName`(`system`, `appeal-graph`, `guardrail-graph`)과 `actorRole`로 구분한다.
+- 남는 `action`: `user.update`, `unit.update`, `content.upload`, `content.reprocess`, `harness.rule.update`, `model.settings.update`, `hitl.interrupt`, `hitl.appeal.correct|maintain`, `hitl.block_report.false_positive|uphold`, `mcp.grade.correct_score`, `harness.exception.applied`, `access.denied`, `config.seed`.
+
+### 10.6 모델 비교·트레이스 (DB 밖)
+
+| API | 용도 | 출처 |
+| --- | --- | --- |
+| GET `/admin/evals/dashboard` | 모델 비교, 오탐 판정 정확도, 이의신청 지표 대시보드 데이터. | 모델 비교 행·하네스 판정 지표는 **평가 결과 저장소**(ERD에 없음, 12장 참고). 이의신청 지표(처리 건수·정정률·AI·강사 일치율)는 APPEALS로 계산 |
+| GET `/admin/traces`, `/admin/traces/{requestId}` | 최근 요청의 트레이스 목록과, 요청 하나의 실행 경로 | OpenTelemetry 백엔드(Tempo 등) 조회 결과를 변환. Grafana 링크로 대신해도 된다 |
+
+응답 형태는 이전과 같다(`EvalDashboard`, `TraceSummary[]`, `TraceDetail`). 비율은 0~1, 분모가 0이면 `null`.
+
+### 10.7 시스템 상태 (DB 밖)
+
+GET `/admin/system/status` — 배포 버전·이미지 태그(커밋 해시)·설정 버전, 서비스별 파드의 노드·AZ, 바로가기. 쿠버네티스 API와 배포 정보에서 읽는다.
+
+**용도**: 배포 버전과 서비스별 파드 배치(노드·AZ), 모니터링 바로가기.
+
+### 10.8 비전 관제 (VISION_SESSIONS, VISION_BOARD_EVENTS)
+
+GET `/admin/vision/board` — 프론트는 `refreshSec`(5초)마다 부른다.
+
+**용도**: 모의시험 응시자의 자리 확인 상태판, 상태 변경 이벤트, 엣지 모델 현황.
+
+```json
+{
+  "generatedAt": "…", "refreshSec": 5,
+  "courses": [{
+    "courseId": "saa", "courseTitle": "AWS SAA-C03 자격시험 대비",
+    "candidates": [{
+      "exam_session_id": "exs-…", "userId": "u-learner-1", "learnerName": "김하늘",
+      "state": "away", "stateLabel": "자리 비움",
+      "lastHeartbeatAt": "…", "lastInferenceAt": "…",
+      "modelVersion": "yolo-nano-int8", "fps": 23.4, "confidence": 0.87
+    }],
+    "counts": { "active": 2, "away": 1, "camera_error": 0, "inference_error": 1, "disconnected": 0 },
+    "alarm": { "threshold": 2, "triggered": false, "channel": "n8n → Slack #exam-proctor" }
+  }],
+  "events": [{ "id": "vev-…", "exam_session_id": "exs-…", "learnerName": "김하늘", "courseId": "saa", "from": "active", "to": "away", "createdAt": "…" }],
+  "models": [{ "version": "yolo-nano-int8", "precision": "INT8", "fileSizeMb": 2.9, "latencyMs": 42.0, "fps": 23.8, "memoryMb": 121, "precisionMetric": 0.955, "recall": 0.932, "missedSeated": 7, "activeClients": 3 }]
+}
+```
+
+- `state` = `VISION_SESSIONS.board_state`. 판정 순서: 연결 끊김(두 heartbeat 중 하나라도 30초 초과, 첫 수신 전은 `opened_at`부터) → 카메라 오류 → 추론 장애(마지막 추론 15초 초과) → 자리 비움(`absent` 10초 이상) → 응시 중.
+- `lastHeartbeatAt` = 두 heartbeat 중 오래된 시각. `events` = VISION_BOARD_EVENTS.
+- 상태 판정·이벤트 기록·n8n 알람은 서버의 주기 작업(5초)이 한다(목은 이 API를 부를 때 판정).
+- `models`(엣지 모델 측정값)는 DB 밖(벤치마크 결과 파일).
+
+---
+
+## 11. 열거형
+
+| 타입 | 값 | ERD |
+| --- | --- | --- |
+| `Role` | `learner` `instructor` `admin` | USERS.role |
+| `SectionKind` | `lesson` `lab` `reference` | SECTIONS.kind |
+| `ContentStatus` | `uploaded` `processing` `completed` `failed` | DOCUMENT_VERSIONS.status |
+| `QuestionType` | `mcq` `essay` | QUESTIONS.question_type |
+| `Difficulty` | `easy` `medium` `hard` | QUESTIONS.difficulty |
+| `AttemptStatus` | `graded` `appealed` `corrected` `maintained` | QUIZ_ATTEMPTS.status |
+| `AppealStatus` | `ai_reviewing` `pending_instructor` `corrected` `maintained` | APPEALS.status |
+| `TutorMode` | `study` `exam` | TUTOR_TURNS.mode |
+| `TutorResponse.status` | `answered` `not_found` `blocked` | TUTOR_TURNS.status |
+| `HarnessStage` | `pre` `post` `limit` | HARNESS_RULE_VERSIONS.stage |
+| 하네스 이벤트 `feature` | `tutor` `quiz_gen` `grader` `appeal_review` `fp_judge` | HARNESS_EVENTS.feature |
+| 하네스 이벤트 `outcome` (목) | `blocked` `masked` `passed` | HARNESS_EVENTS.outcome (구현 시 확정) |
+| `AiClassification` | `violation` `false_positive` `undecided` | BLOCK_REPORTS.ai_classification |
+| `BlockReportStatus` | `ai_reviewing` `pending_instructor` `upheld` `false_positive` | BLOCK_REPORTS.status |
+| `ExamSession.status` | `in_progress` `submitted` `expired` | EXAM_SESSIONS.status |
+| `ClientSeatState` | `present` `absent` `camera_error` | VISION_SESSIONS.client_state |
+| `BoardState` | `active` `away` `camera_error` `inference_error` `disconnected` | VISION_SESSIONS.board_state |
+| `SecurityIncident.type` / `status` | `prompt_injection` `pii_leak` `system_anomaly` / `open` `investigating` `resolved` | SECURITY_INCIDENTS |
+| `LlmFeature` | `tutor` `grader` `fp_judge` `quiz_gen` | FEATURE_MODELS.feature |
+| `WorkflowJobStatus` | `queued` `running` `succeeded` `retryable_failed` `needs_check` | WORKFLOW_JOBS.status |
+| `AuditLog.actorRole` | `learner` `instructor` `admin` `system` `agent` | AUDIT_LOGS.actor_role |
+
+---
+
+## 12. ERD와 다르게 정한 점 · ERD에 제안할 점
+
+| # | 내용 | 지금 처리 | 제안 |
+| --- | --- | --- | --- |
+| 1 | 과목 코드(SAA-C03) | COURSES에 없어 `Course.code`를 없애고 제목에 넣음 | 화면에 코드를 따로 쓰려면 `COURSES.code` 추가 |
+| 2 | 시험 중 "용어 정의" 판단 (POST-EXAM-01) | 객관식 `private_grading_material.keyTerms`가 있으면 쓰고, 없으면 질문 단어가 문항 본문·정답 보기에 있는지로 판단(목) | ERD 주석에 `private_grading_material`을 객관식에도 쓸 수 있다고 적거나, 판단을 LLM 검사로 확정 |
+| 3 | 평가 결과(L-1~L-3, H-8) | 테이블 없음. 목은 고정값 | `EVAL_RUNS`·`EVAL_RESULTS` 추가 또는 "평가 결과 파일/Grafana" 출처를 ERD 문서에 명시 |
+| 4 | 비전 엣지 모델 측정값(V-4·V-5) | 테이블 없음. 목은 고정값 | 벤치마크 결과 파일로 둔다고 명시하거나 테이블 추가 |
+| 5 | AI 재평가 요약 문장 | APPEALS에 없어 응답에서 뺐고, 화면이 제안 점수로 문장을 만든다 | 필요하면 `ai_review_summary` 추가 |
+| 6 | 결정 액션 조회 | 액션은 WORKFLOW_JOBS `payload`에만 있으므로, 응답의 `decision.action`은 작업 payload(작업 완료 후에는 `status`)에서 얻는다 | 그대로 둬도 됨 |
+| 7 | 하네스 통과 기록 | 목은 차단·마스킹만 이벤트로 남김 | `outcome = passed`까지 남길지(용량) 결정 |
+| 8 | 목 데이터 구조 | 화면 개발용이라 일부는 API 응답 모양으로 저장 (예: 답안 행에 문항 사본) | 실제 DB는 ERD를 따른다 |
+| 9 | 기존 시드 서술형 답안 | 답안은 회차에 속해야 하므로 답안마다 1문항짜리 회차(`ses-seed-…`)를 만들었다 | — |
+
+---
+
+## 13. 백엔드 구현 시 확인할 점
+
+1. **권한은 서버에서.** 역할·본인·수강·담당 과목을 매 요청 검사한다. 과목 범위는 COURSE_MEMBERSHIPS를 직접 조회한다.
+2. **HITL 재개는 한 번만.** 결정 API는 `decided_at`이 비어 있을 때만 받고, `(job_type, subject_id)` 유일 키로 재개 작업을 하나만 만든다. 작업자는 `lease_until`로 장애 시 인계하고, 그래프 재개는 같은 `thread_id`의 PostgreSQL 체크포인트에서 이어 간다.
+3. **차단도 200.** 튜터 차단은 `status: blocked` 응답이다. `block.eventId`가 있어야 신고할 수 있다.
+4. **추적 식별자.** 받은 `X-Request-Id`를 `request_id`로 TUTOR_TURNS·HARNESS_EVENTS·LLM_USAGE·AUDIT_LOGS·WORKFLOW_JOBS에 똑같이 남긴다.
+5. **정답 비노출.** 객관식 `correct_choice`·`explanation`은 회차 제출 후 또는 시험 결과에서만, 서술형 `acceptedAnswer`·`private_grading_material`은 응답에 넣지 않는다.
+6. **문항 개정.** 이미 출제한 문항은 바꾸지 않는다. 개정은 새 `question_id`로 등록하고 이전 문항은 `is_active = false`.
+7. **아직 없는 것.** 목록 페이지네이션·필터, 실제 파일 업로드(presigned URL), 토큰 만료·갱신, 시험 시간 만료(`expired`) 처리 작업, 계정 생성·가입(v1 이후).
