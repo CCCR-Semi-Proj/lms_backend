@@ -25,7 +25,7 @@
 
 | 헤더 | 필수 | 설명 |
 | --- | --- | --- |
-| `Authorization: Bearer <token>` | 공개 API 외 전부 | 목 토큰은 `mock.<userId>` |
+| `Authorization: Bearer <token>` | 공개 API 외 전부 | 백엔드 토큰은 서명된 JWT이며 목 서버는 `mock.<userId>`를 사용한다 |
 | `X-Request-Id` | 전부 | 프론트가 요청마다 만든다(`req_` + 16자리). 서버는 이 값을 `request_id`로 하네스 이벤트·LLM 사용량·감사 로그·오류 응답에 남긴다 |
 | `Idempotency-Key` | 🔑 표시 API | 상태를 바꾸는 HITL 요청의 중복 실행 방지 |
 
@@ -185,7 +185,7 @@ ID는 문자열이며 프론트는 형식을 해석하지 않는다.
 { "email": "learner1@lms.test", "password": "••••" }
 // 200
 {
-  "token": "mock.u-learner-1",
+  "token": "<signed JWT>",
   "user": { "id": "u-learner-1", "name": "김하늘", "email": "learner1@lms.test", "role": "learner", "courseIds": ["saa"] }
 }
 ```
@@ -193,6 +193,7 @@ ID는 문자열이며 프론트는 형식을 해석하지 않는다.
 - 서버는 `USERS.password_hash`로 검증하고 `last_login_at`을 갱신한다. 목 시드 계정은 비밀번호를 검사하지 않는다.
 - `courseIds`(계산): COURSE_MEMBERSHIPS. 수강생은 수강 과목, 강사는 담당 과목, 관리자는 빈 배열.
 - 비활성(`active = false`) 계정은 `401 INVALID_CREDENTIALS`.
+- JWT의 만료 시간은 기본 120분이다. 클라이언트는 토큰을 Bearer 헤더에 전달하고, 만료 시 `401 UNAUTHORIZED`를 받으면 토큰을 지우고 로그인 화면으로 이동한다.
 
 ### GET `/auth/me` — 모두
 

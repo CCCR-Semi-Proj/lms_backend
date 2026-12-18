@@ -1,0 +1,134 @@
+import sys
+from argparse import Namespace
+from datetime import datetime, timedelta, timezone
+from secrets import token_urlsafe
+from uuid import uuid4
+
+import jwt
+import psycopg
+import pytest
+from alembic import command
+from alembic.config import Config
+from fastapi.testclient import TestClient
+from psycopg import sql
+
+from app.backend.auth import accounts, bootstrap_admin
+from app.backend.auth.security import JWT_ALGORITHM, password_hash
+from app.main import app
+
+PASSWORD = "example-test-account-password"
+LEARNER_EMAIL = "learner@lms.test"
+LOGIN = "/api/v1/auth/login"
+ME = "/api/v1/auth/me"
+
+
+@pytest.fixture
+def auth(monkeypatch):
+    schema = "test_auth_" + uuid4().hex
+    key = token_urlsafe(32)
+    monkeypatch.setenv("JWT_SECRET_KEY", key)
+    monkeypatch.setenv("JWT_ACCESS_TOKEN_TTL_MINUTES", "120")
+    monkeypatch.setattr(accounts, "AUTH_SCHEMA", schema)
+    config = Config("alembic.ini", cmd_opts=Namespace(x=[f"schema={schema}"]))
+    config.set_main_option("path_separator", "os")
+
+    with psycopg.connect(autocommit=True, connect_timeout=5) as db:
+        if db.info.host not in {"localhost", "127.0.0.1", "::1"} or db.info.dbname != "lms":
+            pytest.fail("테스트는 로컬 lms DB에서만 실행하세요.")
+        try:
+            command.upgrade(config, "head")
+            db.execute(sql.SQL("SET search_path TO {}").format(sql.Identifier(schema)))
+            db.execute(
+                """
+                INSERT INTO users (user_id, email, name, role, password_hash)
+                VALUES ('learner', %s, '수강생', 'learner', %s)
+                """,
+                (LEARNER_EMAIL, password_hash.hash(PASSWORD)),
+            )
+            db.execute("INSERT INTO courses (course_id, title) VALUES ('saa', 'AWS SAA')")
+            db.execute("INSERT INTO course_memberships VALUES ('learner', 'saa')")
+            with TestClient(app) as client:
+                yield client, db, key
+        finally:
+            db.execute(sql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(sql.Identifier(schema)))
+
+
+def bearer(token):
+    return {"Authorization": f"Bearer {token}"}
+
+
+def test_login_and_me_reflect_current_course_membership(auth):
+    client, db, _ = auth
+    response = client.post(LOGIN, json={"email": LEARNER_EMAIL, "password": PASSWORD})
+    assert response.status_code == 200
+    assert response.headers["Cache-Control"] == "no-store"
+    user = {"id": "learner", "name": "수강생", "email": LEARNER_EMAIL, "role": "learner", "courseIds": ["saa"]}
+    assert response.json()["user"] == user
+    assert db.execute("SELECT last_login_at FROM users WHERE user_id = 'learner'").fetchone()[0]
+
+    headers = bearer(response.json()["token"])
+    me = client.get(ME, headers=headers)
+    assert me.status_code == 200
+    assert me.json() == user
+    db.execute("DELETE FROM course_memberships WHERE user_id = 'learner'")
+    assert client.get(ME, headers=headers).json() == {**user, "courseIds": []}
+
+
+def test_invalid_credentials_and_deactivated_account(auth):
+    client, db, _ = auth
+    headers = {"X-Request-Id": "req_3f1c9a0b2d4e5f60"}
+    wrong_password = client.post(LOGIN, json={"email": LEARNER_EMAIL, "password": "wrong"}, headers=headers)
+    missing_user = client.post(LOGIN, json={"email": "missing@lms.test", "password": PASSWORD}, headers=headers)
+    assert wrong_password.status_code == missing_user.status_code == 401
+    assert wrong_password.json() == missing_user.json() == {
+        "code": "INVALID_CREDENTIALS",
+        "message": "이메일 또는 비밀번호가 올바르지 않습니다.",
+        "request_id": headers["X-Request-Id"],
+    }
+    assert db.execute("SELECT last_login_at FROM users WHERE user_id = 'learner'").fetchone() == (None,)
+
+    token = client.post(LOGIN, json={"email": LEARNER_EMAIL, "password": PASSWORD}).json()["token"]
+    db.execute("UPDATE users SET active = false WHERE user_id = 'learner'")
+    disabled_login = client.post(LOGIN, json={"email": LEARNER_EMAIL, "password": PASSWORD})
+    disabled_token = client.get(ME, headers=bearer(token))
+    assert disabled_login.status_code == disabled_token.status_code == 401
+    assert disabled_login.json()["code"] == "INVALID_CREDENTIALS"
+    assert disabled_token.json()["code"] == "UNAUTHORIZED"
+
+
+def test_missing_expired_and_bad_signature_tokens(auth):
+    client, _, key = auth
+    valid_token = client.post(LOGIN, json={"email": LEARNER_EMAIL, "password": PASSWORD}).json()["token"]
+    claims = jwt.decode(valid_token, options={"verify_signature": False})
+    now = datetime.now(timezone.utc)
+    expired = jwt.encode(
+        {**claims, "iat": now - timedelta(hours=2), "exp": now - timedelta(hours=1)},
+        key,
+        algorithm=JWT_ALGORITHM,
+    )
+    bad_signature = jwt.encode(claims, token_urlsafe(32), algorithm=JWT_ALGORITHM)
+    for headers in ({}, bearer(expired), bearer(bad_signature), bearer("mock.learner")):
+        response = client.get(ME, headers=headers)
+        assert response.status_code == 401
+        assert response.headers["WWW-Authenticate"] == "Bearer"
+        assert response.json()["code"] == "UNAUTHORIZED"
+
+
+def test_bootstrap_creates_admin_without_replacing_existing_account(auth, monkeypatch):
+    client, db, _ = auth
+    email = "admin@lms.test"
+    monkeypatch.setattr(sys, "argv", ["bootstrap_admin", "--email", email, "--name", "관리자"])
+    monkeypatch.setattr(bootstrap_admin, "getpass", lambda _: PASSWORD)
+    bootstrap_admin.main()
+    db.execute("INSERT INTO course_memberships VALUES ('u-admin-1', 'saa')")
+
+    monkeypatch.setattr(bootstrap_admin, "getpass", lambda _: "different-admin-password")
+    with pytest.raises(SystemExit) as duplicate:
+        bootstrap_admin.main()
+    assert duplicate.value.code == 1
+
+    response = client.post(LOGIN, json={"email": email, "password": PASSWORD})
+    assert response.status_code == 200
+    user = response.json()["user"]
+    assert user == {"id": "u-admin-1", "name": "관리자", "email": email, "role": "admin", "courseIds": []}
+    assert client.get(ME, headers=bearer(response.json()["token"])).json() == user
