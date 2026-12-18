@@ -166,7 +166,7 @@ def test_learning_lists_only_enrolled_courses_and_checks_current_role(auth):
         assert response.json()["code"] == "FORBIDDEN_ROLE"
 
 
-def test_unit_summaries_track_only_the_current_learners_completions(auth):
+def test_unit_list_and_detail_track_only_the_current_learners_completions(auth):
     client, db, _ = auth
     db.execute(
         """
@@ -174,10 +174,11 @@ def test_unit_summaries_track_only_the_current_learners_completions(auth):
         VALUES ('u2', 'saa', 2, '두 번째 단원', NULL), ('u1', 'saa', 1, '첫 단원', '요약');
         INSERT INTO documents VALUES ('doc', 'u1', 'first.md');
         INSERT INTO document_versions (doc_id, version, title, s3_key, status, updated_at)
-        VALUES ('doc', 1, '첫 단원', 'first.md', 'completed', now());
+        VALUES ('doc', 1, '원본 제목', 'first.md', 'completed', now()),
+            ('doc', 2, '개정 제목', 'second.md', 'completed', now());
         INSERT INTO sections (section_id, unit_id, doc_id, doc_version, kind, sort_order, title, body)
-        VALUES ('s2', 'u1', 'doc', 1, 'lesson', 1, '앞 섹션', '본문'),
-            ('s1', 'u1', 'doc', 1, 'lesson', 2, '뒤 섹션', '본문');
+        VALUES ('s2', 'u1', 'doc', 1, 'lesson', 1, '앞 섹션', E'## 소제목\\n- 첫 항목'),
+            ('s1', 'u1', 'doc', 2, 'reference', 2, '뒤 섹션', '본문');
         INSERT INTO users (user_id, email, name, role, password_hash)
         SELECT 'other', 'other@lms.test', '다른 수강생', 'learner', password_hash
         FROM users WHERE user_id = 'learner';
@@ -197,8 +198,55 @@ def test_unit_summaries_track_only_the_current_learners_completions(auth):
         "sectionCount": 0, "completedSectionIds": [], "completed": False,
     }
     assert response.json() == [first, empty]
+    sections = [
+        {
+            "id": "s2", "sortOrder": 1, "kind": "lesson", "title": "앞 섹션", "body": "## 소제목\n- 첫 항목",
+            "source": {"docId": "doc", "docVersion": 1, "title": "원본 제목"},
+        },
+        {
+            "id": "s1", "sortOrder": 2, "kind": "reference", "title": "뒤 섹션", "body": "본문",
+            "source": {"docId": "doc", "docVersion": 2, "title": "개정 제목"},
+        },
+    ]
+    detail = client.get("/api/v1/units/u1", headers=headers)
+    assert detail.status_code == 200
+    assert detail.json() == {**first, "sections": sections}
+    assert client.get("/api/v1/units/u2", headers=headers).json() == {**empty, "sections": []}
+
     db.execute("INSERT INTO section_completions VALUES ('learner', 's2', now())")
+    completed = {**first, "completedSectionIds": ["s2", "s1"], "completed": True}
     assert client.get(url, headers=headers).json() == [
-        {**first, "completedSectionIds": ["s2", "s1"], "completed": True},
+        completed,
         empty,
     ]
+    assert client.get("/api/v1/units/u1", headers=headers).json() == {**completed, "sections": sections}
+
+
+def test_unit_detail_checks_authentication_role_and_enrollment(auth):
+    client, db, _ = auth
+    db.execute("INSERT INTO units (unit_id, course_id, sort_order, title) VALUES ('u1', 'saa', 1, '단원')")
+    url = "/api/v1/units/u1"
+    headers = bearer(client.post(LOGIN, json={"email": LEARNER_EMAIL, "password": PASSWORD}).json()["token"])
+    response = client.get(url)
+    assert response.status_code == 401
+    assert response.json()["code"] == "UNAUTHORIZED"
+
+    response = client.get("/api/v1/units/unknown", headers=headers)
+    assert response.status_code == 404
+    assert response.json()["code"] == "NOT_FOUND"
+
+    db.execute("DELETE FROM course_memberships WHERE user_id = 'learner'")
+    response = client.get(url, headers=headers)
+    assert response.status_code == 403
+    assert response.json()["code"] == "NOT_ENROLLED"
+    request_id = response.json()["request_id"]
+    assert request_id.startswith("req_")
+    audit = db.execute(
+        "SELECT actor_user_id, action, target_type, target_id, request_id FROM audit_logs"
+    ).fetchone()
+    assert audit == ("learner", "access.denied", "unit", "u1", request_id)
+
+    db.execute("UPDATE users SET role = 'instructor' WHERE user_id = 'learner'")
+    response = client.get(url, headers=headers)
+    assert response.status_code == 403
+    assert response.json()["code"] == "FORBIDDEN_ROLE"
