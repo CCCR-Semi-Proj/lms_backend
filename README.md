@@ -5,9 +5,9 @@ Python 3.11 이상, uv, Docker Compose가 필요합니다.
 
 ## API 명세와 담당 패키지
 
-[API 명세 초안 V2](docs/api-v2.md)는 목표 규격입니다. 현재 구현된 범위는 강의 예제와 상태 확인입니다.
+[API 명세 초안 V2](docs/api-v2.md)는 목표 규격입니다. 현재 JWT 로그인, 내 계정 조회, 강의 예제와 상태 확인을 사용할 수 있습니다.
 실제 경로와 응답은 실행 중인 서버의 [Swagger UI](http://127.0.0.1:8000/docs)에서 확인하세요.
-예제는 정수 강의 ID를 사용하며 초안의 문자열 ID, 인증, 권한 검사는 아직 적용하지 않았습니다.
+강의 예제는 정수 강의 ID를 사용하며 인증 없이 실행합니다.
 
 | 담당 | 경로 | 담당 범위와 명세 |
 | --- | --- | --- |
@@ -44,7 +44,7 @@ DB 중지 명령은 `docker compose stop db`입니다. 데이터는 Docker 볼�
 
 [Swagger UI](http://127.0.0.1:8000/docs)에서 POST /api/v1/courses에
 `{"title":"파이썬 기초"}`를 보내고 GET /api/v1/courses 또는 GET /api/v1/courses/{course_id}로 조회합니다.
-GET /health는 API 프로세스 상태만 확인합니다. 현재 인증과 권한 검사는 구현 전입니다.
+GET /health는 API 프로세스 상태만 확인합니다.
 
 ## MVP 데이터베이스 마이그레이션
 
@@ -59,9 +59,27 @@ uv run --locked alembic -x schema=lms_mvp current
 ```
 
 MVP 기능의 DB 연결에는 `PGOPTIONS="-c search_path=lms_mvp,public"`을 지정합니다.
-기존 강의 예제는 기본 연결 설정으로 실행합니다. 직접 전달한 SQL로 빈 대상 스키마를
+로그인과 내 계정 조회는 `lms_mvp`를 자동으로 사용합니다. 기존 강의 예제는 기본 연결 설정으로 실행합니다. 직접 전달한 SQL로 빈 대상 스키마를
 이미 초기화한 환경에서는 스키마를 대조한 후 같은 대상으로
 `alembic -x schema=lms_mvp stamp 0001_lms_mvp`를 실행합니다.
+
+## 초기 관리자 등록과 로그인
+
+1. `lms_mvp` 마이그레이션을 적용하고 다음 명령으로 서명 키를 생성해 `.env`의 `JWT_SECRET_KEY`에 넣습니다. AWS에서는 배포 환경의 비밀값으로 주입합니다.
+
+   ```powershell
+   uv run --locked python -c "import secrets; print(secrets.token_urlsafe(32))"
+   ```
+
+2. 대화형 터미널에서 초기 관리자 이메일과 이름을 지정하고, 프롬프트에서 관리자 비밀번호를 입력합니다. 비밀번호는 Argon2 해시로 저장합니다. 같은 ID나 이메일로 다시 실행하면 기존 계정을 유지합니다.
+
+   ```powershell
+   uv run --locked python -m app.backend.auth.bootstrap_admin --email admin@lms.test --name 'LMS 관리자'
+   ```
+
+3. `POST /api/v1/auth/login`에 `{ "email": "admin@lms.test", "password": "관리자 비밀번호" }`를 보내고, 응답의 `token`을 `Authorization: Bearer <token>` 헤더에 넣어 `GET /api/v1/auth/me`를 호출합니다.
+
+액세스 토큰 만료 시간은 기본 120분이며 `JWT_ACCESS_TOKEN_TTL_MINUTES`에서 설정할 수 있습니다. 만료로 `401 UNAUTHORIZED`가 반환되면 프론트는 저장된 토큰을 지우고 로그인 화면으로 이동합니다.
 
 ## 환경 분리
 

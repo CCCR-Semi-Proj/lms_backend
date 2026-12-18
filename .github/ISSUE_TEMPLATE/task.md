@@ -12,8 +12,6 @@ Example: [Backend] Implement the login API
 Select an assignee. Remove credentials, tokens and personal data.
 -->
 
-- Task ID: <!-- e.g. T-07 -->
-
 ## 목표와 배경
 
 <!-- 누구에게 어떤 변화가 필요한가요? 관련 요구사항 번호도 적어 주세요. -->
