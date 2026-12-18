@@ -1,0 +1,190 @@
+from hashlib import sha256
+from secrets import token_hex
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from psycopg.types.json import Jsonb
+
+from app.backend.admin.schemas import AdminSection, AdminUnit, CreateUnit, ImportResult, ImportSections
+from app.backend.auth.accounts import AuthDatabase, User
+from app.backend.auth.router import get_current_user
+from app.backend.errors import ApiError, ApiErrorBody, ApiRoute, get_request_id
+
+
+class ContentRoute(ApiRoute):
+    def get_route_handler(self):
+        handler = super().get_route_handler()
+
+        # Convert body validation failures to the content API's error format.
+        async def handle(request: Request):
+            try:
+                return await handler(request)
+            except RequestValidationError as exc:
+                if self.path.endswith("/sections:import"):
+                    error = ApiError(400, "INVALID_SECTION", "섹션의 키, 제목, 종류 및 본문을 확인하세요.")
+                elif any(item["loc"] == ("body", "courseId") for item in exc.errors()):
+                    error = ApiError(400, "INVALID_COURSE", "과목을 선택하세요.")
+                else:
+                    error = ApiError(400, "INVALID_UNIT", "단원 제목과 표시 순서를 확인하세요.")
+                return JSONResponse(
+                    {**error.detail, "request_id": get_request_id(request)}, status_code=error.status_code,
+                )
+
+        return handle
+
+
+router = APIRouter(
+    prefix="/admin",
+    tags=["admin"],
+    route_class=ContentRoute,
+    responses={401: {"model": ApiErrorBody}, 403: {"model": ApiErrorBody}},
+)
+
+
+def require_admin(user: Annotated[User, Depends(get_current_user)]) -> User:
+    if user.role != "admin":
+        raise ApiError(403, "FORBIDDEN_ROLE", "이 작업은 관리자 역할만 할 수 있습니다.")
+    return user
+
+
+Admin = Annotated[User, Depends(require_admin)]
+
+
+def audit_change(
+    db: AuthDatabase, admin: User, request: Request, action: str, unit_id: str, before: dict | None, after: dict,
+) -> None:
+    db.execute(
+        """
+        INSERT INTO audit_logs (
+            audit_id, actor_user_id, actor_name, actor_role, action,
+            target_type, target_id, before_data, after_data, request_id, created_at
+        )
+        VALUES (%s, %s, %s, %s, %s, 'unit', %s, %s, %s, %s, now())
+        """,
+        (
+            f"aud-{token_hex(16)}", admin.id, admin.name, admin.role, action, unit_id,
+            Jsonb(before) if before is not None else None, Jsonb(after), get_request_id(request),
+        ),
+    )
+
+
+@router.get("/units", response_model=list[AdminUnit])
+def list_units(admin: Admin, db: AuthDatabase):
+    return db.execute(
+        """
+        SELECT u.unit_id AS id, u.course_id AS "courseId", u.sort_order AS "sortOrder",
+            u.title, coalesce(u.summary, '') AS summary,
+            (SELECT count(*) FROM sections WHERE unit_id = u.unit_id) AS "sectionCount",
+            (SELECT count(*) FROM documents WHERE unit_id = u.unit_id) AS "docCount"
+        FROM units u
+        ORDER BY u.course_id, u.sort_order, u.unit_id
+        """
+    ).fetchall()
+
+
+@router.post("/units", response_model=AdminUnit, responses={400: {"model": ApiErrorBody}, 409: {"model": ApiErrorBody}})
+def create_unit(body: CreateUnit, admin: Admin, db: AuthDatabase, request: Request):
+    # Serialize order checks for simultaneous creates in the same course.
+    course = db.execute(
+        "SELECT course_id FROM courses WHERE course_id = %s FOR NO KEY UPDATE", (body.courseId,),
+    ).fetchone()
+    if course is None:
+        raise ApiError(400, "INVALID_COURSE", "과목을 선택하세요.")
+    if db.execute(
+        "SELECT 1 FROM units WHERE course_id = %s AND sort_order = %s", (body.courseId, body.sortOrder),
+    ).fetchone():
+        raise ApiError(409, "DUPLICATE_ORDER", "같은 표시 순서의 단원이 이미 있습니다.")
+
+    unit_id = f"unit-{token_hex(16)}"
+    summary = body.summary or ""
+    db.execute(
+        "INSERT INTO units (unit_id, course_id, sort_order, title, summary) VALUES (%s, %s, %s, %s, %s)",
+        (unit_id, body.courseId, body.sortOrder, body.title, summary),
+    )
+    unit = AdminUnit(
+        id=unit_id, courseId=body.courseId, sortOrder=body.sortOrder,
+        title=body.title, summary=summary, sectionCount=0, docCount=0,
+    )
+    audit_change(db, admin, request, "unit.create", unit_id, None, unit.model_dump())
+    return unit
+
+
+def read_sections(db: AuthDatabase, unit_id: str):
+    return db.execute(
+        """
+        SELECT section_id AS id, key, sort_order AS "sortOrder", title, kind, body
+        FROM sections WHERE unit_id = %s
+        ORDER BY sort_order, section_id
+        """,
+        (unit_id,),
+    ).fetchall()
+
+
+@router.get("/units/{unit_id}/sections", response_model=list[AdminSection], responses={404: {"model": ApiErrorBody}})
+def list_sections(unit_id: str, admin: Admin, db: AuthDatabase):
+    if db.execute("SELECT 1 FROM units WHERE unit_id = %s", (unit_id,)).fetchone() is None:
+        raise ApiError(404, "NOT_FOUND", "단원이 없습니다.")
+    return read_sections(db, unit_id)
+
+
+def section_snapshot(section: dict) -> dict:
+    details = {key: value for key, value in section.items() if key != "body"}
+    details["bodySha256"] = sha256(section["body"].encode("utf-8")).hexdigest()
+    return details
+
+
+@router.post(
+    "/units/{unit_id}/sections:import",
+    response_model=ImportResult,
+    responses={400: {"model": ApiErrorBody}, 404: {"model": ApiErrorBody}},
+)
+def import_sections(unit_id: str, body: ImportSections, admin: Admin, db: AuthDatabase, request: Request):
+    incoming_keys = {section.key for section in body.sections}
+    if len(incoming_keys) != len(body.sections):
+        raise ApiError(400, "DUPLICATE_KEY", "섹션 키가 중복되었습니다.")
+
+    # Keep the existing order and completion records consistent across concurrent imports.
+    if db.execute("SELECT 1 FROM units WHERE unit_id = %s FOR NO KEY UPDATE", (unit_id,)).fetchone() is None:
+        raise ApiError(404, "NOT_FOUND", "단원이 없습니다.")
+
+    existing = {section["key"]: section for section in read_sections(db, unit_id)}
+    created = 0
+    before = []
+    after = []
+    for sort_order, item in enumerate(body.sections, start=1):
+        previous = existing.get(item.key)
+        if previous is None:
+            section_id = f"sec-{token_hex(16)}"
+            created += 1
+        else:
+            section_id = previous["id"]
+            before.append(section_snapshot(previous))
+
+        db.execute(
+            """
+            INSERT INTO sections (section_id, unit_id, key, sort_order, title, kind, body)
+            VALUES (%s, %s, %s, %s, %s, %s, %s)
+            ON CONFLICT (unit_id, key) DO UPDATE SET
+                sort_order = EXCLUDED.sort_order, title = EXCLUDED.title,
+                kind = EXCLUDED.kind, body = EXCLUDED.body
+            """,
+            (section_id, unit_id, item.key, sort_order, item.title, item.kind, item.body),
+        )
+        after.append(section_snapshot({**item.model_dump(), "id": section_id, "sortOrder": sort_order}))
+
+    remaining = (section for key, section in existing.items() if key not in incoming_keys)
+    for sort_order, section in enumerate(remaining, start=len(body.sections) + 1):
+        if section["sortOrder"] == sort_order:
+            continue
+        db.execute("UPDATE sections SET sort_order = %s WHERE section_id = %s", (sort_order, section["id"]))
+        before.append(section_snapshot(section))
+        after.append(section_snapshot({**section, "sortOrder": sort_order}))
+
+    result = ImportResult(created=created, updated=len(body.sections) - created)
+    audit_change(
+        db, admin, request, "section.import", unit_id,
+        {"sections": before}, {"sections": after, **result.model_dump()},
+    )
+    return result

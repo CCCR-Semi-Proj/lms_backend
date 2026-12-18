@@ -782,6 +782,8 @@ v1은 계정을 DB 초기화로 넣고, 계정 생성 API는 두지 않는다.
 | POST `/admin/contents` | 학습 자료를 등록하고 전처리·임베딩을 시작한다. | `{ fileName, title, unitId }` | `ContentDocument` (`processing`). 감사 `content.upload` |
 | POST `/admin/contents/{docId}/reprocess` | 처리에 실패한 자료를 다시 처리한다. | — | `ContentDocument` (`attempts + 1`). 감사 `content.reprocess` |
 
+- 단원 생성의 `sortOrder`는 1 이상의 정수이며, 같은 과목에서 이미 사용 중이면 `409 DUPLICATE_ORDER`를 반환한다. 존재하지 않는 과목은 `400 INVALID_COURSE`, 잘못된 제목이나 순서는 `400 INVALID_UNIT`이다. 생성 응답의 `sectionCount`와 `docCount`는 0이다.
+
 ```json
 {
   "docId": "doc-vpc-endpoints", "fileName": "vpc-endpoints.md", "title": "…",
@@ -793,9 +795,9 @@ v1은 계정을 DB 초기화로 넣고, 계정 생성 API는 두지 않는다.
 
 - 섹션 일괄 등록(`sections:import`) 규칙
   - 요청 예: `{ "sections": [{ "key": "vpc-subnet", "title": "서브넷과 라우팅", "kind": "lesson", "body": "## 서브넷\n…" }] }`
-  - 배열 순서가 `sort_order`다. `(unit_id, key)`로 upsert하므로 같은 파일을 다시 올려도 중복이 생기지 않는다(`SECTIONS.key`, `UNIQUE(unit_id, key)`).
+  - 배열 순서대로 1부터 `sort_order`를 부여한다. 요청에서 빠진 기존 섹션은 기존 상대 순서를 유지하며 뒤에 배치한다. 앞뒤 공백을 제거한 1~255자의 `key`로 단원 내에서 upsert하므로 같은 파일을 다시 올려도 중복이 생기지 않는다(`SECTIONS.key`, `UNIQUE(unit_id, key)`).
   - 추가·수정만 한다. 요청에 없는 기존 섹션은 지우지 않아 `SECTION_COMPLETIONS`가 어긋나지 않는다.
-  - `kind`는 `lesson`·`lab`·`reference`, `body`는 크기 상한 안의 마크다운. 오류: `400 INVALID_SECTION`, `400 DUPLICATE_KEY`, `404`, `403`(강사·수강생 거부)
+  - `kind`는 `lesson`·`lab`·`reference`, `body`는 공백만으로 구성되지 않은 50,000자 이하의 마크다운이다. 감사 기록에는 본문 해시를 저장한다. 오류: `400 INVALID_SECTION`, `400 DUPLICATE_KEY`, `404`, `403`(강사·수강생 거부)
   - 섹션은 학습 화면용이며 문서·RAG와 무관하다. 섹션 본문은 청킹·임베딩하지 않고, 튜터·출제의 근거는 업로드한 문서(`DOCUMENT_CHUNKS`)에서만 찾는다.
 - 문서의 단원은 `DOCUMENTS.unit_id`로 고정이다. 같은 문서를 다시 올리면 `version`이 오른다.
 - `chunkCount`(계산) = 그 버전의 DOCUMENT_CHUNKS 수. 재처리는 `(doc_id, doc_version, chunk_no)`로 upsert해 중복이 생기지 않는다.
