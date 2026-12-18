@@ -445,3 +445,122 @@ def test_section_completion_checks_role_enrollment_and_section_ownership(complet
         "SELECT actor_user_id, action, target_type, target_id, request_id FROM audit_logs",
     ).fetchall() == [("learner", "access.denied", "unit", "unit-1", "req_section_completion")]
     assert db.execute("SELECT user_id, section_id FROM section_completions").fetchall() == [("other", "intro")]
+
+
+def test_progress_reports_course_scoped_sections_scores_rounds_and_streak(completion_units):
+    client, db, _, headers = completion_units
+    db.execute(
+        """
+        INSERT INTO courses VALUES ('zzz', 'Other course');
+        INSERT INTO course_memberships VALUES ('learner', 'zzz');
+        INSERT INTO units (unit_id, course_id, sort_order, title)
+        VALUES ('unit-empty', 'saa', 3, 'Empty'), ('outside', 'zzz', 1, 'Outside');
+        INSERT INTO sections (section_id, unit_id, key, kind, sort_order, title, body)
+        VALUES ('outside-section', 'outside', 'intro', 'lesson', 1, 'Intro', 'Intro body');
+        INSERT INTO section_completions VALUES
+            ('learner', 'lab', now()),
+            ('learner', 'other', now() - interval '72 hours'),
+            ('learner', 'outside-section', now() - interval '48 hours');
+
+        INSERT INTO questions (question_id, unit_id, question_type, prompt, max_score, source_refs, choices,
+            correct_choice, explanation, rubric)
+        VALUES ('u1-mcq', 'unit-1', 'mcq', 'MCQ', 1, '[]', '["A","B"]', 0, 'Explanation', NULL),
+            ('u1-essay', 'unit-1', 'essay', 'Essay', 5, '[]', NULL, NULL, NULL, '[{}]'),
+            ('u2-mcq', 'unit-2', 'mcq', 'MCQ', 1, '[]', '["A","B"]', 0, 'Explanation', NULL),
+            ('outside-mcq', 'outside', 'mcq', 'MCQ', 1, '[]', '["A","B"]', 0, 'Explanation', NULL);
+        INSERT INTO unit_quiz_sessions VALUES
+            ('submitted-1', 'learner', 'unit-1', 1, now() - interval '24 hours', now()),
+            ('open-1', 'learner', 'unit-1', 2, now(), NULL),
+            ('submitted-2', 'learner', 'unit-2', 1, now(), now()),
+            ('someone-else', 'other', 'unit-1', 1, now() - interval '48 hours', now() - interval '48 hours'),
+            ('outside-quiz', 'learner', 'outside', 1, now(), now());
+        INSERT INTO unit_quiz_session_items VALUES
+            ('submitted-1', 1, 'u1-mcq'), ('submitted-1', 2, 'u1-essay'), ('open-1', 1, 'u1-mcq'),
+            ('submitted-2', 1, 'u2-mcq'), ('someone-else', 1, 'u1-mcq'), ('outside-quiz', 1, 'outside-mcq');
+        INSERT INTO quiz_attempts (
+            attempt_id, session_id, question_id, user_id, answer, total_score, max_score, final_score,
+            status, submitted_at, chosen_choice, graded_items
+        )
+        VALUES ('incorrect', 'submitted-1', 'u1-mcq', 'learner', NULL, 0, 1, 0, 'graded', now(), 1, NULL),
+            ('corrected', 'submitted-1', 'u1-essay', 'learner', 'Answer', 2, 5, 4, 'corrected',
+                now() - interval '24 hours', NULL, '[]'),
+            ('correct', 'submitted-2', 'u2-mcq', 'learner', NULL, 1, 1, 1, 'graded', now(), 0, NULL),
+            ('other-correct', 'someone-else', 'u1-mcq', 'other', NULL, 1, 1, 1, 'graded',
+                now() - interval '48 hours', 0, NULL),
+            ('outside-correct', 'outside-quiz', 'outside-mcq', 'learner', NULL, 1, 1, 1, 'graded', now(), 0, NULL);
+        """
+    )
+    response = client.get("/api/v1/learners/me/progress", headers=headers)
+    assert response.status_code == 200
+    report = response.json()
+    assert datetime.fromisoformat(report.pop("updatedAt")).utcoffset() == timedelta(0)
+    assert report["userId"] == "learner"
+    assert report["courseId"] == "saa"
+    assert report["overallProgress"] == pytest.approx(2 / 3)
+    assert report["quizAccuracy"] == pytest.approx(0.6)
+    assert report["studyStreakDays"] == 2
+    assert (report["completedUnits"], report["totalUnits"]) == (1, 3)
+    assert report["units"] == [
+        {"unitId": "unit-1", "title": "Network", "sortOrder": 1, "progressRate": 0.5,
+         "quizAccuracy": 0.4, "quizAttempts": 1, "completed": False},
+        {"unitId": "unit-2", "title": "Storage", "sortOrder": 2, "progressRate": 1,
+         "quizAccuracy": 1, "quizAttempts": 1, "completed": True},
+        {"unitId": "unit-empty", "title": "Empty", "sortOrder": 3, "progressRate": 0,
+         "quizAccuracy": None, "quizAttempts": 0, "completed": False},
+    ]
+    assert report["weakUnitIds"] == ["unit-1"]
+    assert [(item["id"], item["unitId"]) for item in report["coach"]] == [
+        ("c-review-unit-1", "unit-1"), ("c-next", "unit-1"),
+    ]
+
+    db.execute("""
+        UPDATE section_completions SET completed_at = completed_at - interval '24 hours';
+        UPDATE quiz_attempts SET submitted_at = submitted_at - interval '24 hours';
+    """)
+    response = client.get("/api/v1/learners/learner/progress?courseId=saa", headers=headers)
+    assert response.json()["studyStreakDays"] == 2
+    db.execute("""
+        UPDATE section_completions SET completed_at = completed_at - interval '24 hours';
+        UPDATE quiz_attempts SET submitted_at = submitted_at - interval '24 hours';
+    """)
+    response = client.get("/api/v1/learners/me/progress?courseId=saa", headers=headers)
+    assert response.json()["studyStreakDays"] == 0
+
+
+def test_progress_returns_empty_report_and_audits_forbidden_scope(auth):
+    client, db, _ = auth
+    url = "/api/v1/learners/me/progress"
+    headers = {**bearer(issue_access_token("learner")), "X-Request-Id": "req_get_progress"}
+    assert client.get(url).status_code == 401
+    response = client.get(url, headers=headers)
+    assert response.status_code == 200
+    report = response.json()
+    report.pop("updatedAt")
+    assert report == {
+        "userId": "learner", "courseId": "saa", "overallProgress": 0, "completedUnits": 0, "totalUnits": 0,
+        "quizAccuracy": None, "studyStreakDays": 0, "units": [], "weakUnitIds": [], "coach": [],
+    }
+    for denied_url, code in (
+        ("/api/v1/learners/someone-else/progress?courseId=missing", "FORBIDDEN_OWNER"),
+        (f"{url}?courseId=missing", "NOT_ENROLLED"),
+    ):
+        response = client.get(denied_url, headers=headers)
+        assert response.status_code == 403
+        assert response.json()["code"] == code
+        assert response.json()["request_id"] == headers["X-Request-Id"]
+
+    db.execute("DELETE FROM course_memberships WHERE user_id = 'learner'")
+    response = client.get(url, headers=headers)
+    assert response.status_code == 403
+    assert response.json()["code"] == "NOT_ENROLLED"
+    db.execute("UPDATE users SET role = 'instructor' WHERE user_id = 'learner'")
+    response = client.get(url, headers=headers)
+    assert response.status_code == 403
+    assert response.json()["code"] == "FORBIDDEN_ROLE"
+    assert set(db.execute(
+        "SELECT actor_user_id, action, target_type, target_id, request_id FROM audit_logs",
+    ).fetchall()) == {
+        ("learner", "access.denied", "progress", "someone-else", "req_get_progress"),
+        ("learner", "access.denied", "course", "missing", "req_get_progress"),
+        ("learner", "access.denied", "progress", "learner", "req_get_progress"),
+    }
