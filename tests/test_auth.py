@@ -365,3 +365,83 @@ def test_concurrent_admin_content_requests_keep_order_and_keys_unique(auth):
         assert results == [{"created": 0, "updated": 1}, {"created": 1, "updated": 0}]
 
     assert len(client.get(sections, headers=headers).json()) == 1
+
+
+@pytest.fixture
+def completion_units(auth):
+    client, db, _ = auth
+    db.execute(
+        """
+        INSERT INTO units (unit_id, course_id, sort_order, title)
+        VALUES ('unit-1', 'saa', 1, 'Network'), ('unit-2', 'saa', 2, 'Storage');
+        INSERT INTO sections (section_id, unit_id, key, kind, sort_order, title, body)
+        VALUES ('intro', 'unit-1', 'intro', 'lesson', 1, 'Intro', 'Intro body'),
+            ('lab', 'unit-1', 'lab', 'lab', 2, 'Lab', 'Lab body'),
+            ('other', 'unit-2', 'lab', 'lab', 1, 'Other lab', 'Other lab body');
+        INSERT INTO users (user_id, email, name, role, password_hash)
+        SELECT 'other', 'other@lms.test', 'Other learner', 'learner', password_hash
+        FROM users WHERE user_id = 'learner';
+        INSERT INTO section_completions VALUES ('other', 'intro', now());
+        """
+    )
+    return client, db, "/api/v1/units/unit-1", bearer(issue_access_token("learner"))
+
+
+def test_section_completion_is_idempotent_and_updates_learning_views(completion_units):
+    client, db, unit_url, headers = completion_units
+    lab_url = f"{unit_url}/sections/lab/complete"
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        requests = [workers.submit(client.post, lab_url, headers=headers) for _ in range(2)]
+        responses = [request.result() for request in requests]
+    assert [response.status_code for response in responses] == [200, 200]
+    summary = {
+        "id": "unit-1", "courseId": "saa", "sortOrder": 1, "title": "Network", "summary": None,
+        "sectionCount": 2, "completedSectionIds": ["lab"], "completed": False,
+    }
+    assert all(response.json() == summary for response in responses)
+    (completed_at,) = db.execute(
+        "SELECT completed_at FROM section_completions WHERE user_id = 'learner' AND section_id = 'lab'",
+    ).fetchone()
+
+    response = client.post(f"{unit_url}/sections/intro/complete", headers=headers)
+    assert response.status_code == 200
+    completed = {**summary, "completedSectionIds": ["intro", "lab"], "completed": True}
+    assert response.json() == completed
+    assert client.post(lab_url, headers=headers).json() == completed
+    assert db.execute(
+        "SELECT completed_at FROM section_completions WHERE user_id = 'learner' AND section_id = 'lab'",
+    ).fetchall() == [(completed_at,)]
+    assert client.get("/api/v1/courses/saa/units", headers=headers).json()[0] == completed
+    detail = client.get(unit_url, headers=headers).json()
+    assert {key: detail[key] for key in completed} == completed
+    assert [section["id"] for section in detail["sections"]] == ["intro", "lab"]
+
+
+def test_section_completion_checks_role_enrollment_and_section_ownership(completion_units):
+    client, db, unit_url, headers = completion_units
+    complete_url = f"{unit_url}/sections/intro/complete"
+    assert client.post(complete_url).status_code == 401
+    for role in ("admin", "instructor"):
+        db.execute("UPDATE users SET role = %s WHERE user_id = 'learner'", (role,))
+        response = client.post(complete_url, headers=headers)
+        assert response.status_code == 403
+        assert response.json()["code"] == "FORBIDDEN_ROLE"
+
+    db.execute("UPDATE users SET role = 'learner' WHERE user_id = 'learner'")
+    for invalid_url in (
+        "/api/v1/units/missing/sections/intro/complete",
+        f"{unit_url}/sections/missing/complete",
+        f"{unit_url}/sections/other/complete",
+    ):
+        response = client.post(invalid_url, headers=headers)
+        assert response.status_code == 404
+        assert response.json()["code"] == "NOT_FOUND"
+
+    db.execute("DELETE FROM course_memberships WHERE user_id = 'learner'")
+    response = client.post(complete_url, headers={**headers, "X-Request-Id": "req_section_completion"})
+    assert response.status_code == 403
+    assert response.json()["code"] == "NOT_ENROLLED"
+    assert db.execute(
+        "SELECT actor_user_id, action, target_type, target_id, request_id FROM audit_logs",
+    ).fetchall() == [("learner", "access.denied", "unit", "unit-1", "req_section_completion")]
+    assert db.execute("SELECT user_id, section_id FROM section_completions").fetchall() == [("other", "intro")]
