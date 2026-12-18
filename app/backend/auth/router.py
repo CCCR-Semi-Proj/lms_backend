@@ -1,15 +1,13 @@
-from secrets import token_hex
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
-from fastapi.responses import JSONResponse
-from fastapi.routing import APIRoute
+from fastapi import APIRouter, Depends, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from jwt import InvalidTokenError
 from pydantic import BaseModel, StringConstraints
 
 from app.backend.auth.accounts import AuthDatabase, User, get_active_user
 from app.backend.auth.security import issue_access_token, read_access_token, verify_password
+from app.backend.errors import ApiError, ApiErrorBody, ApiRoute
 
 
 class LoginRequest(BaseModel):
@@ -22,37 +20,13 @@ class LoginResponse(BaseModel):
     user: User
 
 
-class AuthErrorBody(BaseModel):
-    code: str
-    message: str
-    request_id: str
-
-
-class AuthError(HTTPException):
+class AuthError(ApiError):
     def __init__(self, code: str, message: str):
-        super().__init__(401, {"code": code, "message": message}, {"WWW-Authenticate": "Bearer"})
-
-
-class AuthRoute(APIRoute):
-    def get_route_handler(self):
-        route_handler = super().get_route_handler()
-
-        async def handle(request: Request) -> Response:
-            try:
-                return await route_handler(request)
-            except AuthError as exc:
-                request_id = request.headers.get("X-Request-Id") or f"req_{token_hex(8)}"
-                return JSONResponse(
-                    {**exc.detail, "request_id": request_id},
-                    status_code=exc.status_code,
-                    headers=exc.headers,
-                )
-
-        return handle
+        super().__init__(401, code, message, {"WWW-Authenticate": "Bearer"})
 
 
 router = APIRouter(
-    prefix="/auth", tags=["auth"], route_class=AuthRoute, responses={401: {"model": AuthErrorBody}}
+    prefix="/auth", tags=["auth"], route_class=ApiRoute, responses={401: {"model": ApiErrorBody}}
 )
 bearer = HTTPBearer(auto_error=False)
 

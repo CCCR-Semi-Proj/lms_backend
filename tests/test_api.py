@@ -33,12 +33,13 @@ def test_health(client):
 
 def test_create_and_read_course(client):
     url = "/api/v1/courses"
-    assert client.get(url).json() == []
+    list_url = "/api/v1/examples/courses"
+    assert client.get(list_url).json() == []
     response = client.post(url, json={"title": "  파이썬 기초  "})
     assert response.status_code == 201
     course = {"id": 1, "title": "파이썬 기초"}
     assert response.json() == course
-    assert client.get(url).json() == [course]
+    assert client.get(list_url).json() == [course]
     assert client.get(f"{url}/1").json() == course
 
 

@@ -1,22 +1,22 @@
-from psycopg import Connection
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException
+from psycopg import Connection
 
+from app.backend.learning.schemas import CourseCreate, ExampleCourse
 from app.database import get_db
-from app.backend.learning.schemas import Course, CourseCreate
 
-router = APIRouter(prefix="/courses", tags=["courses"])
+router = APIRouter(tags=["course examples"])
 Database = Annotated[Connection, Depends(get_db)]
 
 
-@router.get("", response_model=list[Course])
-def list_courses(db: Database):
+@router.get("/examples/courses", response_model=list[ExampleCourse])
+def list_example_courses(db: Database):
     rows = db.execute("SELECT id, title FROM courses ORDER BY id")
     return [dict(row) for row in rows]
 
 
-@router.get("/{course_id}", response_model=Course)
+@router.get("/courses/{course_id}", response_model=ExampleCourse)
 def get_course(course_id: int, db: Database):
     row = db.execute("SELECT id, title FROM courses WHERE id = %s", (course_id,)).fetchone()
     if row is None:
@@ -24,7 +24,7 @@ def get_course(course_id: int, db: Database):
     return dict(row)
 
 
-@router.post("", status_code=201, response_model=Course)
+@router.post("/courses", status_code=201, response_model=ExampleCourse)
 def create_course(course: CourseCreate, db: Database):
     return db.execute(
         "INSERT INTO courses (title) VALUES (%s) RETURNING id, title", (course.title,)

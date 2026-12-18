@@ -132,3 +132,73 @@ def test_bootstrap_creates_admin_without_replacing_existing_account(auth, monkey
     user = response.json()["user"]
     assert user == {"id": "u-admin-1", "name": "관리자", "email": email, "role": "admin", "courseIds": []}
     assert client.get(ME, headers=bearer(response.json()["token"])).json() == user
+
+
+def test_learning_lists_only_enrolled_courses_and_checks_current_role(auth):
+    client, db, _ = auth
+    db.execute("INSERT INTO courses VALUES ('other', '다른 과목')")
+    courses = "/api/v1/courses"
+    units = f"{courses}/saa/units"
+    headers = bearer(client.post(LOGIN, json={"email": LEARNER_EMAIL, "password": PASSWORD}).json()["token"])
+
+    for url in (courses, units):
+        response = client.get(url)
+        assert response.status_code == 401
+        assert response.json()["code"] == "UNAUTHORIZED"
+    assert client.get(courses, headers=headers).json() == [{"id": "saa", "title": "AWS SAA"}]
+    assert client.get(units, headers=headers).json() == []
+
+    db.execute("DELETE FROM course_memberships WHERE user_id = 'learner'")
+    assert client.get(courses, headers=headers).json() == []
+    response = client.get(units, headers={**headers, "X-Request-Id": "req_learning_test"})
+    assert response.status_code == 403
+    assert response.json()["code"] == "NOT_ENROLLED"
+    assert response.json()["request_id"] == "req_learning_test"
+    audit = db.execute(
+        "SELECT actor_user_id, action, target_type, target_id, request_id FROM audit_logs"
+    ).fetchone()
+    assert audit == ("learner", "access.denied", "course", "saa", "req_learning_test")
+
+    db.execute("UPDATE users SET role = 'instructor' WHERE user_id = 'learner'")
+    for url in (courses, units):
+        response = client.get(url, headers=headers)
+        assert response.status_code == 403
+        assert response.json()["code"] == "FORBIDDEN_ROLE"
+
+
+def test_unit_summaries_track_only_the_current_learners_completions(auth):
+    client, db, _ = auth
+    db.execute(
+        """
+        INSERT INTO units (unit_id, course_id, sort_order, title, summary)
+        VALUES ('u2', 'saa', 2, '두 번째 단원', NULL), ('u1', 'saa', 1, '첫 단원', '요약');
+        INSERT INTO documents VALUES ('doc', 'u1', 'first.md');
+        INSERT INTO document_versions (doc_id, version, title, s3_key, status, updated_at)
+        VALUES ('doc', 1, '첫 단원', 'first.md', 'completed', now());
+        INSERT INTO sections (section_id, unit_id, doc_id, doc_version, kind, sort_order, title, body)
+        VALUES ('s2', 'u1', 'doc', 1, 'lesson', 1, '앞 섹션', '본문'),
+            ('s1', 'u1', 'doc', 1, 'lesson', 2, '뒤 섹션', '본문');
+        INSERT INTO users (user_id, email, name, role, password_hash)
+        SELECT 'other', 'other@lms.test', '다른 수강생', 'learner', password_hash
+        FROM users WHERE user_id = 'learner';
+        INSERT INTO section_completions VALUES ('other', 's2', now()), ('learner', 's1', now());
+        """
+    )
+    headers = bearer(client.post(LOGIN, json={"email": LEARNER_EMAIL, "password": PASSWORD}).json()["token"])
+    url = "/api/v1/courses/saa/units"
+    response = client.get(url, headers=headers)
+    assert response.status_code == 200
+    first = {
+        "id": "u1", "courseId": "saa", "sortOrder": 1, "title": "첫 단원", "summary": "요약",
+        "sectionCount": 2, "completedSectionIds": ["s1"], "completed": False,
+    }
+    empty = {
+        "id": "u2", "courseId": "saa", "sortOrder": 2, "title": "두 번째 단원", "summary": None,
+        "sectionCount": 0, "completedSectionIds": [], "completed": False,
+    }
+    assert response.json() == [first, empty]
+    db.execute("INSERT INTO section_completions VALUES ('learner', 's2', now())")
+    assert client.get(url, headers=headers).json() == [
+        {**first, "completedSectionIds": ["s2", "s1"], "completed": True},
+        empty,
+    ]
