@@ -3,10 +3,11 @@
 import math
 from datetime import UTC, datetime
 
+import numpy as np
 import pytest
 
 from app.ai.rag.chunking import ChunkingConfig, DocMeta, chunk_markdown
-from app.ai.rag.embedding import HashingEmbedder, cosine
+from app.ai.rag.embedding import HashingEmbedder, cosine, cosine_scores
 from app.ai.rag.index import InMemoryIndex
 from app.ai.tutor.fakes import FakeLLM
 from app.ai.tutor.models import TutorConfig, TutorDeps, TutorRequest
@@ -62,11 +63,15 @@ def build_index(*, config=None, **kwargs):
 # ---------- 임베딩 ----------
 
 
-def test_embedding_is_deterministic_and_normalized():
+def test_embedding_is_deterministic_normalized_and_shaped_like_a_matrix():
     embedder = HashingEmbedder(dimension=64)
-    (a,), (b,) = embedder.embed(["S3 객체 스토리지"]), embedder.embed(["S3 객체 스토리지"])
-    assert a == b and len(a) == 64
-    assert math.isclose(math.sqrt(sum(v * v for v in a)), 1.0)
+    first, second = embedder.embed(["S3 객체 스토리지", "보안 그룹"]), embedder.embed(["S3 객체 스토리지", "보안 그룹"])
+    assert first.shape == (2, 64) and np.array_equal(first, second)
+    assert np.allclose(np.linalg.norm(first, axis=1), 1.0)
+
+
+def test_embedding_no_texts_gives_an_empty_matrix():
+    assert HashingEmbedder(dimension=64).embed([]).shape == (0, 64)
 
 
 def test_embedding_values_are_fixed_across_processes():
@@ -95,6 +100,34 @@ def test_empty_text_gives_zero_vector_and_zero_similarity():
 def test_cosine_rejects_different_dimensions():
     with pytest.raises(ValueError):
         cosine([1.0, 0.0], [1.0])
+
+
+def naive_cosine(a, b):
+    """numpy 없이 정의대로 계산한 기준 구현."""
+    dot = sum(x * y for x, y in zip(a, b))
+    na, nb = math.sqrt(sum(x * x for x in a)), math.sqrt(sum(y * y for y in b))
+    return dot / (na * nb) if na and nb else 0.0
+
+
+def test_cosine_scores_match_the_plain_python_definition_on_random_vectors():
+    rng = np.random.default_rng(0)
+    matrix, query = rng.normal(size=(50, 32)), rng.normal(size=32)  # 정규화되지 않은 벡터도 맞아야 한다
+    expected = [naive_cosine(row, query) for row in matrix]
+    assert np.allclose(cosine_scores(matrix, query), expected)
+    assert math.isclose(cosine(matrix[0], query), expected[0])
+
+
+def test_cosine_scores_edge_cases():
+    matrix = np.array([[0.0, 0.0], [3.0, 4.0], [-3.0, -4.0], [4.0, -3.0]])
+    assert np.allclose(cosine_scores(matrix, np.array([3.0, 4.0])), [0.0, 1.0, -1.0, 0.0])  # 영벡터 0, 같은 방향 1, 반대 방향 -1, 직교 0
+    assert not cosine_scores(matrix, np.array([0.0, 0.0])).any()  # 질문이 영벡터면 모두 0
+    assert cosine_scores(np.empty((0, 2)), np.array([1.0, 0.0])).shape == (0,)
+
+
+@pytest.mark.parametrize("matrix, query", [(np.ones((2, 3)), np.ones(2)), (np.ones(3), np.ones(3)), (np.ones((2, 3)), np.ones((1, 3)))])
+def test_cosine_scores_reject_shape_mismatch(matrix, query):
+    with pytest.raises(ValueError):
+        cosine_scores(matrix, query)
 
 
 # ---------- 검색 범위 (완료 기준) ----------
@@ -176,6 +209,33 @@ def test_replacing_with_chunks_of_another_version_is_rejected():
     index = InMemoryIndex(HashingEmbedder())
     with pytest.raises(ValueError):
         index.replace_document("doc-s3", 1, chunk_markdown(S3_DOC, meta("doc-s3", "saa-u1", "S3", version=2)))
+
+
+def test_search_sees_documents_added_after_an_earlier_search():
+    """검색 때 만든 벡터 행렬 캐시가 문서 추가·교체 뒤에도 낡은 채로 남지 않는다."""
+    index = build_index()
+
+    def doc_ids():
+        return [c["doc_id"] for c in index.search(query="쿠버네티스 파드", course_id="saa", unit_ids=["saa-u1"])]
+
+    assert "doc-k8s" not in doc_ids()  # 이 검색으로 행렬이 만들어진다
+    index.replace_document("doc-k8s", 1, chunk_markdown("## 파드\n\n쿠버네티스 파드는 배포의 최소 단위다.", meta("doc-k8s", "saa-u1", "K8s")))
+    assert doc_ids()[0] == "doc-k8s"  # 새로 추가한 문서가 가장 관련 있다
+    index.replace_document("doc-k8s", 1, [])
+    assert "doc-k8s" not in doc_ids()  # 교체로 지운 문서는 사라진다
+
+
+def test_embedder_returning_the_wrong_shape_is_rejected():
+    class BadEmbedder:
+        model_id, dimension = "bad", 8
+
+        def embed(self, texts):
+            return np.zeros((len(texts) + 1, 8))
+
+    index = InMemoryIndex(BadEmbedder())
+    with pytest.raises(ValueError):
+        index.replace_document("doc-s3", 1, chunk_markdown(S3_DOC, meta("doc-s3", "saa-u1", "S3")))
+    assert len(index) == 0  # 실패하면 아무것도 바뀌지 않는다
 
 
 def test_changing_the_chunking_config_changes_what_is_indexed():
