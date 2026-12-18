@@ -231,7 +231,7 @@ ID는 문자열이며 프론트는 형식을 해석하지 않는다.
 }]
 ```
 
-- `completedSectionIds`: 내 SECTION_COMPLETIONS. `completed`(계산) = 모든 섹션 완료.
+- `completedSectionIds`: 내 SECTION_COMPLETIONS. `completed`는 섹션이 하나 이상 있고 모두 완료했을 때 `true`다.
 - 오류: `403 NOT_ENROLLED`
 
 ### GET `/units/{unitId}` — 수강생

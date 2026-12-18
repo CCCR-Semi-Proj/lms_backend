@@ -5,7 +5,7 @@ Python 3.11 이상, uv, Docker Compose가 필요합니다.
 
 ## API 명세와 담당 패키지
 
-[API 명세 초안 V2](docs/api-v2.md)는 목표 규격입니다. 현재 JWT 로그인, 내 계정 조회, 강의 예제와 상태 확인을 사용할 수 있습니다.
+[API 명세 초안 V2](docs/api-v2.md)는 목표 규격입니다. 현재 JWT 로그인, 내 계정 조회, 수강 과목·단원 조회, 강의 예제와 상태 확인을 사용할 수 있습니다.
 실제 경로와 응답은 실행 중인 서버의 [Swagger UI](http://127.0.0.1:8000/docs)에서 확인하세요.
 강의 예제는 정수 강의 ID를 사용하며 인증 없이 실행합니다.
 
@@ -43,7 +43,7 @@ DB 중지 명령은 `docker compose stop db`입니다. 데이터는 Docker 볼�
 테스트는 로컬 lms DB에서 테스트별 임시 스키마를 사용하고 종료 시 해당 스키마를 삭제합니다.
 
 [Swagger UI](http://127.0.0.1:8000/docs)에서 POST /api/v1/courses에
-`{"title":"파이썬 기초"}`를 보내고 GET /api/v1/courses 또는 GET /api/v1/courses/{course_id}로 조회합니다.
+`{"title":"파이썬 기초"}`를 보내고 GET /api/v1/examples/courses 또는 GET /api/v1/courses/{course_id}로 조회합니다.
 GET /health는 API 프로세스 상태만 확인합니다.
 
 ## MVP 데이터베이스 마이그레이션
@@ -59,7 +59,7 @@ uv run --locked alembic -x schema=lms_mvp current
 ```
 
 MVP 기능의 DB 연결에는 `PGOPTIONS="-c search_path=lms_mvp,public"`을 지정합니다.
-로그인과 내 계정 조회는 `lms_mvp`를 자동으로 사용합니다. 기존 강의 예제는 기본 연결 설정으로 실행합니다. 직접 전달한 SQL로 빈 대상 스키마를
+인증과 수강 과목·단원 조회는 `lms_mvp`를 자동으로 사용합니다. 기존 강의 예제는 기본 연결 설정으로 실행합니다. 직접 전달한 SQL로 빈 대상 스키마를
 이미 초기화한 환경에서는 스키마를 대조한 후 같은 대상으로
 `alembic -x schema=lms_mvp stamp 0001_lms_mvp`를 실행합니다.
 
@@ -80,6 +80,13 @@ MVP 기능의 DB 연결에는 `PGOPTIONS="-c search_path=lms_mvp,public"`을 지
 3. `POST /api/v1/auth/login`에 `{ "email": "admin@lms.test", "password": "관리자 비밀번호" }`를 보내고, 응답의 `token`을 `Authorization: Bearer <token>` 헤더에 넣어 `GET /api/v1/auth/me`를 호출합니다.
 
 액세스 토큰 만료 시간은 기본 120분이며 `JWT_ACCESS_TOKEN_TTL_MINUTES`에서 설정할 수 있습니다. 만료로 `401 UNAUTHORIZED`가 반환되면 프론트는 저장된 토큰을 지우고 로그인 화면으로 이동합니다.
+
+## 수강 과목과 단원 조회
+
+수강생으로 로그인한 뒤 `Authorization: Bearer <token>` 헤더를 넣어 호출합니다.
+
+- `GET /api/v1/courses`는 내 수강 과목 목록을 반환합니다.
+- `GET /api/v1/courses/{courseId}/units`는 단원 목록과 내가 완료한 섹션을 반환합니다. 미수강 과목은 `403 NOT_ENROLLED`를 반환합니다.
 
 ## 환경 분리
 
