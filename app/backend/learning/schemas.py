@@ -28,19 +28,12 @@ class UnitSummary(BaseModel):
     completed: bool
 
 
-class SectionSource(BaseModel):
-    docId: str
-    docVersion: int
-    title: str
-
-
 class SectionDetail(BaseModel):
     id: str
     sortOrder: int
     kind: Literal["lesson", "lab", "reference"]
     title: str
     body: str
-    source: SectionSource
 
 
 class UnitDetail(UnitSummary):
