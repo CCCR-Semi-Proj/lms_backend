@@ -131,8 +131,8 @@ sequenceDiagram
 
 | 지금 | 나중에 | 담당 작업 |
 | --- | --- | --- |
-| `FakeRetriever` (메모리 청크, 단어 겹침) | 단원 범위 pgvector 검색 | 청킹·임베딩 (AI-02) |
-| `FakeLLM` (고정 답) | LiteLLM을 거친 Bedrock 호출 | LLM 호출 래퍼 (AI-03) |
+| `FakeRetriever` (메모리 청크, 단어 겹침) | `InMemoryIndex`(청킹 + 임베딩, DB 없음)로 교체할 수 있다(AI-02). 이후 단원 범위 pgvector 검색 | 청킹·임베딩 (AI-02), DB 연동 |
+| `FakeLLM` (고정 답) | LiteLLM을 거친 Bedrock 호출. 모델 입력은 `prompting.build_tutor_prompt`로 조립한다 | LLM 호출 래퍼 (AI-03) |
 | 의미 기반 안전 검사기: 항상 "안전" | 실제 검사기 | 하네스 담당과 협의 |
 | API 라우터 없음 | `POST /tutor/ask`가 `run_tutor`를 호출 | 튜터 API 연결 |
 
@@ -153,6 +153,9 @@ sequenceDiagram
 | `app/ai/tutor/ports.py` | `Retriever`, `LLM` 인터페이스 |
 | `app/ai/tutor/models.py` | 요청·결과·설정 타입 |
 | `app/ai/tutor/fakes.py` | 가짜 검색기·모델 |
+| `app/ai/tutor/prompting.py` | 지시문 + 질문 + 근거를 모델 입력으로 조립 |
+| `app/ai/prompts.py` | 프롬프트 상수(`TUTOR_PROMPT`). 내용 해시를 버전으로 기록 |
+| `app/ai/rag/` | 청킹(`chunking.py`), 임베딩(`embedding.py`), 메모리 검색기(`index.py`) |
 | `tests/ai/test_tutor_graph.py` | 흐름과 훅 순서 테스트 (DB·API 불필요) |
 
 ```bash
