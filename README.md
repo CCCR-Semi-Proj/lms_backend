@@ -5,7 +5,7 @@ Python 3.11 이상, uv, Docker Compose가 필요합니다.
 
 ## API 명세와 담당 패키지
 
-[API 명세 초안 V2](docs/api-v2.md)는 목표 규격입니다. 현재 JWT 로그인, 내 계정 조회, 수강 과목·단원 조회, 강의 예제와 상태 확인을 사용할 수 있습니다.
+[API 명세 초안 V2](docs/api-v2.md)는 목표 규격입니다. 현재 JWT 로그인, 내 계정 조회, 수강 과목·단원 목록과 상세 조회, 강의 예제와 상태 확인을 사용할 수 있습니다.
 실제 경로와 응답은 실행 중인 서버의 [Swagger UI](http://127.0.0.1:8000/docs)에서 확인하세요.
 강의 예제는 정수 강의 ID를 사용하며 인증 없이 실행합니다.
 
@@ -87,6 +87,7 @@ MVP 기능의 DB 연결에는 `PGOPTIONS="-c search_path=lms_mvp,public"`을 지
 
 - `GET /api/v1/courses`는 내 수강 과목 목록을 반환합니다.
 - `GET /api/v1/courses/{courseId}/units`는 단원 목록과 내가 완료한 섹션을 반환합니다. 미수강 과목은 `403 NOT_ENROLLED`를 반환합니다.
+- `GET /api/v1/units/{unitId}`는 단원 요약과 각 섹션의 본문 및 원본 문서 버전 정보를 반환합니다.
 
 ## 환경 분리
 
