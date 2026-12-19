@@ -1,19 +1,27 @@
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, Field, StringConstraints, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator, with_config
+from typing_extensions import TypedDict
 
 from app.backend.learning.schemas import SectionDetail
 
 RequiredText = Annotated[
     str, StringConstraints(strip_whitespace=True, min_length=1, pattern=r"^[^\x00]+$")
 ]
+SummaryText = Annotated[str, StringConstraints(strip_whitespace=True, pattern=r"^[^\x00]*$")]
 
 
 class CreateUnit(BaseModel):
     courseId: RequiredText
     title: RequiredText
-    summary: Annotated[str, StringConstraints(strip_whitespace=True, pattern=r"^[^\x00]*$")] | None = None
+    summary: SummaryText | None = None
     sortOrder: Annotated[int, Field(strict=True, ge=1, le=2_147_483_647)]
+
+
+@with_config(ConfigDict(extra="forbid"))
+class UpdateUnit(TypedDict, total=False):
+    title: RequiredText
+    summary: SummaryText
 
 
 class AdminUnit(BaseModel):

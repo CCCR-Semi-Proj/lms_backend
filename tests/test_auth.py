@@ -1330,3 +1330,75 @@ def test_resume_appeal_can_retry_after_a_rolled_back_score_update(instructor_app
     review_worker.main()
     resolved, = client.get("/api/v1/appeals", headers=headers).json()
     assert (resolved["status"], resolved["finalScore"], resolved["job"]["status"]) == ("corrected", 5, "succeeded")
+
+
+def test_admin_updates_unit_metadata_and_preserves_learning_records(completion_units):
+    client, db, unit_url, learner_headers = completion_units
+    admin_url = "/api/v1/admin/units/unit-1"
+    db.execute("""
+        INSERT INTO users (user_id, email, name, role, password_hash)
+        SELECT 'admin', 'admin@lms.test', 'Administrator', 'admin', password_hash
+        FROM users WHERE user_id = 'learner';
+        UPDATE units SET summary = 'Original outline' WHERE unit_id = 'unit-1';
+        INSERT INTO documents VALUES ('ref', 'unit-1', 'guide.md');
+        INSERT INTO section_completions VALUES ('learner', 'intro', now());
+    """)
+    headers = {**bearer(issue_access_token("admin")), "X-Request-Id": "req_update_unit"}
+    assert client.patch(admin_url, json={"title": "New title"}).status_code == 401
+    assert client.patch(admin_url, headers=learner_headers, json={"title": "New title"}).status_code == 403
+    response = client.patch("/api/v1/admin/units/missing", headers=headers, json={"title": "New title"})
+    assert response.status_code == 404
+    assert response.json()["code"] == "NOT_FOUND"
+
+    for payload in ({"title": " "}, {"title": None}, {"sortOrder": 2}, {"courseId": "other"}, {"summary": 2}):
+        response = client.patch(admin_url, headers=headers, json=payload)
+        assert response.status_code == 400
+        assert response.json()["code"] == "INVALID_UNIT"
+    assert db.execute("SELECT count(*) FROM audit_logs").fetchone() == (0,)
+
+    response = client.patch(admin_url, headers=headers, json={"title": "  Updated title  "})
+    assert response.status_code == 200, response.text
+    updated = {
+        "id": "unit-1", "courseId": "saa", "sortOrder": 1, "title": "Updated title", "summary": "Original outline",
+        "sectionCount": 2, "docCount": 1,
+    }
+    assert response.json() == updated
+    assert client.patch(admin_url, headers=headers, json={}).json() == updated
+    assert client.patch(admin_url, headers=headers, json={"title": "Updated title"}).json() == updated
+    cleared = {**updated, "summary": ""}
+    assert client.patch(admin_url, headers=headers, json={"summary": ""}).json() == cleared
+    assert client.get("/api/v1/admin/units", headers=headers).json()[0] == cleared
+
+    detail = client.get(unit_url, headers=learner_headers).json()
+    assert detail["title"] == "Updated title" and detail["summary"] == ""
+    assert [section["id"] for section in detail["sections"]] == ["intro", "lab"]
+    assert detail["completedSectionIds"] == ["intro"]
+    logs = db.execute(
+        "SELECT actor_user_id, action, target_id, request_id, before_data, after_data FROM audit_logs ORDER BY created_at",
+    ).fetchall()
+    original = {"title": "Network", "summary": "Original outline"}
+    renamed = {**original, "title": "Updated title"}
+    metadata = ("admin", "unit.update", "unit-1", "req_update_unit")
+    assert logs == [
+        (*metadata, original, renamed),
+        (*metadata, renamed, {**renamed, "summary": ""}),
+    ]
+
+
+def test_concurrent_admin_unit_edits_preserve_both_fields_and_audits(completion_units):
+    client, db, _, _ = completion_units
+    db.execute("UPDATE users SET role = 'admin' WHERE user_id = 'learner'")
+    headers = bearer(issue_access_token("learner"))
+    url = "/api/v1/admin/units"
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        pending = [
+            workers.submit(client.patch, f"{url}/unit-1", headers=headers, json=body)
+            for body in ({"title": "New title"}, {"summary": "New summary"})
+        ]
+        assert [request.result().status_code for request in pending] == [200, 200]
+    unit = client.get(url, headers=headers).json()[0]
+    assert (unit["title"], unit["summary"]) == ("New title", "New summary")
+    snapshots = db.execute("SELECT before_data, after_data FROM audit_logs WHERE action = 'unit.update'").fetchall()
+    assert len(snapshots) == 2
+    first = next((before, after) for before, after in snapshots if before == {"title": "Network", "summary": None})
+    assert (first[1], {"title": "New title", "summary": "New summary"}) in snapshots

@@ -7,7 +7,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from psycopg.types.json import Jsonb
 
-from app.backend.admin.schemas import AdminSection, AdminUnit, CreateUnit, ImportResult, ImportSections
+from app.backend.admin.schemas import AdminSection, AdminUnit, CreateUnit, ImportResult, ImportSections, UpdateUnit
 from app.backend.auth.accounts import AuthDatabase, User
 from app.backend.auth.router import get_current_user
 from app.backend.errors import ApiError, ApiErrorBody, ApiRoute, get_request_id
@@ -24,6 +24,8 @@ class ContentRoute(ApiRoute):
             except RequestValidationError as exc:
                 if self.path.endswith("/sections:import"):
                     error = ApiError(400, "INVALID_SECTION", "섹션의 키, 제목, 종류 및 본문을 확인하세요.")
+                elif request.method == "PATCH":
+                    error = ApiError(400, "INVALID_UNIT", "단원 제목과 요약을 확인하세요.")
                 elif any(item["loc"] == ("body", "courseId") for item in exc.errors()):
                     error = ApiError(400, "INVALID_COURSE", "과목을 선택하세요.")
                 else:
@@ -70,8 +72,7 @@ def audit_change(
     )
 
 
-@router.get("/units", response_model=list[AdminUnit])
-def list_units(admin: Admin, db: AuthDatabase):
+def read_admin_units(db: AuthDatabase, unit_id: str | None = None):
     return db.execute(
         """
         SELECT u.unit_id AS id, u.course_id AS "courseId", u.sort_order AS "sortOrder",
@@ -79,9 +80,16 @@ def list_units(admin: Admin, db: AuthDatabase):
             (SELECT count(*) FROM sections WHERE unit_id = u.unit_id) AS "sectionCount",
             (SELECT count(*) FROM documents WHERE unit_id = u.unit_id) AS "docCount"
         FROM units u
+        WHERE (%s::text IS NULL OR u.unit_id = %s)
         ORDER BY u.course_id, u.sort_order, u.unit_id
-        """
+        """,
+        (unit_id, unit_id),
     ).fetchall()
+
+
+@router.get("/units", response_model=list[AdminUnit])
+def list_units(admin: Admin, db: AuthDatabase):
+    return read_admin_units(db)
 
 
 @router.post("/units", response_model=AdminUnit, responses={400: {"model": ApiErrorBody}, 409: {"model": ApiErrorBody}})
@@ -109,6 +117,34 @@ def create_unit(body: CreateUnit, admin: Admin, db: AuthDatabase, request: Reque
     )
     audit_change(db, admin, request, "unit.create", unit_id, None, unit.model_dump())
     return unit
+
+
+@router.patch(
+    "/units/{unit_id}",
+    response_model=AdminUnit,
+    responses={400: {"model": ApiErrorBody}, 404: {"model": ApiErrorBody}},
+)
+def update_unit(unit_id: str, body: UpdateUnit, admin: Admin, db: AuthDatabase, request: Request) -> AdminUnit:
+    # Serialize patches so each edit and its audit entry use the latest values.
+    before = db.execute(
+        "SELECT title, summary FROM units WHERE unit_id = %s FOR NO KEY UPDATE",
+        (unit_id,),
+    ).fetchone()
+    if before is None:
+        raise ApiError(404, "NOT_FOUND", "단원이 없습니다.")
+
+    after = {**before, **body}
+    if after != before:
+        db.execute(
+            "UPDATE units SET title = %s, summary = %s WHERE unit_id = %s",
+            (after["title"], after["summary"], unit_id),
+        )
+        audit_change(db, admin, request, "unit.update", unit_id, before, after)
+
+    (row,) = read_admin_units(db, unit_id)
+    result = AdminUnit.model_validate(row)
+    db.commit()
+    return result
 
 
 def read_sections(db: AuthDatabase, unit_id: str):
