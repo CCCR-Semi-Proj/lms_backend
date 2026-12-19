@@ -36,6 +36,22 @@ class AdminUnit(BaseModel):
     docCount: int
 
 
+class ContentDocument(BaseModel):
+    docId: str
+    fileName: str
+    title: str
+    courseId: str
+    unitId: str
+    unitTitle: str
+    version: int
+    s3Key: str
+    status: Literal["uploaded", "processing", "completed", "failed"]
+    chunkCount: int
+    error: str | None = None
+    attempts: int
+    updatedAt: datetime
+
+
 class AdminUser(User):
     active: bool
     lastLoginAt: datetime | None = None

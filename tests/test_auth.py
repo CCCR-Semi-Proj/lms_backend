@@ -1931,3 +1931,45 @@ def test_exam_start_requires_camera_and_enrollment_and_preserves_course_scope(ex
     assert db.execute(
         "SELECT action, target_id, request_id FROM audit_logs WHERE request_id = 'req_revoked_exam'",
     ).fetchone() == ("access.denied", "other-course", "req_revoked_exam")
+
+
+def test_admin_content_list_returns_status_and_chunk_counts_per_version(managed_users):
+    client, db, admin, learner = managed_users
+    url = "/api/v1/admin/contents"
+    assert client.get(url).status_code == 401
+    assert client.get(url, headers=learner).status_code == 403
+    db.execute("UPDATE users SET role = 'instructor' WHERE user_id = 'learner'")
+    assert client.get(url, headers=learner).status_code == 403
+    assert client.get(url, headers=admin).json() == []
+    db.execute("""
+        INSERT INTO units (unit_id, course_id, sort_order, title)
+        VALUES ('network', 'saa', 1, 'Network'), ('storage', 'bbb', 1, 'Storage');
+        INSERT INTO documents VALUES
+            ('doc-a', 'network', 'network.md'), ('doc-b', 'storage', 'storage.md'), ('doc-unversioned', 'network', 'draft.md');
+        INSERT INTO document_versions (doc_id, version, title, s3_key, status, attempts, error, updated_at)
+        VALUES ('doc-a', 1, 'Network original', 'raw/a/v1.md', 'completed', 1, NULL, '2026-01-01T00:00Z'),
+            ('doc-a', 2, 'Network revision', 'raw/a/v2.md', 'failed', 2, 'Markdown parse failed', '2026-01-02T00:00Z'),
+            ('doc-a', 3, 'Network retry', 'raw/a/v3.md', 'processing', 1, NULL, '2026-01-02T00:00Z'),
+            ('doc-b', 1, 'Storage original', 'raw/b/v1.md', 'completed', 1, NULL, '2026-01-03T00:00Z'),
+            ('doc-b', 2, 'Storage revision', 'raw/b/v2.md', 'uploaded', 0, NULL, '2026-01-04T00:00Z');
+        INSERT INTO document_chunks (doc_id, doc_version, chunk_no, body, embedding, unit_id, source)
+        VALUES ('doc-a', 1, 0, 'internal chunk one', '[0.1,0.2]', 'network', '{}'),
+            ('doc-a', 1, 1, 'internal chunk two', '[0.3,0.4]', 'network', '{}'),
+            ('doc-b', 1, 0, 'internal storage chunk', '[0.1,0.2]', 'storage', '{}');
+    """)
+    response = client.get(url, headers=admin)
+    assert response.status_code == 200, response.text
+    rows = response.json()
+    assert [(row["docId"], row["version"], row["status"], row["chunkCount"]) for row in rows] == [
+        ("doc-b", 2, "uploaded", 0), ("doc-b", 1, "completed", 1), ("doc-a", 3, "processing", 0),
+        ("doc-a", 2, "failed", 0), ("doc-a", 1, "completed", 2),
+    ]
+    assert rows[3] == {
+        "docId": "doc-a", "fileName": "network.md", "title": "Network revision", "courseId": "saa",
+        "unitId": "network", "unitTitle": "Network", "version": 2, "s3Key": "raw/a/v2.md", "status": "failed",
+        "chunkCount": 0, "attempts": 2, "error": "Markdown parse failed", "updatedAt": "2026-01-02T00:00:00Z",
+    }
+    assert rows[0]["courseId"] == "bbb" and rows[0]["unitTitle"] == "Storage"
+    assert "error" not in rows[0]
+    assert "internal chunk" not in response.text and "internal storage chunk" not in response.text
+    assert db.execute("SELECT count(*) FROM audit_logs").fetchone() == (0,)

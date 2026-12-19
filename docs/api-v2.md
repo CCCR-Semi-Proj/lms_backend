@@ -816,6 +816,7 @@ v1은 계정을 DB 초기화로 넣고, 계정 생성 API는 두지 않는다.
   - `kind`는 `lesson`·`lab`·`reference`, `body`는 공백만으로 구성되지 않은 50,000자 이하의 마크다운이다. 감사 기록에는 본문 해시를 저장한다. 오류: `400 INVALID_SECTION`, `400 DUPLICATE_KEY`, `404`, `403`(강사·수강생 거부)
   - 섹션은 학습 화면용이며 문서·RAG와 무관하다. 섹션 본문은 청킹·임베딩하지 않고, 튜터·출제의 근거는 업로드한 문서(`DOCUMENT_CHUNKS`)에서만 찾는다.
 - 문서의 단원은 `DOCUMENTS.unit_id`로 고정이다. 같은 문서를 다시 올리면 `version`이 오른다.
+- 학습 자료 목록은 버전의 업데이트 시각 최신순으로 반환한다. 아직 버전이 없는 문서는 목록에 나타나지 않는다.
 - `chunkCount`(계산) = 그 버전의 DOCUMENT_CHUNKS 수. 재처리는 `(doc_id, doc_version, chunk_no)`로 upsert해 중복이 생기지 않는다.
 - 실제 파일 업로드는 S3 presigned URL 발급 → 브라우저 직접 업로드 → S3 이벤트로 Lambda 처리로 확장한다(엔드포인트 추가 합의 필요).
 - 오류: `400 INVALID_UNIT`, `400 EMPTY_FILE`, `404`, `409 ALREADY_PROCESSING`
