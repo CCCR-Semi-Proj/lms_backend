@@ -937,3 +937,114 @@ def test_quiz_attempt_history_matches_session_details_and_is_latest_first(quiz_s
     response = client.get(url, headers=headers)
     assert response.status_code == 403
     assert response.json()["code"] == "FORBIDDEN_ROLE"
+
+
+@pytest.fixture
+def appealable_answers(quiz_submission):
+    client, db, session_url, headers = quiz_submission
+    response = client.post(f"{session_url}/submit", headers=headers, json={
+        "answers": [{"questionId": "mcq-1", "chosenChoice": 0}, {"questionId": "essay", "answer": "Use two nodes."}],
+    })
+    assert response.status_code == 200
+    mcq, essay = response.json()["attempts"]
+    return client, db, headers, mcq, essay
+
+
+def test_appeal_intake_replays_and_lists_current_decision(appealable_answers):
+    client, db, headers, _, essay = appealable_answers
+    url = "/api/v1/appeals"
+    body = {"attemptId": essay["id"], "reason": "  Recheck the score.  "}
+    headers = {**headers, "Idempotency-Key": "request-1", "X-Request-Id": "req_appeal_intake"}
+    assert client.get(url, headers=headers).json() == []
+    response = client.post(url, headers=headers, json=body)
+    assert response.status_code == 200, response.text
+    appeal = response.json()
+    assert appeal["status"] == "ai_reviewing"
+    assert appeal["reason"] == "Recheck the score."
+    assert (appeal["userId"], appeal["attemptId"], appeal["originalScore"], appeal["finalScore"]) == (
+        "learner", essay["id"], 2.5, 2.5,
+    )
+    assert appeal["question"] == essay["question"]
+    assert "aiReview" not in appeal and "decision" not in appeal
+    assert "Private accepted answer" not in response.text
+    assert db.execute(
+        "SELECT job_type, subject_id, thread_id, status, payload, request_id FROM workflow_jobs",
+    ).fetchall() == [(
+        "review_appeal", appeal["id"], appeal["threadId"], "queued", {"attemptId": essay["id"]}, "req_appeal_intake",
+    )]
+    assert db.execute("SELECT status FROM quiz_attempts WHERE attempt_id = %s", (essay["id"],)).fetchone() == ("appealed",)
+    assert client.get(url, headers=bearer(issue_access_token("other"))).json() == []
+    assert client.get(url, headers=headers).json() == [appeal]
+
+    retry = client.post(url, headers=headers, json={**body, "reason": "Different reason"})
+    assert retry.status_code == 422
+    assert retry.json()["code"] == "IDEMPOTENCY_KEY_REUSED"
+    retry = client.post(url, headers={**headers, "Idempotency-Key": "different-key"}, json=body)
+    assert retry.status_code == 409
+    assert retry.json()["code"] == "ALREADY_APPEALED"
+
+    db.execute("""
+        INSERT INTO users (user_id, email, name, role, password_hash)
+        SELECT 'instructor', 'instructor@lms.test', 'Instructor', 'instructor', password_hash
+        FROM users WHERE user_id = 'learner';
+        UPDATE appeals SET status = 'corrected', ai_suggested_score = 5,
+            ai_review_items = '[
+                {"rubricId":"r1","criterion":"Explain redundancy","points":2.5,"originalEarned":2.5,
+                 "suggestedEarned":2.5,"source":"Material","rationale":"Met criterion"},
+                {"rubricId":"r2","criterion":"Discuss failover","points":2.5,"originalEarned":0,
+                 "suggestedEarned":2.5,"source":"Material","rationale":"Part of the answer supports the criterion"}
+            ]', decided_by = 'instructor', decided_at = now(), decision_score = 5, decision_reason = 'Accepted';
+        UPDATE quiz_attempts SET final_score = 5, status = 'corrected' WHERE status = 'appealed';
+        INSERT INTO workflow_jobs (job_type, subject_id, thread_id, status, payload, request_id, created_at, updated_at)
+        SELECT 'resume_appeal', appeal_id, thread_id, 'succeeded', '{"action":"correct"}', 'req_decision', now(), now()
+        FROM appeals;
+    """)
+    reviewed = client.get(url, headers=headers).json()[0]
+    assert reviewed["status"] == "corrected" and reviewed["finalScore"] == 5
+    assert reviewed["aiReview"]["suggestedScore"] == 5
+    assert reviewed["decision"]["decidedByName"] == "Instructor"
+    assert reviewed["decision"]["action"] == "correct"
+    replayed = client.post(url, headers=headers, json=body)
+    assert replayed.status_code == 200
+    assert replayed.headers["Idempotent-Replayed"] == "true"
+    assert replayed.json() == appeal
+
+
+def test_appeal_rejects_invalid_scope_and_preserves_failed_keys_for_retry(appealable_answers):
+    client, db, headers, mcq, essay = appealable_answers
+    url = "/api/v1/appeals"
+    body = {"attemptId": essay["id"], "reason": "Please recheck."}
+    assert client.post(url, json=body).status_code == 401
+    assert client.post(url, headers=headers, json=body).json()["code"] == "INVALID_IDEMPOTENCY_KEY"
+    headers = {**headers, "Idempotency-Key": "retry-after-failure"}
+
+    for actor, payload, status, code in (
+        (bearer(issue_access_token("other")), body, 404, "NOT_FOUND"),
+        (headers, {**body, "attemptId": mcq["id"]}, 400, "NOT_APPEALABLE"),
+        (headers, {**body, "reason": "  "}, 400, "EMPTY_REASON"),
+    ):
+        response = client.post(url, headers={**actor, "Idempotency-Key": headers["Idempotency-Key"]}, json=payload)
+        assert response.status_code == status, response.text
+        assert response.json()["code"] == code
+    assert db.execute("SELECT count(*) FROM idempotency_records").fetchone() == (0,)
+    assert db.execute("SELECT count(*) FROM workflow_jobs").fetchone() == (0,)
+    assert client.post(url, headers=headers, json=body).status_code == 200
+
+
+def test_concurrent_appeal_retries_share_one_record_and_job(appealable_answers):
+    client, db, headers, _, essay = appealable_answers
+    headers = {**headers, "Idempotency-Key": "concurrent-appeal"}
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        pending = [
+            workers.submit(client.post, "/api/v1/appeals", headers=headers, json={
+                "attemptId": essay["id"], "reason": "Recheck.",
+            })
+            for _ in range(2)
+        ]
+        responses = [request.result() for request in pending]
+    assert [response.status_code for response in responses] == [200, 200]
+    assert responses[0].json() == responses[1].json()
+    assert sorted(response.headers.get("Idempotent-Replayed", "") for response in responses) == ["", "true"]
+    assert db.execute(
+        "SELECT (SELECT count(*) FROM appeals), (SELECT count(*) FROM workflow_jobs)",
+    ).fetchone() == (1, 1)
