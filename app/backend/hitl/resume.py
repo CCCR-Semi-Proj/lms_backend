@@ -9,6 +9,52 @@ class ResumeDataError(ValueError):
     pass
 
 
+def resume_block_report(db: AuthDatabase, job: dict) -> None:
+    payload = job["payload"]
+    action = payload.get("action") if isinstance(payload, dict) else None
+    if action not in ("false_positive", "uphold"):
+        raise ResumeDataError("invalid_decision_action")
+    report = db.execute(
+        """
+        SELECT r.status, r.decided_at, r.decided_by, r.decision_reason, u.name AS decider_name,
+            original.trace_id, original.exam_session_id
+        FROM block_reports r
+        JOIN users u ON u.user_id = r.decided_by
+        JOIN harness_events e ON e.event_id = r.event_id AND e.feature = 'tutor' AND e.outcome = 'blocked'
+        JOIN tutor_turns original ON original.turn_id = e.turn_id AND original.status = 'blocked'
+        JOIN tutor_threads t ON t.thread_id = original.thread_id AND (e.user_id IS NULL OR t.user_id = e.user_id)
+        WHERE r.report_id = %s AND r.thread_id = %s FOR NO KEY UPDATE OF r
+        """,
+        (job["subject_id"], job["thread_id"]),
+    ).fetchone()
+    if report is None or report["decided_at"] is None or not report["decision_reason"]:
+        raise ResumeDataError("invalid_recorded_decision")
+    resolved = "false_positive" if action == "false_positive" else "upheld"
+    if report["status"] == resolved:
+        return
+    if report["status"] != "pending_instructor":
+        raise ResumeDataError("report_not_pending")
+    db.execute("UPDATE block_reports SET status = %s WHERE report_id = %s", (resolved, job["subject_id"]))
+    db.execute(
+        """
+        INSERT INTO audit_logs (
+            audit_id, actor_user_id, actor_name, actor_role, action, target_type, target_id,
+            before_data, after_data, request_id, approval_id, approval_type,
+            thread_id, trace_id, exam_session_id, resume, created_at
+        )
+        VALUES (%s, %s, %s, 'instructor', %s, 'block_report', %s, %s, %s, %s, %s, 'block_report',
+            %s, %s, %s, %s, clock_timestamp())
+        """,
+        (
+            f"aud-{token_hex(16)}", report["decided_by"], report["decider_name"], f"hitl.block_report.{action}",
+            job["subject_id"], Jsonb({"status": report["status"]}),
+            Jsonb({"status": resolved, "reason": report["decision_reason"]}),
+            job["request_id"], job["subject_id"], job["thread_id"], report["trace_id"], report["exam_session_id"],
+            Jsonb({"action": action, "thread_id": job["thread_id"], "subjectId": job["subject_id"]}),
+        ),
+    )
+
+
 def resume_appeal(db: AuthDatabase, job: dict) -> None:
     payload = job["payload"]
     action = payload.get("action") if isinstance(payload, dict) else None

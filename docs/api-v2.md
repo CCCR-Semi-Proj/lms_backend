@@ -599,6 +599,7 @@ ID는 문자열이며 프론트는 형식을 해석하지 않는다.
 | `regenerated` | `regenerated_turn_id` → TUTOR_TURNS. **`releasedAt` 전에는 응답에 넣지 않는다** |
 - 본인의 차단 이벤트(`outcome = blocked`)만 신고한다. 같은 이벤트로 다시 신고하면 기존 신고를 200으로 돌려준다(ERD `event_id` 유일).
 - AI 분류는 근거가 부족하면 `undecided`다.
+- AI 분류 서비스 연동 전에는 `undecided`로 접수하고 담당 강사 검토로 보낸다.
 
 ### GET `/block-reports` — 수강생
 
@@ -765,6 +766,8 @@ AI가 유지를 제안해도 강사는 `correct`와 임의 점수를 보낼 수 
 | `false_positive` · 시험 종료 후 | 바로 재생성·공개 |
 | `uphold` | `status = upheld` |
 | 공통 | 규칙 설정은 바꾸지 않는다. 감사 `hitl.block_report.<action>`(`resume` 포함) |
+
+답변 재생성 서비스 연동 전에는 재개 작업이 강사 결정과 감사 기록만 확정한다.
 
 ---
 

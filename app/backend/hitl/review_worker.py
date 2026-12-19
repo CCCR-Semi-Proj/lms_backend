@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field, StringConstraints, TypeAdapter, Validatio
 
 from app.backend.assessment.submission import normalize_for_grading
 from app.backend.auth.accounts import AuthDatabase, use_auth_schema
-from app.backend.hitl.resume import ResumeDataError, resume_appeal
+from app.backend.hitl.resume import ResumeDataError, resume_appeal, resume_block_report
 from app.backend.hitl.schemas import AIReviewItem
 
 SENTENCE_BREAK = re.compile(r"(?<=[.!?。！？])\s+|\n+")
@@ -113,14 +113,15 @@ def review_appeal(db: AuthDatabase, appeal_id: str, thread_id: str) -> None:
     )
 
 
-def process_next_appeal_job(db: AuthDatabase) -> bool:
-    # Appeal effects and their queue update share a transaction. A crash rolls both back.
+def process_next_hitl_job(db: AuthDatabase) -> bool:
+    # Effects and their queue update share a transaction. A crash rolls both back.
     with db.transaction():
         use_auth_schema(db)
         job = db.execute(
             """
             SELECT job_type, subject_id, thread_id, payload, request_id FROM workflow_jobs
-            WHERE job_type IN ('review_appeal', 'resume_appeal') AND status IN ('queued', 'retryable_failed')
+            WHERE job_type IN ('review_appeal', 'resume_appeal', 'resume_block_report')
+                AND status IN ('queued', 'retryable_failed')
                 AND (next_retry_at IS NULL OR next_retry_at <= now())
             ORDER BY created_at, subject_id
             LIMIT 1 FOR UPDATE SKIP LOCKED
@@ -134,8 +135,10 @@ def process_next_appeal_job(db: AuthDatabase) -> bool:
             with db.transaction():
                 if job["job_type"] == "review_appeal":
                     review_appeal(db, job["subject_id"], job["thread_id"])
-                else:
+                elif job["job_type"] == "resume_appeal":
                     resume_appeal(db, job)
+                else:
+                    resume_block_report(db, job)
         except (ReviewDataError, ResumeDataError) as exc:
             data_error = str(exc)
 
@@ -151,13 +154,13 @@ def process_next_appeal_job(db: AuthDatabase) -> bool:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Process queued essay appeal reviews and instructor decisions.")
+    parser = argparse.ArgumentParser(description="Process queued appeal reviews and instructor decisions.")
     parser.add_argument("--once", action="store_true", help="Drain currently available jobs and exit.")
     args = parser.parse_args()
     with psycopg.connect(autocommit=True, row_factory=dict_row, connect_timeout=5) as db:
         try:
             while True:
-                if not process_next_appeal_job(db):
+                if not process_next_hitl_job(db):
                     if args.once:
                         return
                     sleep(1)
