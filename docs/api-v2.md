@@ -780,6 +780,8 @@ AI가 유지를 제안해도 강사는 `correct`와 임의 점수를 보낼 수 
 
 v1은 계정을 DB 초기화로 넣고, 계정 생성 API는 두지 않는다.
 
+계정 수정에서 생략한 필드는 유지한다. `courseIds: []`는 과목 배정을 모두 해제한다. 존재하지 않는 과목이 포함되면 `400 INVALID_COURSE`를 반환하고 수정 내용을 저장하지 않는다.
+
 ### 10.2 콘텐츠 (UNITS, DOCUMENTS, DOCUMENT_VERSIONS, DOCUMENT_CHUNKS)
 
 | API | 용도 | 요청 | 응답 |

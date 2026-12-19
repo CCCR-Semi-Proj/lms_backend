@@ -7,7 +7,17 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from psycopg.types.json import Jsonb
 
-from app.backend.admin.schemas import AdminSection, AdminUnit, CreateUnit, ImportResult, ImportSections, UpdateUnit
+from app.backend.admin.schemas import (
+    AdminSection,
+    AdminUnit,
+    AdminUser,
+    CreateUnit,
+    ImportResult,
+    ImportSections,
+    UpdateUnit,
+    UpdateUser,
+)
+from app.backend.admin.users import read_admin_users, update_user
 from app.backend.auth.accounts import AuthDatabase, User
 from app.backend.auth.router import get_current_user
 from app.backend.errors import ApiError, ApiErrorBody, ApiRoute, get_request_id
@@ -24,6 +34,8 @@ class ContentRoute(ApiRoute):
             except RequestValidationError as exc:
                 if self.path.endswith("/sections:import"):
                     error = ApiError(400, "INVALID_SECTION", "섹션의 키, 제목, 종류 및 본문을 확인하세요.")
+                elif self.path.endswith("/users/{user_id}"):
+                    error = ApiError(400, "INVALID_USER", "계정 역할, 활성 상태 및 과목 목록을 확인하세요.")
                 elif request.method == "PATCH":
                     error = ApiError(400, "INVALID_UNIT", "단원 제목과 요약을 확인하세요.")
                 elif any(item["loc"] == ("body", "courseId") for item in exc.errors()):
@@ -55,7 +67,8 @@ Admin = Annotated[User, Depends(require_admin)]
 
 
 def audit_change(
-    db: AuthDatabase, admin: User, request: Request, action: str, unit_id: str, before: dict | None, after: dict,
+    db: AuthDatabase, admin: User, request: Request, action: str, target_id: str, before: dict | None, after: dict,
+    *, target_type: str = "unit",
 ) -> None:
     db.execute(
         """
@@ -63,13 +76,36 @@ def audit_change(
             audit_id, actor_user_id, actor_name, actor_role, action,
             target_type, target_id, before_data, after_data, request_id, created_at
         )
-        VALUES (%s, %s, %s, %s, %s, 'unit', %s, %s, %s, %s, now())
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, now())
         """,
         (
-            f"aud-{token_hex(16)}", admin.id, admin.name, admin.role, action, unit_id,
+            f"aud-{token_hex(16)}", admin.id, admin.name, admin.role, action, target_type, target_id,
             Jsonb(before) if before is not None else None, Jsonb(after), get_request_id(request),
         ),
     )
+
+
+@router.get("/users", response_model=list[AdminUser], response_model_exclude_none=True)
+def list_users(admin: Admin, db: AuthDatabase) -> list[AdminUser]:
+    return read_admin_users(db)
+
+
+@router.patch(
+    "/users/{user_id}",
+    response_model=AdminUser,
+    response_model_exclude_none=True,
+    responses={400: {"model": ApiErrorBody}, 404: {"model": ApiErrorBody}},
+)
+def patch_user(user_id: str, body: UpdateUser, admin: Admin, db: AuthDatabase, request: Request) -> AdminUser:
+    before, after = update_user(db, admin.id, user_id, body)
+    if after != before:
+        audited_fields = {"role", "active", "courseIds"}
+        audit_change(
+            db, admin, request, "user.update", user_id,
+            before.model_dump(include=audited_fields), after.model_dump(include=audited_fields), target_type="user",
+        )
+    db.commit()
+    return after
 
 
 def read_admin_units(db: AuthDatabase, unit_id: str | None = None):
