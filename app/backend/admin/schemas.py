@@ -117,6 +117,31 @@ class HarnessRuleVersion(HarnessRuleSettings):
     ruleId: str
 
 
+class RecentFalsePositiveReport(BaseModel):
+    reportId: str
+    question: str
+    decidedAt: datetime
+
+
+class RuleReviewItem(BaseModel):
+    ruleId: str
+    ruleName: str
+    confirmedFalsePositives: int
+    recentReports: list[RecentFalsePositiveReport]
+
+
+class SecurityIncident(BaseModel):
+    id: str
+    eventId: str | None = None
+    type: Literal["prompt_injection", "pii_leak", "system_anomaly"]
+    severity: str
+    userId: str | None = None
+    summary: str
+    request_id: str
+    status: Literal["open", "investigating", "resolved"]
+    createdAt: datetime
+
+
 class AuditResume(BaseModel):
     action: str
     thread_id: str

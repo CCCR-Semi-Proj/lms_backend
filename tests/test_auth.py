@@ -1742,3 +1742,90 @@ def test_admin_harness_rules_show_current_settings_and_counts_across_versions(ma
     assert missing.status_code == 404
     assert missing.json()["code"] == "NOT_FOUND"
     assert db.execute("SELECT count(*) FROM audit_logs").fetchone() == (0,)
+
+
+def test_admin_harness_review_queue_lists_only_repeated_confirmed_false_positives(managed_users):
+    client, db, admin, learner = managed_users
+    url = "/api/v1/admin/harness/review-queue"
+    assert client.get(url).status_code == 401
+    assert client.get(url, headers=learner).status_code == 403
+    assert client.get(url, headers=admin).json() == []
+
+    db.execute("""
+        INSERT INTO harness_rules VALUES ('rule-repeat'), ('rule-single');
+        INSERT INTO harness_rule_versions (rule_id, version, stage, name, description, enabled, updated_at)
+        VALUES ('rule-repeat', 1, 'pre', 'Earlier name', 'Earlier version', true, now()),
+            ('rule-repeat', 2, 'pre', 'Current name', 'Current version', true, now()),
+            ('rule-single', 1, 'post', 'One confirmed report', 'Current version', true, now());
+        INSERT INTO tutor_threads (thread_id, user_id, course_id, created_at)
+        VALUES ('thread-masked', 'learner', 'saa', now());
+        INSERT INTO tutor_turns (
+            turn_id, thread_id, mode, safe_message, answer, status, request_id, trace_id, created_at
+        )
+        VALUES ('turn-masked', 'thread-masked', 'study', '[이름]의 질문', 'fixture answer', 'blocked',
+            'req-masked', 'trace-masked', now());
+        INSERT INTO harness_events (event_id, feature, turn_id, rule_id, rule_version, outcome, created_at, request_id, trace_id)
+        SELECT 'evt-repeat-' || n, CASE WHEN n = 6 THEN 'grader' ELSE 'tutor' END,
+            CASE WHEN n <> 6 THEN 'turn-masked' END, 'rule-repeat', CASE WHEN n <= 3 THEN 1 ELSE 2 END,
+            'blocked', now(), 'req-repeat', 'trace-repeat'
+        FROM generate_series(1, 8) AS numbers(n);
+        INSERT INTO harness_events (event_id, feature, rule_id, rule_version, outcome, created_at, request_id, trace_id)
+        VALUES ('evt-single', 'tutor', 'rule-single', 1, 'blocked', now(), 'req-single', 'trace-single');
+        INSERT INTO block_reports (
+            report_id, event_id, thread_id, reporter_reason, context_snapshot, ai_classification, status, created_at, decided_at
+        )
+        SELECT 'report-' || n, 'evt-repeat-' || n, 'report-thread-' || n, 'fixture internal reason',
+            '{"rawQuestion":"fixture raw question"}', '{"label":"false_positive"}',
+            CASE WHEN n = 8 THEN 'pending_instructor' ELSE 'false_positive' END,
+            now(), CASE WHEN n < 7 THEN '2026-01-01T00:00:00Z'::timestamptz + n * interval '1 hour' END
+        FROM generate_series(1, 8) AS numbers(n);
+        INSERT INTO block_reports (report_id, event_id, thread_id, reporter_reason, context_snapshot, status, created_at, decided_at)
+        VALUES ('report-single', 'evt-single', 'thread-single', 'Fixture', '{}', 'false_positive', now(), now());
+    """)
+    response = client.get(url, headers=admin)
+    assert response.status_code == 200, response.text
+    (rule,) = response.json()
+    assert {key: rule[key] for key in ("ruleId", "ruleName", "confirmedFalsePositives")} == {
+        "ruleId": "rule-repeat", "ruleName": "Current name", "confirmedFalsePositives": 7,
+    }
+    assert rule["recentReports"] == [
+        {"reportId": f"report-{n}", "question": "" if n == 6 else "[이름]의 질문", "decidedAt": f"2026-01-01T0{n}:00:00Z"}
+        for n in range(6, 1, -1)
+    ]
+    assert "fixture" not in response.text
+
+
+def test_admin_security_incidents_show_event_links_and_system_events(managed_users):
+    client, db, admin, learner = managed_users
+    url = "/api/v1/admin/harness/incidents"
+    assert client.get(url).status_code == 401
+    assert client.get(url, headers=learner).status_code == 403
+    assert client.get(url, headers=admin).json() == []
+
+    db.execute("""
+        INSERT INTO harness_rules VALUES ('rule-incident');
+        INSERT INTO harness_rule_versions (rule_id, version, stage, name, description, enabled, updated_at)
+        VALUES ('rule-incident', 1, 'pre', 'Rule', 'Version one', true, now());
+        INSERT INTO harness_events (event_id, feature, user_id, rule_id, rule_version, outcome, created_at, request_id, trace_id)
+        VALUES ('evt-incident', 'tutor', 'learner', 'rule-incident', 1, 'blocked', now(), 'req-event', 'trace-event');
+        INSERT INTO security_incidents (
+            incident_id, event_id, user_id, request_id, type, severity, status, summary, created_at
+        )
+        VALUES ('inc-older', 'evt-incident', 'learner', 'req-event', 'prompt_injection',
+                'medium', 'resolved', 'Reviewed input event', '2026-01-01T00:00Z'),
+            ('inc-newer', NULL, NULL, 'req-system', 'system_anomaly',
+                'high', 'open', 'System health alert', '2026-01-02T00:00Z');
+    """)
+    response = client.get(url, headers=admin)
+    assert response.status_code == 200, response.text
+    assert response.json() == [
+        {
+            "id": "inc-newer", "type": "system_anomaly", "severity": "high", "status": "open",
+            "summary": "System health alert", "request_id": "req-system", "createdAt": "2026-01-02T00:00:00Z",
+        },
+        {
+            "id": "inc-older", "eventId": "evt-incident", "userId": "learner", "type": "prompt_injection",
+            "severity": "medium", "status": "resolved", "summary": "Reviewed input event",
+            "request_id": "req-event", "createdAt": "2026-01-01T00:00:00Z",
+        },
+    ]
