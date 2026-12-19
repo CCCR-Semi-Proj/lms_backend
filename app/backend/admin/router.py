@@ -8,6 +8,7 @@ from fastapi.responses import JSONResponse
 from psycopg.types.json import Jsonb
 
 from app.backend.admin.audit import read_audit_logs
+from app.backend.admin.contents import read_contents
 from app.backend.admin.harness_monitoring import read_review_queue, read_security_incidents
 from app.backend.admin.harness_rules import read_harness_rule_versions, read_harness_rules
 from app.backend.admin.model_settings import read_latest_config, read_model_settings, save_model_settings
@@ -17,6 +18,7 @@ from app.backend.admin.schemas import (
     AdminUnit,
     AdminUser,
     AuditLog,
+    ContentDocument,
     CreateUnit,
     HarnessRule,
     HarnessRuleVersion,
@@ -108,6 +110,11 @@ def list_users(admin: Admin, db: AuthDatabase) -> list[AdminUser]:
 @router.get("/permissions", response_model=list[RolePermission])
 def list_permissions(admin: Admin, request: Request) -> list[RolePermission]:
     return read_role_permissions(request.app.openapi()["paths"])
+
+
+@router.get("/contents", response_model=list[ContentDocument], response_model_exclude_none=True)
+def list_contents(admin: Admin, db: AuthDatabase) -> list[ContentDocument]:
+    return read_contents(db)
 
 
 @router.get("/audit-logs", response_model=list[AuditLog], response_model_exclude_none=True)
