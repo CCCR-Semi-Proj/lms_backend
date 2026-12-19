@@ -8,7 +8,7 @@ from fastapi.responses import JSONResponse
 from psycopg.types.json import Jsonb
 
 from app.backend.admin.audit import read_audit_logs
-from app.backend.admin.contents import read_contents
+from app.backend.admin.contents import read_contents, register_document, reprocess_document
 from app.backend.admin.harness_monitoring import read_review_queue, read_security_incidents
 from app.backend.admin.harness_rules import read_harness_rule_versions, read_harness_rules
 from app.backend.admin.model_settings import read_latest_config, read_model_settings, save_model_settings
@@ -25,6 +25,7 @@ from app.backend.admin.schemas import (
     ImportResult,
     ImportSections,
     ModelSettings,
+    RegisterContent,
     RolePermission,
     RuleReviewItem,
     SecurityIncident,
@@ -55,6 +56,8 @@ class ContentRoute(ApiRoute):
                     error = ApiError(400, "INVALID_USER", "계정 역할, 활성 상태 및 과목 목록을 확인하세요.")
                 elif self.path.endswith("/models/settings"):
                     error = ApiError(400, "INVALID_MODEL_SETTINGS", "기능별 모델과 일일 토큰 상한을 확인하세요.")
+                elif self.path.endswith("/contents"):
+                    error = ApiError(400, "INVALID_CONTENT", "문서 이름, 제목, 단원 또는 본문을 확인하세요.")
                 elif request.method == "PATCH":
                     error = ApiError(400, "INVALID_UNIT", "단원 제목과 요약을 확인하세요.")
                 elif any(item["loc"] == ("body", "courseId") for item in exc.errors()):
@@ -117,6 +120,36 @@ def list_permissions(admin: Admin, request: Request) -> list[RolePermission]:
 @router.get("/contents", response_model=list[ContentDocument], response_model_exclude_none=True)
 def list_contents(admin: Admin, db: AuthDatabase) -> list[ContentDocument]:
     return read_contents(db)
+
+
+@router.post(
+    "/contents", response_model=ContentDocument, response_model_exclude_none=True,
+    responses={400: {"model": ApiErrorBody}, 409: {"model": ApiErrorBody}},
+)
+def upload_content(body: RegisterContent, admin: Admin, db: AuthDatabase, request: Request) -> ContentDocument:
+    document = register_document(db, body)
+    fields = {"version", "status", "attempts", "s3Key"}
+    audit_change(
+        db, admin, request, "content.upload", f"{document.docId} v{document.version}",
+        None, document.model_dump(include=fields), target_type="document_version",
+    )
+    db.commit()
+    return document
+
+
+@router.post(
+    "/contents/{doc_id}/reprocess", response_model=ContentDocument, response_model_exclude_none=True,
+    responses={404: {"model": ApiErrorBody}, 409: {"model": ApiErrorBody}},
+)
+def reprocess_content(doc_id: str, admin: Admin, db: AuthDatabase, request: Request) -> ContentDocument:
+    before, after = reprocess_document(db, doc_id)
+    fields = {"version", "status", "attempts"}
+    audit_change(
+        db, admin, request, "content.reprocess", f"{after.docId} v{after.version}",
+        before.model_dump(include=fields), after.model_dump(include=fields), target_type="document_version",
+    )
+    db.commit()
+    return after
 
 
 @router.get("/audit-logs", response_model=list[AuditLog], response_model_exclude_none=True)

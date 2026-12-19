@@ -110,6 +110,17 @@ uv run --locked python -m app.safety.vision.worker
 
 작업자는 5초마다 진행 중인 시험을 확인하고 자리 확인 상태의 변경을 기록합니다. `--once`를 붙이면 한 번만 확인하고 종료합니다. 관제 API는 과목별 알람 조건을 보여 주며, 외부 알림 전달과 벤치마크 데이터는 연동 전입니다.
 
+## 학습 자료 전처리 작업자
+
+개발 환경에서는 최신 Alembic 리비전을 적용한 뒤 `POST /api/v1/admin/contents`에 `fileName`, `unitId`, 선택적 `title`, Markdown `body`를 보냅니다. 다음 명령으로 대기 문서를 청킹·임베딩하고 PostgreSQL에 저장할 수 있습니다.
+
+```powershell
+uv run --locked alembic -x schema=lms_mvp upgrade head
+uv run --locked python -m app.backend.admin.content_worker --local-embeddings --once
+```
+
+`--once`를 생략하면 새 작업을 계속 확인합니다. `--local-embeddings`는 개발용 해시 임베딩을 선택합니다. S3 업로드와 운영 임베딩은 별도 연동입니다.
+
 ## 환경 분리
 
 로컬은 .env를 사용합니다. AWS에서는 프라이빗 서브넷의 RDS PostgreSQL Multi-AZ를 대상으로

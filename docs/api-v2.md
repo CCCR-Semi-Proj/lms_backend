@@ -794,7 +794,7 @@ v1은 계정을 DB 초기화로 넣고, 계정 생성 API는 두지 않는다.
 | GET `/admin/units/{id}/sections` | 관리자 화면에서 한 단원의 섹션을 순서대로 확인한다(학습자용 `GET /units/{unitId}`는 수강생 전용이라 관리자가 쓰지 못한다). | — | `{ id, key, sortOrder, title, kind, body }[]`. 단원이 없으면 `404` |
 | POST `/admin/units/{id}/sections:import` | 섹션을 JSON으로 한꺼번에 등록한다. 같은 `key`는 수정, 없는 `key`는 추가한다. 삭제는 하지 않는다. | `{ sections: { key, title, kind, body }[] }` | `{ created, updated }`. 감사 `section.import` |
 | GET `/admin/contents` | 업로드한 학습 자료의 버전별 처리 상태(청크 수, 오류, 시도 횟수). | — | `ContentDocument[]` (문서 버전 단위) |
-| POST `/admin/contents` | 학습 자료를 등록하고 전처리·임베딩을 시작한다. | `{ fileName, title, unitId }` | `ContentDocument` (`processing`). 감사 `content.upload` |
+| POST `/admin/contents` | 학습 자료의 새 버전을 등록한다. 본문이 있으면 전처리를 요청한다. | `{ fileName, title?, unitId, body? }` | `ContentDocument` (`processing` 또는 `uploaded`). 감사 `content.upload` |
 | POST `/admin/contents/{docId}/reprocess` | 처리에 실패한 자료를 다시 처리한다. | — | `ContentDocument` (`attempts + 1`). 감사 `content.reprocess` |
 
 - 단원 생성의 `sortOrder`는 1 이상의 정수이며, 같은 과목에서 이미 사용 중이면 `409 DUPLICATE_ORDER`를 반환한다. 존재하지 않는 과목은 `400 INVALID_COURSE`, 잘못된 제목이나 순서는 `400 INVALID_UNIT`이다. 생성 응답의 `sectionCount`와 `docCount`는 0이다.
@@ -815,11 +815,11 @@ v1은 계정을 DB 초기화로 넣고, 계정 생성 API는 두지 않는다.
   - 추가·수정만 한다. 요청에 없는 기존 섹션은 지우지 않아 `SECTION_COMPLETIONS`가 어긋나지 않는다.
   - `kind`는 `lesson`·`lab`·`reference`, `body`는 공백만으로 구성되지 않은 50,000자 이하의 마크다운이다. 감사 기록에는 본문 해시를 저장한다. 오류: `400 INVALID_SECTION`, `400 DUPLICATE_KEY`, `404`, `403`(강사·수강생 거부)
   - 섹션은 학습 화면용이며 문서·RAG와 무관하다. 섹션 본문은 청킹·임베딩하지 않고, 튜터·출제의 근거는 업로드한 문서(`DOCUMENT_CHUNKS`)에서만 찾는다.
-- 문서의 단원은 `DOCUMENTS.unit_id`로 고정이다. 같은 문서를 다시 올리면 `version`이 오른다.
+- 문서의 단원은 `DOCUMENTS.unit_id`로 고정이다. 같은 단원에 같은 파일명을 등록하면 `version`이 오른다.
 - 학습 자료 목록은 버전의 업데이트 시각 최신순으로 반환한다. 아직 버전이 없는 문서는 목록에 나타나지 않는다.
-- `chunkCount`(계산) = 그 버전의 DOCUMENT_CHUNKS 수. 재처리는 `(doc_id, doc_version, chunk_no)`로 upsert해 중복이 생기지 않는다.
-- 실제 파일 업로드는 S3 presigned URL 발급 → 브라우저 직접 업로드 → S3 이벤트로 Lambda 처리로 확장한다(엔드포인트 추가 합의 필요).
-- 오류: `400 INVALID_UNIT`, `400 EMPTY_FILE`, `404`, `409 ALREADY_PROCESSING`
+- `chunkCount`는 그 버전의 DOCUMENT_CHUNKS 수다. 전처리에 성공하면 해당 버전의 청크만 한 트랜잭션으로 교체한다.
+- 개발 환경에서는 선택적 `body`(최대 500,000자의 Markdown)를 원본으로 저장하고 작업자가 로컬 임베딩으로 처리한다. 본문을 생략하면 `uploaded`(시도 0회) 상태로 메타데이터를 등록한다. `s3Key`는 예정된 객체 키이며 실제 브라우저 업로드·S3 이벤트와 운영 임베딩은 연동 전이다.
+- 등록 오류: `400 INVALID_UNIT`, `400 EMPTY_FILE`, `409 AMBIGUOUS_DOCUMENT`. 재처리 오류: `404 NOT_FOUND`, `409 ALREADY_PROCESSING`, `409 CONTENT_NOT_FAILED`, `409 CONTENT_SOURCE_UNAVAILABLE`.
 
 ### 10.3 하네스 (HARNESS_RULES, HARNESS_RULE_VERSIONS, HARNESS_EVENTS, SECURITY_INCIDENTS)
 
