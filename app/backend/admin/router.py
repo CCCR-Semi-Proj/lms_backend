@@ -2,7 +2,7 @@ from hashlib import sha256
 from secrets import token_hex
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, Path, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from psycopg.types.json import Jsonb
@@ -10,8 +10,9 @@ from psycopg.types.json import Jsonb
 from app.backend.admin.audit import read_audit_logs
 from app.backend.admin.contents import read_contents, register_document, reprocess_document
 from app.backend.admin.harness_monitoring import read_review_queue, read_security_incidents
-from app.backend.admin.harness_rules import read_harness_rule_versions, read_harness_rules
+from app.backend.admin.harness_rules import read_harness_rule_versions, read_harness_rules, update_harness_rule
 from app.backend.admin.model_settings import read_latest_config, read_model_settings, save_model_settings
+from app.backend.admin.operations import EvalDashboard, TraceDetail, TraceSummary, read_eval_dashboard, read_trace, read_traces
 from app.backend.admin.permissions import read_role_permissions
 from app.backend.admin.schemas import (
     AdminSection,
@@ -29,10 +30,12 @@ from app.backend.admin.schemas import (
     RolePermission,
     RuleReviewItem,
     SecurityIncident,
+    UpdateHarnessRule,
     UpdateModelSettings,
     UpdateUnit,
     UpdateUser,
 )
+from app.backend.admin.system_status import SystemStatus, read_system_status
 from app.backend.admin.users import read_admin_users, update_user
 from app.backend.auth.accounts import AuthDatabase, User
 from app.backend.auth.router import get_current_user
@@ -56,6 +59,8 @@ class ContentRoute(ApiRoute):
                     error = ApiError(400, "INVALID_USER", "계정 역할, 활성 상태 및 과목 목록을 확인하세요.")
                 elif self.path.endswith("/models/settings"):
                     error = ApiError(400, "INVALID_MODEL_SETTINGS", "기능별 모델과 일일 토큰 상한을 확인하세요.")
+                elif self.path.endswith("/harness/rules/{rule_id}"):
+                    error = ApiError(400, "INVALID_HARNESS_RULE", "규칙에서 허용하는 설정과 기준값을 확인하세요.")
                 elif self.path.endswith("/contents"):
                     error = ApiError(400, "INVALID_CONTENT", "문서 이름, 제목, 단원 또는 본문을 확인하세요.")
                 elif request.method == "PATCH":
@@ -162,6 +167,25 @@ def list_harness_rules(admin: Admin, db: AuthDatabase) -> list[HarnessRule]:
     return read_harness_rules(db)
 
 
+@router.patch(
+    "/harness/rules/{rule_id}", response_model=HarnessRule, response_model_exclude_none=True,
+    responses={code: {"model": ApiErrorBody} for code in (400, 404, 409)},
+)
+def patch_harness_rule(
+    rule_id: str, body: UpdateHarnessRule, admin: Admin, db: AuthDatabase, request: Request,
+) -> HarnessRule:
+    before, after = update_harness_rule(db, rule_id, admin.id, body)
+    fields = {"version", "enabled", "threshold"}
+    audit_change(
+        db, admin, request, "harness.rule.update", rule_id,
+        before.model_dump(mode="json", include=fields, exclude_none=True),
+        after.model_dump(mode="json", include=fields, exclude_none=True),
+        target_type="harness_rule",
+    )
+    db.commit()
+    return after
+
+
 @router.get(
     "/harness/rules/{rule_id}/versions",
     response_model=list[HarnessRuleVersion],
@@ -180,6 +204,29 @@ def list_harness_review_queue(admin: Admin, db: AuthDatabase) -> list[RuleReview
 @router.get("/harness/incidents", response_model=list[SecurityIncident], response_model_exclude_none=True)
 def list_security_incidents(admin: Admin, db: AuthDatabase) -> list[SecurityIncident]:
     return read_security_incidents(db)
+
+
+@router.get("/evals/dashboard", response_model=EvalDashboard, responses={503: {"model": ApiErrorBody}})
+def get_eval_dashboard(admin: Admin, db: AuthDatabase) -> EvalDashboard:
+    return read_eval_dashboard(db)
+
+
+@router.get("/traces", response_model=list[TraceSummary])
+def list_traces(admin: Admin, db: AuthDatabase, limit: Annotated[int, Query(ge=1, le=100)] = 50) -> list[TraceSummary]:
+    return read_traces(db, limit)
+
+
+@router.get("/traces/{request_id}", response_model=TraceDetail, responses={404: {"model": ApiErrorBody}})
+def get_trace(
+    request_id: Annotated[str, Path(pattern=r"^[^\x00]+$", max_length=255)], admin: Admin, db: AuthDatabase,
+    trace_id: Annotated[str | None, Query(pattern=r"^[^\x00]+$", max_length=255)] = None,
+) -> TraceDetail:
+    return read_trace(db, request_id, trace_id)
+
+
+@router.get("/system/status", response_model=SystemStatus, responses={503: {"model": ApiErrorBody}})
+def get_system_status(admin: Admin, db: AuthDatabase) -> SystemStatus:
+    return read_system_status(db)
 
 
 @router.get("/vision/board", response_model=VisionBoard, response_model_exclude_unset=True)

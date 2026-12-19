@@ -852,6 +852,7 @@ v1은 계정을 DB 초기화로 넣고, 계정 생성 API는 두지 않는다.
 
 - 수정은 기존 행을 바꾸지 않고 **새 버전 행을 추가**한다. 모든 API 파드는 다음 요청부터 새 버전을 쓴다(DB 운영값 우선).
 - 필수 권한 검사, 개인정보 보호(PRE-PII-01), 시험 중 정답 비노출(POST-EXAM-01)은 비활성화할 수 없다.
+- 관리자 API에서도 프롬프트 인젝션(PRE-INJ-01), 보안 안내(POST-SEC-02), 출력 안전(POST-SAFE-01) 검사를 유지한다. 인젝션 탐지 기준은 현재 값 이하로 변경할 수 있다.
 - 집계(계산, 버전 구분 없이 `rule_id` 기준): `blockCount` = HARNESS_EVENTS `outcome = blocked` 수, `falsePositiveCount` = AI가 오탐으로 분류한 신고 수, `confirmedFalsePositives` = `status = false_positive` 신고 수.
 - 버전이 등록된 규칙만 현재 설정 목록에 나타난다. 규칙은 등록됐지만 버전이 없으면 이력은 빈 배열이고, 등록되지 않은 규칙의 이력 조회는 `404 NOT_FOUND`를 반환한다.
 - 오탐 검토 목록은 확정 건수 내림차순이며, 규칙마다 결정 시각이 있는 최근 신고 최대 5건을 반환한다. 질문은 마스킹된 `TUTOR_TURNS.safe_message`를 사용하며 연결된 질문이 없으면 빈 문자열이다.
@@ -926,11 +927,17 @@ GET `/admin/audit-logs` (최근 200건, 최신순)
 
 응답 형태는 이전과 같다(`EvalDashboard`, `TraceSummary[]`, `TraceDetail`). 비율은 0~1, 분모가 0이면 `null`.
 
+- 평가 결과는 `LMS_EVAL_RESULTS_FILE`이 가리키는 UTF-8 JSON 파일에서 읽는다. 파일에는 `generatedAt`, `modelComparisons`(행의 필수 필드 `modelId`, `benchmark`), 선택 필드 `harness`(`sampleCount` 필수)가 있다. 이의신청 정정률은 완료 건을 기준으로, AI·강사 일치율은 양쪽 점수가 있는 완료 건을 기준으로 계산한다.
+- 트레이스는 최근 7일의 DB 이벤트를 `request_id`와 `trace_id`로 묶는다. 상세 조회에 `?trace_id=…`를 주면 같은 요청 ID로 기록된 트레이스를 구별한다. Grafana 링크는 서버 설정 `LMS_GRAFANA_TRACE_URL_TEMPLATE`의 `{trace_id}`에 조회된 트레이스 ID를 넣어 반환한다.
+
 ### 10.7 시스템 상태 (DB 밖)
 
 GET `/admin/system/status` — 배포 버전·이미지 태그(커밋 해시)·설정 버전, 서비스별 파드의 노드·AZ, 바로가기. 쿠버네티스 API와 배포 정보에서 읽는다.
 
 **용도**: 배포 버전과 서비스별 파드 배치(노드·AZ), 모니터링 바로가기.
+
+- `LMS_KUBERNETES_POD_SELECTOR`로 조회 대상을 지정한다. API는 마운트된 서비스 계정으로 해당 네임스페이스의 파드와 노드의 가용 영역 라벨을 읽는다. 서비스 계정에는 해당 네임스페이스의 파드 목록과 클러스터 노드 목록 조회 권한이 필요하다. [파드의 Kubernetes API 접근](https://kubernetes.io/docs/tasks/run-application/access-api-from-pod/) [노드 가용 영역 라벨](https://kubernetes.io/docs/reference/labels-annotations-taints/#topologykubernetesiozone)
+- `LMS_DEPLOYMENT_VERSION`과 `LMS_GRAFANA_URL`은 각각 배포 버전과 모니터링 바로가기에 쓰인다. 파드 선택자나 평가 결과 경로가 비어 있으면 해당 출처의 상태는 `unconfigured`다. 설정된 출처에서 데이터를 읽을 수 없으면 HTTP 503을 반환한다.
 
 ### 10.8 비전 관제 (VISION_SESSIONS, VISION_BOARD_EVENTS)
 
