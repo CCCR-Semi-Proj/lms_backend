@@ -1,3 +1,4 @@
+import json
 import sys
 from argparse import Namespace
 from concurrent.futures import ThreadPoolExecutor
@@ -14,6 +15,8 @@ from fastapi.testclient import TestClient
 from psycopg import sql
 from psycopg.rows import dict_row
 
+from app.ai.rag.embedding import HashingEmbedder
+from app.backend.admin import content_worker
 from app.backend.auth import accounts, bootstrap_admin
 from app.backend.auth.security import JWT_ALGORITHM, issue_access_token, password_hash
 from app.backend.hitl import review_worker
@@ -2239,3 +2242,126 @@ def test_vision_state_deadlines_use_opened_at_until_heartbeats_arrive():
     }
     assert classify_state(absent, now + timedelta(seconds=9)) == "active"
     assert classify_state(absent, now + timedelta(seconds=10)) == "away"
+
+
+@pytest.fixture
+def content_processing_admin(managed_users):
+    client, db, admin, learner = managed_users
+    db.execute("""
+        INSERT INTO units (unit_id, course_id, sort_order, title)
+        VALUES ('network', 'saa', 1, 'Network'), ('storage', 'bbb', 1, 'Storage')
+    """)
+    return client, db, {**admin, "X-Request-Id": "req-content"}, learner
+
+
+def run_content_job(embedder):
+    with psycopg.connect(autocommit=True, row_factory=dict_row, connect_timeout=5) as db:
+        return content_worker.process_next_content(db, embedder)
+
+
+def test_admin_document_registration_and_worker_persist_only_versioned_chunks(content_processing_admin, monkeypatch):
+    client, db, admin, learner = content_processing_admin
+    url = "/api/v1/admin/contents"
+    payload = {"fileName": "guide.md", "title": "Network guide", "unitId": "network"}
+    assert client.post(url, json=payload).status_code == 401
+    assert client.post(url, headers=learner, json=payload).status_code == 403
+    assert client.post(url, headers=admin, json={**payload, "fileName": ""}).json()["code"] == "EMPTY_FILE"
+    assert client.post(url, headers=admin, json={**payload, "unitId": "none"}).json()["code"] == "INVALID_UNIT"
+    assert client.post(url, headers=admin, json={**payload, "body": " \n"}).json()["code"] == "EMPTY_FILE"
+
+    waiting = client.post(url, headers=admin, json=payload)
+    assert waiting.status_code == 200, waiting.text
+    waiting = waiting.json()
+    assert (waiting["version"], waiting["status"], waiting["attempts"]) == (1, "uploaded", 0)
+    body = "# Routes\n\nPrivate test source about routing tables."
+    queued = client.post(url, headers=admin, json={**payload, "body": body})
+    assert queued.status_code == 200, queued.text
+    queued = queued.json()
+    assert (queued["docId"], queued["version"], queued["status"], queued["attempts"]) == (
+        waiting["docId"], 2, "processing", 1,
+    )
+    other = client.post(url, headers=admin, json={**payload, "unitId": "storage"})
+    assert other.status_code == 200
+    assert other.json()["docId"] != queued["docId"]
+
+    monkeypatch.setattr(sys, "argv", ["content_worker", "--local-embeddings", "--once"])
+    content_worker.main()
+    response = client.get(url, headers=admin)
+    assert "Private test source" not in response.text
+    versions = {row["version"]: row for row in response.json() if row["docId"] == queued["docId"]}
+    assert versions[1] == waiting
+    assert versions[2]["status"] == "completed" and versions[2]["chunkCount"] == 1
+    version, unit_id, chunk, vector, source = db.execute(
+        "SELECT doc_version, unit_id, body, embedding::text, source FROM document_chunks",
+    ).fetchone()
+    assert (version, unit_id) == (2, "network")
+    assert "Private test source about routing tables." in chunk
+    assert len(json.loads(vector)) == 256
+    assert (source["title"], source["heading_path"], source["strategy"]) == ("Network guide", ["Routes"], "heading")
+    assert db.execute(
+        "SELECT source_text, embedding_model_id FROM document_versions WHERE doc_id = %s AND version = 2",
+        (queued["docId"],),
+    ).fetchone() == (body, "hashing-v1")
+    assert client.post(f"{url}/{queued['docId']}/reprocess", headers=admin).json()["code"] == "CONTENT_NOT_FAILED"
+    audits = client.get("/api/v1/admin/audit-logs", headers=admin).json()
+    assert len(audits) == 3 and all(row["action"] == "content.upload" for row in audits)
+    assert all(set(row["after"]) == {"s3Key", "version", "status", "attempts"} for row in audits)
+
+
+def test_content_worker_failure_and_concurrent_retry_replace_chunks_atomically(content_processing_admin):
+    client, db, admin, _ = content_processing_admin
+    url = "/api/v1/admin/contents"
+    document = client.post(url, headers=admin, json={
+        "fileName": "retry.md", "unitId": "network", "body": "A short Markdown document.",
+    }).json()
+    doc_id = document["docId"]
+
+    class RefusingEmbedder(HashingEmbedder):
+        def embed(self, texts):
+            raise ValueError("internal provider credentials")
+
+    assert run_content_job(RefusingEmbedder()) is True
+    (failed,) = client.get(url, headers=admin).json()
+    assert (failed["status"], failed["attempts"], failed["chunkCount"]) == ("failed", 1, 0)
+    assert "internal provider credentials" not in failed["error"]
+    db.execute("""
+        INSERT INTO document_chunks (doc_id, doc_version, chunk_no, body, embedding, unit_id, source)
+        VALUES (%s, 1, 99, 'stale chunk', '[0.1,0.2]', 'network', '{}')
+    """, (doc_id,))
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        pending = [workers.submit(client.post, f"{url}/{doc_id}/reprocess", headers=admin) for _ in range(2)]
+        accepted, conflict = sorted((call.result() for call in pending), key=lambda response: response.status_code)
+    assert accepted.status_code == 200 and accepted.json()["attempts"] == 2
+    assert conflict.status_code == 409 and conflict.json()["code"] == "ALREADY_PROCESSING"
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        pending = [workers.submit(run_content_job, HashingEmbedder()) for _ in range(2)]
+        assert sorted(call.result() for call in pending) == [False, True]
+    (processed,) = client.get(url, headers=admin).json()
+    assert (processed["status"], processed["version"], processed["attempts"], processed["chunkCount"]) == (
+        "completed", 1, 2, 1,
+    )
+    assert "error" not in processed
+    assert db.execute("SELECT body FROM document_chunks").fetchall() == [("A short Markdown document.",)]
+    retry_audit = db.execute("""
+        SELECT before_data, after_data, request_id FROM audit_logs WHERE action = 'content.reprocess'
+    """).fetchone()
+    assert retry_audit == (
+        {"version": 1, "status": "failed", "attempts": 1},
+        {"version": 1, "status": "processing", "attempts": 2},
+        "req-content",
+    )
+
+
+def test_concurrent_document_registrations_allocate_versions_for_one_document(content_processing_admin):
+    client, db, admin, _ = content_processing_admin
+    url = "/api/v1/admin/contents"
+    payload = {"fileName": "shared.md", "unitId": "network"}
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        pending = [workers.submit(client.post, url, headers=admin, json=payload) for _ in range(2)]
+        responses = [call.result() for call in pending]
+    assert [response.status_code for response in responses] == [200, 200]
+    rows = [response.json() for response in responses]
+    assert rows[0]["docId"] == rows[1]["docId"]
+    assert sorted(row["version"] for row in rows) == [1, 2]
+    assert db.execute("SELECT count(*) FROM documents").fetchone() == (1,)

@@ -52,6 +52,15 @@ class ContentDocument(BaseModel):
     updatedAt: datetime
 
 
+class RegisterContent(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    fileName: SummaryText = ""
+    title: SummaryText | None = None
+    unitId: RequiredText
+    body: Annotated[str, StringConstraints(max_length=500_000, pattern=r"^[^\x00]*$")] | None = None
+
+
 class AdminUser(User):
     active: bool
     lastLoginAt: datetime | None = None
