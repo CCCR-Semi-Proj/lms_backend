@@ -689,3 +689,103 @@ def test_start_quiz_requires_learner_enrollment_completion_and_questions(complet
         "SELECT actor_user_id, action, target_type, target_id, request_id FROM audit_logs",
     ).fetchall() == [("learner", "access.denied", "unit", "unit-1", "req_start_quiz")]
     assert db.execute("SELECT count(*) FROM unit_quiz_sessions").fetchone() == (0,)
+
+
+def test_quiz_history_returns_only_owned_sessions_and_keeps_open_questions_public(completed_quiz_unit):
+    client, db, start_url, headers = completed_quiz_unit
+    list_url = "/api/v1/quiz-sessions"
+    assert client.get(list_url).status_code == 401
+    assert client.get(list_url, headers=headers).json() == []
+    db.execute("""
+        INSERT INTO unit_quiz_sessions VALUES ('other-history', 'other', 'unit-1', 1, now(), now());
+        INSERT INTO unit_quiz_session_items VALUES ('other-history', 1, 'mcq-1');
+    """)
+    started = client.post(start_url, headers=headers)
+    assert started.status_code == 200
+    quiz = started.json()
+
+    latest = client.get(list_url, headers=headers)
+    assert latest.status_code == 200
+    assert latest.json() == [{
+        "id": quiz["id"], "unitId": quiz["unitId"], "unitTitle": quiz["unitTitle"],
+        "roundNo": quiz["roundNo"], "itemCount": 20, "startedAt": quiz["startedAt"],
+    }]
+    response = client.get(f"{list_url}/{quiz['id']}", headers=headers)
+    assert response.status_code == 200
+    assert response.json() == quiz
+    for session_id in ("other-history", "missing-session"):
+        response = client.get(f"{list_url}/{session_id}", headers=headers)
+        assert response.status_code == 404
+        assert response.json()["code"] == "NOT_FOUND"
+
+    db.execute("UPDATE users SET role = 'instructor' WHERE user_id = 'learner'")
+    assert client.get(list_url, headers=headers).status_code == 403
+    assert client.get(f"{list_url}/{quiz['id']}", headers=headers).status_code == 403
+
+
+def test_submitted_quiz_history_reports_current_grades_and_counts_unanswered_items(completed_quiz_unit):
+    client, db, _, headers = completed_quiz_unit
+    db.execute("""
+        INSERT INTO unit_quiz_sessions VALUES
+            ('submitted-history', 'learner', 'unit-1', 1, now() - interval '1 day', now()),
+            ('open-history', 'learner', 'unit-1', 2, now(), NULL);
+        INSERT INTO unit_quiz_session_items VALUES
+            ('submitted-history', 1, 'essay'), ('submitted-history', 2, 'mcq-2'), ('submitted-history', 3, 'mcq-1'),
+            ('open-history', 1, 'mcq-1');
+        UPDATE questions SET is_active = false WHERE question_id = 'mcq-2';
+        INSERT INTO quiz_attempts (
+            attempt_id, session_id, question_id, user_id, answer, total_score, max_score,
+            final_score, status, submitted_at, chosen_choice, graded_items
+        )
+        VALUES ('essay-history', 'submitted-history', 'essay', 'learner', 'Use two nodes', 1, 5, 3,
+                'corrected', now(), NULL,
+                '[{"rubricId":"rp","criterion":"Explain redundancy","points":5,"earned":1,
+                   "rationale":"Original feedback","evidence":{"source":"Public source","answerSentence":"Use two nodes"}}]'),
+            ('mcq-history', 'submitted-history', 'mcq-1', 'learner', NULL, 1, 1, 1,
+                'graded', now(), 0, NULL);
+        INSERT INTO appeals (appeal_id, attempt_id, thread_id, reason, status, created_at)
+        VALUES ('appeal-history', 'essay-history', 'thread-history', 'Recheck', 'corrected', now());
+    """)
+    list_url = "/api/v1/quiz-sessions"
+    detail_url = f"{list_url}/submitted-history"
+    response = client.get(detail_url, headers=headers)
+    assert response.status_code == 200, response.text
+    history = response.json()
+    assert history["roundNo"] == 1
+    assert history["submittedAt"]
+    assert [item["question"]["id"] for item in history["items"]] == ["essay", "mcq-2", "mcq-1"]
+    essay, unanswered, _ = [item["question"] for item in history["items"]]
+    assert essay["rubric"] == [{"rubricId": "rp", "criterion": "Explain redundancy", "points": 5}]
+    assert unanswered["correctChoice"] == 0
+    assert unanswered["explanation"] == "Private explanation"
+    assert "Private example" not in response.text
+    assert "Private MCQ material" not in response.text
+
+    written, choice = history["attempts"]
+    assert (written["id"], written["userId"], written["appealId"], written["answer"]) == (
+        "essay-history", "learner", "appeal-history", "Use two nodes",
+    )
+    assert (written["totalScore"], written["finalScore"], written["maxScore"], written["status"]) == (
+        1, 3, 5, "corrected",
+    )
+    assert written["gradedItems"][0]["evidence"] == {"source": "Public source", "answerSentence": "Use two nodes"}
+    assert choice["chosenChoice"] == 0
+    assert "answer" not in choice
+    assert history["result"] == {
+        "mcq": {"total": 2, "correct": 1},
+        "essay": {"total": 1, "score": 3, "maxScore": 5},
+        "answered": 2,
+        "accuracy": pytest.approx(1.6 / 3),
+    }
+
+    listed = client.get(list_url, headers=headers).json()
+    assert [session["id"] for session in listed] == ["open-history", "submitted-history"]
+    assert "submittedAt" not in listed[0] and "accuracy" not in listed[0]
+    assert listed[1]["itemCount"] == 3
+    assert listed[1]["accuracy"] == pytest.approx(history["result"]["accuracy"])
+
+    db.execute("UPDATE quiz_attempts SET final_score = 5 WHERE attempt_id = 'essay-history'")
+    corrected = client.get(detail_url, headers=headers).json()
+    assert corrected["result"]["essay"]["score"] == 5
+    assert corrected["result"]["accuracy"] == pytest.approx(2 / 3)
+    assert client.get(list_url, headers=headers).json()[1]["accuracy"] == pytest.approx(2 / 3)
