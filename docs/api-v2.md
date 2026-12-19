@@ -717,6 +717,7 @@ ID는 문자열이며 프론트는 형식을 해석하지 않는다.
 **용도**: 강사 승인함 "평가" 탭. 담당 과목의 이의신청 목록(대기·처리 완료)을 받는다.
 
 `Appeal[]` + 재개 작업 `job`. `pending` = 결정 전(`decided_at` 없음), `done` = 결정 후.
+`status`를 생략하면 `pending` 목록을 조회한다.
 
 ### GET `/hitl/block-reports?status=pending|done` — 강사
 
@@ -742,6 +743,7 @@ ID는 문자열이며 프론트는 형식을 해석하지 않는다.
 | 재개 작업 `maintain` | 도구 호출 없이 `status = maintained`. 감사 `hitl.appeal.maintain` |
 
 AI가 유지를 제안해도 강사는 `correct`와 임의 점수를 보낼 수 있다.
+재평가가 끝나기 전에 결정하면 `409 APPEAL_NOT_READY`를 반환한다. 결정 접수 시 최종 점수는 재개 작업이 처리할 때까지 유지된다.
 
 ### POST `/hitl/block-reports/{id}/decision` 🔑 — 강사
 

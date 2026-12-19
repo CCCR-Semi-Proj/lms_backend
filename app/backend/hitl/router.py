@@ -1,15 +1,16 @@
 from hashlib import sha256
-from typing import Annotated
+from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, Header, Request
+from fastapi import APIRouter, Depends, Header, Path, Query, Request
 from fastapi.responses import JSONResponse
-from psycopg.types.json import Jsonb
 
-from app.backend.auth.accounts import AuthDatabase
+from app.backend.auth.accounts import AuthDatabase, User
+from app.backend.auth.router import get_current_user
 from app.backend.errors import ApiError, ApiErrorBody, ApiRoute, get_request_id
-from app.backend.hitl.appeals import create_appeal, read_appeals
-from app.backend.hitl.schemas import Appeal, CreateAppeal
-from app.backend.learning.router import Learner
+from app.backend.hitl.appeals import appeal_course, create_appeal, decide_appeal, read_appeals
+from app.backend.hitl.idempotency import idempotent_response
+from app.backend.hitl.schemas import Appeal, AppealDecisionAccepted, CreateAppeal, DecideAppeal
+from app.backend.learning.router import Learner, audit_access_denied
 
 router = APIRouter(
     tags=["hitl"],
@@ -20,6 +21,15 @@ router = APIRouter(
 
 async def request_body_hash(request: Request) -> str:
     return sha256(await request.body()).hexdigest()
+
+
+def require_instructor(user: Annotated[User, Depends(get_current_user)]) -> User:
+    if user.role != "instructor":
+        raise ApiError(403, "FORBIDDEN_ROLE", "이 기능은 강사만 사용할 수 있습니다.")
+    return user
+
+
+Instructor = Annotated[User, Depends(require_instructor)]
 
 
 @router.get("/appeals", response_model=list[Appeal], response_model_exclude_none=True)
@@ -41,52 +51,51 @@ def file_appeal(
     request_hash: Annotated[str, Depends(request_body_hash)],
     idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
 ) -> Appeal | JSONResponse:
-    if not idempotency_key or not idempotency_key.strip() or len(idempotency_key) > 255:
-        raise ApiError(400, "INVALID_IDEMPOTENCY_KEY", "Idempotency-Key는 1~255자로 입력하세요.")
-
-    # Roll back the reservation before ApiRoute turns a business error into a response.
-    with db.transaction():
-        result = file_idempotent_appeal(db, learner.id, body, idempotency_key, request_hash, get_request_id(request))
-    db.commit()
-    return result
-
-
-def file_idempotent_appeal(
-    db: AuthDatabase, user_id: str, body: CreateAppeal, idempotency_key: str, request_hash: str, request_id: str,
-) -> Appeal | JSONResponse:
-    scope = (user_id, "POST /appeals", idempotency_key)
-    reserved = db.execute(
-        """
-        INSERT INTO idempotency_records (actor_user_id, operation, idempotency_key, request_hash, status, created_at)
-        VALUES (%s, %s, %s, %s, 'processing', now())
-        ON CONFLICT (actor_user_id, operation, idempotency_key) DO NOTHING
-        RETURNING 1
-        """,
-        (*scope, request_hash),
-    ).fetchone()
-    if reserved is None:
-        saved = db.execute(
-            """
-            SELECT request_hash, status, response_body, response_status FROM idempotency_records
-            WHERE actor_user_id = %s AND operation = %s AND idempotency_key = %s
-            """,
-            scope,
-        ).fetchone()
-        if saved["request_hash"] != request_hash:
-            raise ApiError(422, "IDEMPOTENCY_KEY_REUSED", "같은 Idempotency-Key로 다른 내용의 요청을 보냈습니다.")
-        if saved["status"] != "completed":
-            raise ApiError(409, "IDEMPOTENCY_IN_PROGRESS", "요청을 처리 중입니다.")
-        return JSONResponse(
-            saved["response_body"], status_code=saved["response_status"], headers={"Idempotent-Replayed": "true"},
-        )
-
-    appeal = create_appeal(db, user_id, body, request_id)
-    db.execute(
-        """
-        UPDATE idempotency_records
-        SET status = 'completed', response_status = 200, response_body = %s, completed_at = clock_timestamp()
-        WHERE actor_user_id = %s AND operation = %s AND idempotency_key = %s
-        """,
-        (Jsonb(appeal.model_dump(mode="json", exclude_none=True)), *scope),
+    return idempotent_response(
+        db, learner.id, "POST /appeals", idempotency_key, request_hash, 200,
+        lambda: create_appeal(db, learner.id, body, get_request_id(request)),
     )
-    return appeal
+
+
+@router.get("/hitl/appeals", response_model=list[Appeal], response_model_exclude_none=True)
+def instructor_appeals(
+    instructor: Instructor,
+    db: AuthDatabase,
+    status: Annotated[Literal["pending", "done"], Query()] = "pending",
+) -> list[Appeal]:
+    return read_appeals(db, instructor.id, instructor=True, decided=status == "done")
+
+
+@router.post(
+    "/hitl/appeals/{id}/decision",
+    status_code=202,
+    response_model=AppealDecisionAccepted,
+    response_model_exclude_none=True,
+    responses={status: {"model": ApiErrorBody} for status in (400, 404, 409)},
+)
+def file_appeal_decision(
+    appeal_id: Annotated[str, Path(alias="id")],
+    body: DecideAppeal,
+    instructor: Instructor,
+    db: AuthDatabase,
+    request: Request,
+    request_hash: Annotated[str, Depends(request_body_hash)],
+    idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
+) -> AppealDecisionAccepted | JSONResponse:
+    course_id = appeal_course(db, appeal_id)
+    membership = db.execute(
+        """
+        SELECT 1 FROM course_memberships
+        WHERE user_id = %s AND course_id = %s
+        FOR KEY SHARE
+        """,
+        (instructor.id, course_id),
+    ).fetchone()
+    if membership is None:
+        audit_access_denied(db, instructor, request, "appeal", appeal_id)
+        raise ApiError(403, "NOT_ASSIGNED_COURSE", "담당 과목의 이의신청만 결정할 수 있습니다.")
+
+    return idempotent_response(
+        db, instructor.id, f"POST /hitl/appeals/{appeal_id}/decision", idempotency_key, request_hash, 202,
+        lambda: decide_appeal(db, instructor.id, appeal_id, body, get_request_id(request)),
+    )

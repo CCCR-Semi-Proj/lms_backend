@@ -1131,3 +1131,103 @@ def test_appeal_review_retries_after_interrupted_transaction(queued_appeal, monk
     reviewed, = client.get("/api/v1/appeals", headers=headers).json()
     assert reviewed["status"] == "pending_instructor"
     assert reviewed["aiReview"]["suggestedScore"] == 2.5
+
+
+@pytest.fixture
+def instructor_appeals(queued_appeal):
+    client, db, learner_headers, appeal = queued_appeal
+    db.execute("""
+        INSERT INTO users (user_id, email, name, role, password_hash)
+        SELECT role_id, role_id || '@lms.test', role_id, new_role, password_hash
+        FROM users CROSS JOIN (VALUES
+            ('teacher', 'instructor'), ('other-teacher', 'instructor'), ('admin', 'admin')
+        ) AS staff(role_id, new_role)
+        WHERE user_id = 'learner';
+        INSERT INTO courses VALUES ('different', 'Different course');
+        INSERT INTO course_memberships VALUES ('teacher', 'saa'), ('other-teacher', 'different'), ('admin', 'saa');
+    """)
+    return client, db, learner_headers, appeal
+
+
+def test_instructor_appeal_decision_checks_course_and_registers_job(instructor_appeals):
+    client, db, learner_headers, appeal = instructor_appeals
+    list_url = "/api/v1/hitl/appeals"
+    decision_url = f"{list_url}/{appeal['id']}/decision"
+    teacher = {**bearer(issue_access_token("teacher")), "Idempotency-Key": "decision", "X-Request-Id": "req_decision"}
+    other = {**bearer(issue_access_token("other-teacher")), "Idempotency-Key": "outside", "X-Request-Id": "req_outside"}
+    admin = bearer(issue_access_token("admin"))
+    body = {"action": "correct", "finalScore": 4.5, "reason": "  Award credit for failover. "}
+    assert client.get(list_url).status_code == 401
+    assert client.get(list_url, headers=learner_headers).status_code == 403
+    assert client.get(list_url, headers=admin).status_code == 403
+    assert client.get(list_url, headers=other).json() == []
+    assert client.get(list_url, headers=teacher).json() == [appeal]
+    assert client.get(f"{list_url}?status=done", headers=teacher).json() == []
+
+    response = client.post(decision_url, headers=other, json=body)
+    assert response.status_code == 403
+    assert response.json()["code"] == "NOT_ASSIGNED_COURSE"
+    assert db.execute(
+        "SELECT actor_user_id, action, target_type, target_id, request_id FROM audit_logs",
+    ).fetchall() == [("other-teacher", "access.denied", "appeal", appeal["id"], "req_outside")]
+    response = client.post(decision_url, headers=teacher, json=body)
+    assert response.status_code == 409
+    assert response.json()["code"] == "APPEAL_NOT_READY"
+    assert run_review_job() is True
+
+    for overrides, code in (({"finalScore": 5.01}, "INVALID_SCORE"), ({"reason": " "}, "EMPTY_REASON")):
+        response = client.post(decision_url, headers=teacher, json={**body, **overrides})
+        assert response.status_code == 400, response.text
+        assert response.json()["code"] == code
+
+    response = client.post(decision_url, headers=teacher, json=body)
+    assert response.status_code == 202, response.text
+    accepted = response.json()
+    assert accepted["job"] == accepted["item"]["job"]
+    assert accepted["job"]["status"] == "queued"
+    assert accepted["job"]["subjectId"] == appeal["id"]
+    assert accepted["job"]["thread_id"] == appeal["threadId"]
+    item = accepted["item"]
+    assert item["decision"] == {
+        "action": "correct", "decisionScore": 4.5, "reason": "Award credit for failover.",
+        "decidedBy": "teacher", "decidedByName": "teacher", "decidedAt": accepted["job"]["createdAt"],
+    }
+    assert (item["status"], item["finalScore"]) == ("pending_instructor", 2.5)
+    assert db.execute(
+        "SELECT status, final_score FROM quiz_attempts WHERE attempt_id = %s", (appeal["attemptId"],),
+    ).fetchone() == ("appealed", 2.5)
+    assert db.execute(
+        "SELECT payload, request_id FROM workflow_jobs WHERE job_type = 'resume_appeal'",
+    ).fetchone() == ({"action": "correct"}, "req_decision")
+    assert client.get(f"{list_url}?status=pending", headers=teacher).json() == []
+    assert client.get(f"{list_url}?status=done", headers=teacher).json() == [item]
+    assert client.get("/api/v1/appeals", headers=learner_headers).json() == [item]
+
+    replay = client.post(decision_url, headers=teacher, json=body)
+    assert replay.status_code == 202
+    assert replay.headers["Idempotent-Replayed"] == "true"
+    assert replay.json() == accepted
+    conflict = client.post(decision_url, headers=teacher, json={**body, "finalScore": 3})
+    assert conflict.status_code == 422
+    assert conflict.json()["code"] == "IDEMPOTENCY_KEY_REUSED"
+
+
+def test_concurrent_instructor_decisions_keep_one_resume_job(instructor_appeals):
+    client, db, _, appeal = instructor_appeals
+    assert run_review_job() is True
+    url = f"/api/v1/hitl/appeals/{appeal['id']}/decision"
+    teacher = bearer(issue_access_token("teacher"))
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        pending = [
+            workers.submit(client.post, url, headers={**teacher, "Idempotency-Key": key},
+                           json={"action": "maintain", "reason": "Keep score."})
+            for key in ("maintain-a", "maintain-b")
+        ]
+        accepted, rejected = sorted((request.result() for request in pending), key=lambda response: response.status_code)
+    assert accepted.status_code == 202
+    assert rejected.status_code == 409
+    assert rejected.json()["code"] == "ALREADY_DECIDED"
+    assert accepted.json()["item"]["decision"]["decisionScore"] == appeal["originalScore"]
+    assert db.execute(
+        "SELECT count(*) FROM workflow_jobs WHERE job_type = 'resume_appeal'",
+    ).fetchone() == (1,)

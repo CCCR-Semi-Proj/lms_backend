@@ -1,4 +1,5 @@
 from datetime import datetime
+from decimal import Decimal
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, StringConstraints
@@ -35,6 +36,17 @@ class AppealDecision(BaseModel):
     decidedAt: datetime
 
 
+class WorkflowJob(BaseModel):
+    jobType: Literal["resume_appeal", "resume_block_report"]
+    subjectId: str
+    thread_id: str
+    status: Literal["queued", "running", "succeeded", "retryable_failed", "needs_check"]
+    attempts: int
+    lastError: str | None = None
+    createdAt: datetime
+    updatedAt: datetime
+
+
 class Appeal(BaseModel):
     id: str
     attemptId: str
@@ -51,4 +63,18 @@ class Appeal(BaseModel):
     status: Literal["ai_reviewing", "pending_instructor", "corrected", "maintained"]
     aiReview: AIReview | None = None
     decision: AppealDecision | None = None
+    job: WorkflowJob | None = None
     createdAt: datetime
+
+
+class DecideAppeal(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    action: Literal["correct", "maintain"]
+    finalScore: Decimal | None = None
+    reason: Annotated[str, StringConstraints(pattern=r"^[^\x00]*$")]
+
+
+class AppealDecisionAccepted(BaseModel):
+    job: WorkflowJob
+    item: Appeal
