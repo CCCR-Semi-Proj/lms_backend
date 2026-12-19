@@ -24,6 +24,7 @@ def run_tutor(request: TutorRequest, deps: TutorDeps) -> TutorResult:
         return TutorResult(
             status="blocked",
             answer=None,
+            safe_message=hooks.safe_message,
             usage=_usage(hooks),
             block=BlockInfo(source=block.source, reason=block.reason, rule_id=block.rule_id),
             event=hooks.event,
