@@ -89,6 +89,8 @@ class TutorNodes:
 
     def retrieve(self, state: TutorState) -> TutorState:
         self._hooks.before_step()
+        if not self._ctx.allowed_unit_ids:
+            return {"chunks": []}
         # 하네스가 검증·고정한 인자로만 검색한다. 허용 단원 밖은 검색할 수 없다
         args = self._hooks.before_tool(
             SEARCH_TOOL_NAME, {"query": state["safe_message"], "course_id": self._ctx.course_id}

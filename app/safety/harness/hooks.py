@@ -178,6 +178,7 @@ class HarnessHooks:
         self.results: list[CheckResult] = []
         self.block: HookBlock | None = None
         self.event: HarnessEvent | None = None
+        self.safe_message: str | None = None
         self.input_policy_applied = False
         self.tool_calls = 0
 
@@ -225,9 +226,10 @@ class HarnessHooks:
         except TypeError:
             raise self._stop(HookBlock("input", "입력 형식 오류")) from None
         self.results.extend(checked.results)
+        self.safe_message = output_checks.mask_secrets(checked.safe_message)[0]
         if checked.blocked_by:
             raise self._from_result("input", checked.blocked_by)
-        safe_message = checked.safe_message
+        safe_message = self.safe_message
 
         if self._input_policy is not None:
             try:

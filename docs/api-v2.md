@@ -344,7 +344,9 @@ ID는 문자열이며 프론트는 형식을 해석하지 않는다.
 - 관문 순서: 인증·권한·시험 상태 확인 → PRE-PII-01(마스킹) → PRE-INJ-01 → 시험·보안 관련 입력 검사 → LIM-USER-01 → LangGraph 실행(RAG·MCP·LLM 호출, LIM-STEP-01·LIM-TOKEN-01) → POST-EXAM-01(exam) → POST-SEC-02 → POST-SAFE-01 → 응답. 출력 검사 전 답변은 사용자에게 노출하지 않는다.
 - 같은 하네스를 튜터 외 LLM 기능에도 적용하고 기능별 정책은 구분한다. 시험 중에는 다른 LLM 기능으로도 정답을 우회할 수 없다.
 - 인젝션 차단은 SECURITY_INCIDENTS도 만든다(`event_id` 연결).
+- 인용은 답변과 함께 출력 검사를 통과한 경우에만 반환한다.
 - 오류: `403 NOT_ENROLLED`, `409 EXAM_NOT_ACTIVE`, `400 INVALID_EXAM_QUESTION`
+- 하네스 규칙을 불러올 수 없거나 답변 생성에 필요한 모델·판정 서비스가 준비되지 않으면 `503 TUTOR_UNAVAILABLE`을 반환한다.
 
 ---
 
