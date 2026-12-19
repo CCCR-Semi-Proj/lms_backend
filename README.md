@@ -99,6 +99,17 @@ uv run --locked python -m app.backend.hitl.review_worker
 
 `--once`를 붙이면 처리 가능한 대기 작업을 모두 처리한 뒤 종료합니다. 작업자는 서술형 루브릭의 선택적 `lenient` 키워드로 재평가 의견을 만든 뒤 신청을 강사 검토 상태로 바꿉니다. 강사가 결정을 접수하면 같은 작업자가 최종 점수와 신청 상태를 반영합니다.
 
+## 모의시험 자리 확인 작업자
+
+최신 Alembic 리비전을 적용한 뒤 API와 동일한 PostgreSQL 연결 설정으로 별도 프로세스를 실행합니다.
+
+```powershell
+uv run --locked alembic -x schema=lms_mvp upgrade head
+uv run --locked python -m app.safety.vision.worker
+```
+
+작업자는 5초마다 진행 중인 시험을 확인하고 자리 확인 상태의 변경을 기록합니다. `--once`를 붙이면 한 번만 확인하고 종료합니다. 관제 API는 과목별 알람 조건을 보여 주며, 외부 알림 전달과 벤치마크 데이터는 연동 전입니다.
+
 ## 환경 분리
 
 로컬은 .env를 사용합니다. AWS에서는 프라이빗 서브넷의 RDS PostgreSQL Multi-AZ를 대상으로

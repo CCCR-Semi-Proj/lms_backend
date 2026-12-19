@@ -18,6 +18,8 @@ from app.backend.auth import accounts, bootstrap_admin
 from app.backend.auth.security import JWT_ALGORITHM, issue_access_token, password_hash
 from app.backend.hitl import review_worker
 from app.main import app
+from app.safety.vision import worker as vision_worker
+from app.safety.vision.state import classify_state, update_board_states
 
 PASSWORD = "example-test-account-password"
 LEARNER_EMAIL = "learner@lms.test"
@@ -2094,3 +2096,146 @@ def test_exam_result_only_includes_released_answers_for_its_exam_and_owner(start
     assert response.json()["releasedAnswers"] == [{
         "reportId": "released-report", "question": "Masked question", "answer": "Released explanation",
     }]
+
+
+def test_vision_telemetry_preserves_order_and_uses_server_reception(started_exam):
+    client, db, headers, exam = started_exam
+    exam_id = exam["examSessionId"]
+    url = "/api/v1/vision/events"
+    event = {
+        "exam_session_id": exam_id,
+        "source": "inference",
+        "type": "state_change",
+        "state": "absent",
+        "sentAt": "2038-01-01T00:00:02Z",
+        "stateSince": "2038-01-01T00:00:00Z",
+        "lastInferenceAt": "2038-01-01T00:00:01Z",
+        "modelVersion": "edge-int8",
+        "fps": 24,
+        "confidence": 0.9,
+    }
+    assert client.post(url, json=event).status_code == 401
+    foreign = client.post(url, headers=bearer(issue_access_token("other")), json=event)
+    assert foreign.status_code == 409 and foreign.json()["code"] == "SESSION_CLOSED"
+    assert client.post(url, headers=headers, json={**event, "image": "not accepted"}).status_code == 422
+    response = client.post(url, headers=headers, json=event)
+    assert response.status_code == 200, response.text
+    assert response.json() == {"accepted": True}
+    first = db.execute("""
+        SELECT client_state, state_since, state_changed_at, last_inference_at, last_inference_received_at,
+            last_sent_at, inference_heartbeat_at
+        FROM vision_sessions WHERE exam_session_id = %s
+    """, (exam_id,)).fetchone()
+    assert first[:2] == ("absent", datetime.fromisoformat(event["stateSince"]))
+    assert first[3] == datetime.fromisoformat(event["lastInferenceAt"])
+    assert first[2] == first[4] == first[6]
+    assert first[6] != first[5]
+
+    ui = {**event, "source": "exam_ui", "state": "camera_error", "sentAt": "2038-01-01T00:00:04Z"}
+    assert client.post(url, headers=headers, json=ui).json() == {"accepted": True}
+    for sent_at in ("2038-01-01T00:00:01Z", event["sentAt"]):
+        stale = {**event, "sentAt": sent_at, "state": "present"}
+        assert client.post(url, headers=headers, json=stale).json() == {"accepted": False}
+    after = db.execute("""
+        SELECT client_state, state_changed_at, last_inference_received_at, last_sent_at, inference_heartbeat_at,
+            ui_heartbeat_at
+        FROM vision_sessions WHERE exam_session_id = %s
+    """, (exam_id,)).fetchone()
+    assert after[:4] == ("absent", first[2], first[4], first[5])
+    assert after[4] > first[6] and after[5] > first[6]
+
+    same_detection = {**event, "type": "heartbeat", "sentAt": "2038-01-01T00:00:05Z"}
+    assert client.post(url, headers=headers, json=same_detection).json() == {"accepted": True}
+    assert db.execute(
+        "SELECT state_changed_at, last_inference_received_at FROM vision_sessions WHERE exam_session_id = %s", (exam_id,),
+    ).fetchone() == (first[2], first[4])
+
+    db.execute("DELETE FROM course_memberships WHERE user_id = 'learner' AND course_id = 'saa'")
+    revoked = client.post(url, headers=headers, json=same_detection)
+    assert revoked.status_code == 403 and revoked.json()["code"] == "NOT_ENROLLED"
+    db.execute("INSERT INTO course_memberships VALUES ('learner', 'saa')")
+    assert client.post(f"/api/v1/exams/sessions/{exam_id}/submit", headers=headers, json={"answers": {}}).status_code == 200
+    closed = client.post(url, headers=headers, json=same_detection)
+    assert closed.status_code == 409 and closed.json()["code"] == "SESSION_CLOSED"
+
+
+def run_vision_worker_once():
+    with psycopg.connect(autocommit=True, row_factory=dict_row, connect_timeout=5) as db:
+        return update_board_states(db)
+
+
+def test_vision_worker_and_admin_board_use_server_times_and_log_transitions(managed_users, monkeypatch):
+    client, db, admin, learner = managed_users
+    url = "/api/v1/admin/vision/board"
+    assert client.get(url).status_code == 401
+    assert client.get(url, headers=learner).status_code == 403
+
+    db.execute("""
+        INSERT INTO users (user_id, email, name, role, password_hash)
+        SELECT candidate, candidate || '@exam.test', candidate, 'learner', password_hash
+        FROM users CROSS JOIN (VALUES
+            ('active'), ('away1'), ('away2'), ('camera'), ('stalled'), ('offline'), ('closed')
+        ) AS people(candidate)
+        WHERE user_id = 'learner';
+        INSERT INTO exam_sessions (exam_session_id, user_id, course_id, title, rules, status, started_at, ends_at)
+        SELECT 'exam-' || user_id, user_id, 'saa', 'Exam', 'Rules',
+            CASE WHEN user_id = 'closed' THEN 'submitted' ELSE 'in_progress' END,
+            now() - interval '2 minutes', now() + interval '18 minutes'
+        FROM users WHERE email LIKE '%@exam.test';
+        INSERT INTO vision_sessions (
+            exam_session_id, opened_at, closed_at, board_state, ui_heartbeat_at, inference_heartbeat_at,
+            last_inference_at, last_inference_received_at, state_since, state_changed_at, client_state, model_version, fps
+        )
+        SELECT 'exam-' || name, now() - interval '2 minutes', CASE WHEN name = 'closed' THEN now() END,
+            'active', now() - interval '1 second' * ui_age, now() - interval '1 second' * inference_age,
+            '2038-01-01T00:00:00Z', now() - interval '1 second' * result_age,
+            '2000-01-01T00:00:00Z', now() - interval '1 second' * state_age, client_state, 'edge-int8', 24
+        FROM (VALUES
+            ('active', 1, 1, 1, 0, 'absent'),
+            ('away1', 1, 1, 1, 12, 'absent'),
+            ('away2', 1, 1, 1, 12, 'absent'),
+            ('camera', 1, 1, 20, 20, 'camera_error'),
+            ('stalled', 1, 1, 20, 20, 'absent'),
+            ('offline', 35, 1, 20, 20, 'camera_error'),
+            ('closed', 35, 35, 35, 35, 'absent')
+        ) AS sample(name, ui_age, inference_age, result_age, state_age, client_state)
+    """)
+    assert run_vision_worker_once() == 5
+    monkeypatch.setattr(sys, "argv", ["vision_worker", "--once"])
+    vision_worker.main()
+    response = client.get(url, headers=admin)
+    assert response.status_code == 200, response.text
+    board = response.json()
+    assert board["refreshSec"] == 5 and board["models"] == []
+    course = next(item for item in board["courses"] if item["courseId"] == "saa")
+    assert course["counts"] == {"active": 1, "away": 2, "camera_error": 1, "inference_error": 1, "disconnected": 1}
+    assert course["alarm"]["threshold"] == 2 and course["alarm"]["triggered"] is True
+    assert {person["userId"]: person["state"] for person in course["candidates"]} == {
+        "active": "active", "away1": "away", "away2": "away",
+        "camera": "camera_error", "stalled": "inference_error", "offline": "disconnected",
+    }
+    assert len(board["events"]) == 5 and all(event["from"] == "active" for event in board["events"])
+    assert db.execute("SELECT count(*) FROM vision_board_events").fetchone() == (5,)
+
+
+def test_vision_state_deadlines_use_opened_at_until_heartbeats_arrive():
+    now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    session = {
+        "opened_at": now,
+        "ui_heartbeat_at": None,
+        "inference_heartbeat_at": None,
+        "last_inference_received_at": None,
+        "state_changed_at": None,
+        "client_state": None,
+    }
+    assert classify_state(session, now + timedelta(seconds=15)) == "active"
+    assert classify_state(session, now + timedelta(seconds=16)) == "inference_error"
+    assert classify_state(session, now + timedelta(seconds=30)) == "inference_error"
+    assert classify_state(session, now + timedelta(seconds=31)) == "disconnected"
+
+    absent = {
+        **session, "client_state": "absent", "state_changed_at": now,
+        "ui_heartbeat_at": now, "inference_heartbeat_at": now, "last_inference_received_at": now,
+    }
+    assert classify_state(absent, now + timedelta(seconds=9)) == "active"
+    assert classify_state(absent, now + timedelta(seconds=10)) == "away"

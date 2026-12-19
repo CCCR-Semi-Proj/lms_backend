@@ -700,11 +700,11 @@ ID는 문자열이며 프론트는 형식을 해석하지 않는다.
 | 메시지 | VISION_SESSIONS 갱신 |
 | --- | --- |
 | `source: exam_ui` | `ui_heartbeat_at`만. 검출 상태는 바꾸지 않는다 |
-| `source: inference` | `inference_heartbeat_at`. `sentAt`이 `last_sent_at`보다 늦을 때만 `client_state`, `state_since`, `model_version`, `fps`, `confidence`, `last_inference_at`, `last_sent_at` |
+| `source: inference` | `inference_heartbeat_at`을 갱신한다. `sentAt`이 `last_sent_at`보다 늦을 때만 검출 상태와 모델·FPS·신뢰도 등을 갱신한다. 같거나 이전이면 `accepted: false`를 반환한다. |
 
-- 상태 판정은 서버 수신 시각을 기준으로 한다. `sentAt`은 순서 검사에만, `stateSince`·`lastInferenceAt`은 참고용으로만 쓴다.
+- 상태 판정은 서버 수신 시각을 기준으로 한다. `sentAt`은 순서 검사에만 쓰고, `stateSince`는 참고용으로 보관한다. `lastInferenceAt`이 이전보다 진행된 정상 추론 이벤트를 수신할 때 서버에서 마지막 정상 추론 수신 시각을 갱신한다.
 
-오류: `409 SESSION_CLOSED`
+오류: `403 NOT_ENROLLED`, `409 SESSION_CLOSED`(제출·종료했거나 접근 가능한 시험 세션이 없음)
 
 ---
 
@@ -953,9 +953,9 @@ GET `/admin/vision/board` — 프론트는 `refreshSec`(5초)마다 부른다.
 ```
 
 - `state` = `VISION_SESSIONS.board_state`. 판정 순서: 연결 끊김(두 heartbeat 중 하나라도 서버 수신 후 30초 초과, 첫 수신 전은 `opened_at`부터) → 카메라 오류 → 추론 장애(마지막 정상 추론 결과가 15초 넘게 갱신되지 않음) → 자리 비움(서버가 기록한 `absent` 전이 후 10초 이상) → 응시 중.
-- `lastHeartbeatAt` = 두 heartbeat 중 오래된 시각. `events` = VISION_BOARD_EVENTS.
-- 상태 판정·이벤트 기록·n8n 알람은 서버의 주기 작업(5초)이 한다(목은 이 API를 부를 때 판정). 연결 끊김은 마지막 수신 후 35초 이내 화면 표시를 목표로 한다.
-- `models`(엣지 모델 측정값)는 DB 밖(벤치마크 결과 파일).
+- `lastHeartbeatAt` = 두 heartbeat 중 오래된 시각. 아직 수신하지 않은 heartbeat와 첫 추론 전의 `lastInferenceAt` 표시에는 `opened_at`을 사용한다. `events`는 최근 상태 전이 최대 30건이다.
+- 상태 판정과 이벤트 기록은 서버의 5초 작업자가 수행한다. 연결 끊김은 마지막 수신 후 35초 이내 화면 표시를 목표로 한다. 관제는 과목별 자리 비움이 2명 이상인지 표시한다.
+- n8n/Slack 알림 전달과 엣지 벤치마크 지표는 연동 전이다. 현재 `alarm.channel`은 외부 알림 미연동을 표시하고 `models`는 빈 배열이다.
 
 ---
 

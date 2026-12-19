@@ -4,7 +4,7 @@ from app.backend.auth.accounts import UserRole
 API_PREFIX = "/api/v1"
 HTTP_METHODS = ("delete", "get", "head", "options", "patch", "post", "put", "trace")
 ROLES: tuple[UserRole, ...] = ("learner", "instructor", "admin")
-ROLE_BY_TAG: dict[str, UserRole] = {"learning": "learner", "assessment": "learner", "admin": "admin"}
+ROLE_BY_TAG: dict[str, UserRole] = {"learning": "learner", "assessment": "learner", "vision": "learner", "admin": "admin"}
 
 
 def roles_for_operation(path: str, tags: list[str]) -> tuple[UserRole, ...]:
