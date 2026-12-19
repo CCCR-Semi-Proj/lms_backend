@@ -412,6 +412,7 @@ ID는 문자열이며 프론트는 형식을 해석하지 않는다.
 
 - `roundNo`: 학습자·단원별 1부터. `UNIQUE(user_id, unit_id, round_no)`.
 - `items`: UNIT_QUIZ_SESSION_ITEMS. 회차 문항의 단원 = 회차 단원.
+- 섹션이 하나 이상이고 모두 완료한 단원에서 회차를 시작할 수 있다. 이전에 최종 점수 만점을 받은 문항은 다른 활성 문항보다 뒤에 배치한다.
 - 오류: `404 NOT_FOUND`, `403 NOT_ENROLLED`, `409 UNIT_NOT_COMPLETED`, `404 NO_QUESTION`
 
 ### 6.4 GET `/quiz-sessions` — 수강생
