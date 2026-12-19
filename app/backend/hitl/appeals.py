@@ -21,9 +21,11 @@ def read_appeals(
             a.final_score AS "finalScore", p.reason, p.status, p.created_at AS "createdAt",
             p.ai_review_items, p.ai_suggested_score,
             p.decided_by, p.decision_reason, p.decided_at, p.decision_score, decider.name AS decided_by_name,
-            coalesce(resume.payload->>'action', CASE p.status
-                WHEN 'corrected' THEN 'correct' WHEN 'maintained' THEN 'maintain'
-            END) AS decision_action,
+            CASE
+                WHEN resume.payload->>'action' IN ('correct', 'maintain') THEN resume.payload->>'action'
+                WHEN p.status = 'corrected' THEN 'correct'
+                WHEN p.status = 'maintained' THEN 'maintain'
+            END AS decision_action,
             CASE WHEN resume.job_type IS NOT NULL THEN jsonb_build_object(
                 'jobType', resume.job_type, 'subjectId', resume.subject_id, 'thread_id', resume.thread_id,
                 'status', resume.status, 'attempts', resume.attempts, 'lastError', resume.last_error,
@@ -52,7 +54,7 @@ def read_appeals(
         data = {**row, "question": question_data(row)}
         if row["ai_review_items"] is not None and row["ai_suggested_score"] is not None:
             data["aiReview"] = {"items": row["ai_review_items"], "suggestedScore": row["ai_suggested_score"]}
-        if row["decided_at"] is not None:
+        if row["decided_at"] is not None and row["decision_action"] is not None:
             data["decision"] = {
                 "action": row["decision_action"], "decisionScore": row["decision_score"],
                 "reason": row["decision_reason"], "decidedBy": row["decided_by"],

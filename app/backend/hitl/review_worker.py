@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field, StringConstraints, TypeAdapter, Validatio
 
 from app.backend.assessment.submission import normalize_for_grading
 from app.backend.auth.accounts import AuthDatabase, use_auth_schema
+from app.backend.hitl.resume import ResumeDataError, resume_appeal
 from app.backend.hitl.schemas import AIReviewItem
 
 SENTENCE_BREAK = re.compile(r"(?<=[.!?。！？])\s+|\n+")
@@ -112,14 +113,14 @@ def review_appeal(db: AuthDatabase, appeal_id: str, thread_id: str) -> None:
     )
 
 
-def process_next_review(db: AuthDatabase) -> bool:
-    # Local review and its queue update share a transaction. A crash releases the lock and rolls both back.
+def process_next_appeal_job(db: AuthDatabase) -> bool:
+    # Appeal effects and their queue update share a transaction. A crash rolls both back.
     with db.transaction():
         use_auth_schema(db)
         job = db.execute(
             """
-            SELECT subject_id, thread_id FROM workflow_jobs
-            WHERE job_type = 'review_appeal' AND status IN ('queued', 'retryable_failed')
+            SELECT job_type, subject_id, thread_id, payload, request_id FROM workflow_jobs
+            WHERE job_type IN ('review_appeal', 'resume_appeal') AND status IN ('queued', 'retryable_failed')
                 AND (next_retry_at IS NULL OR next_retry_at <= now())
             ORDER BY created_at, subject_id
             LIMIT 1 FOR UPDATE SKIP LOCKED
@@ -128,31 +129,35 @@ def process_next_review(db: AuthDatabase) -> bool:
         if job is None:
             return False
 
-        review_error = None
+        data_error = None
         try:
-            review_appeal(db, job["subject_id"], job["thread_id"])
-        except ReviewDataError as exc:
-            review_error = str(exc)
+            with db.transaction():
+                if job["job_type"] == "review_appeal":
+                    review_appeal(db, job["subject_id"], job["thread_id"])
+                else:
+                    resume_appeal(db, job)
+        except (ReviewDataError, ResumeDataError) as exc:
+            data_error = str(exc)
 
         db.execute(
             """
             UPDATE workflow_jobs SET status = %s, attempts = attempts + 1, last_error = %s,
                 next_retry_at = NULL, lease_until = NULL, updated_at = clock_timestamp()
-            WHERE job_type = 'review_appeal' AND subject_id = %s
+            WHERE job_type = %s AND subject_id = %s
             """,
-            ("needs_check" if review_error else "succeeded", review_error, job["subject_id"]),
+            ("needs_check" if data_error else "succeeded", data_error, job["job_type"], job["subject_id"]),
         )
         return True
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Process queued essay appeal reviews.")
+    parser = argparse.ArgumentParser(description="Process queued essay appeal reviews and instructor decisions.")
     parser.add_argument("--once", action="store_true", help="Drain currently available jobs and exit.")
     args = parser.parse_args()
     with psycopg.connect(autocommit=True, row_factory=dict_row, connect_timeout=5) as db:
         try:
             while True:
-                if not process_next_review(db):
+                if not process_next_appeal_job(db):
                     if args.once:
                         return
                     sleep(1)

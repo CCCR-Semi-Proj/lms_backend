@@ -739,8 +739,8 @@ ID는 문자열이며 프론트는 형식을 해석하지 않는다.
 | 단계 | 처리 |
 | --- | --- |
 | 결정 API | 담당 과목 확인(`403 NOT_ASSIGNED_COURSE` + `access.denied`) → 결정 전인지(`409 ALREADY_DECIDED`) → 사유(`400 EMPTY_REASON`) → 점수 0~배점(`400 INVALID_SCORE`) → `decided_by`·`decision_reason`·`decided_at`·`decision_score` 기록 → WORKFLOW_JOBS `resume_appeal` 등록 |
-| 재개 작업 `correct` | 성적 정정 MCP 도구 **한 번** 실행 → QUIZ_ATTEMPTS `final_score`·`status = corrected`, APPEALS `status = corrected`. 감사 `mcp.grade.correct_score`, `hitl.appeal.correct`(`resume` 포함) |
-| 재개 작업 `maintain` | 도구 호출 없이 `status = maintained`. 감사 `hitl.appeal.maintain` |
+| 재개 작업 `correct` | 승인 점수를 한 번 반영하고 QUIZ_ATTEMPTS·APPEALS 상태를 `corrected`로 바꾼다. MCP 도구 연동 전에는 같은 DB 트랜잭션에서 반영하며 `grade.correct_score`, `hitl.appeal.correct`(`resume` 포함)를 기록한다. |
+| 재개 작업 `maintain` | 점수를 유지하고 QUIZ_ATTEMPTS·APPEALS 상태를 `maintained`로 바꾼다. 감사 `hitl.appeal.maintain` |
 
 AI가 유지를 제안해도 강사는 `correct`와 임의 점수를 보낼 수 있다.
 재평가가 끝나기 전에 결정하면 `409 APPEAL_NOT_READY`를 반환한다. 결정 접수 시 최종 점수는 재개 작업이 처리할 때까지 유지된다.
@@ -898,7 +898,7 @@ GET `/admin/audit-logs` (최근 200건, 최신순)
 ```
 
 - `actorUserId`는 실제 사용자일 때만. 시스템·에이전트는 `actorName`(`system`, `appeal-graph`, `guardrail-graph`)과 `actorRole`로 구분한다.
-- 남는 `action`: `user.update`, `unit.create`, `unit.update`, `section.import`, `content.upload`, `content.reprocess`, `harness.rule.update`, `model.settings.update`, `hitl.interrupt`, `hitl.appeal.correct|maintain`, `hitl.block_report.false_positive|uphold`, `mcp.grade.correct_score`, `harness.exception.applied`, `access.denied`, `config.seed`.
+- 남는 `action`: `user.update`, `unit.create`, `unit.update`, `section.import`, `content.upload`, `content.reprocess`, `harness.rule.update`, `model.settings.update`, `hitl.interrupt`, `hitl.appeal.correct|maintain`, `hitl.block_report.false_positive|uphold`, `grade.correct_score`(MCP 연동 시 `mcp.grade.correct_score`), `harness.exception.applied`, `access.denied`, `config.seed`.
 
 ### 10.6 모델 비교·트레이스 (DB 밖)
 
