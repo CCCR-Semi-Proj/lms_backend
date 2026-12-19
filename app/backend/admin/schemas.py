@@ -48,6 +48,12 @@ class UpdateUser(TypedDict, total=False):
     courseIds: list[RequiredText]
 
 
+class RolePermission(BaseModel):
+    role: UserRole
+    apis: list[str]
+    mcpTools: list[str]
+
+
 class AuditResume(BaseModel):
     action: str
     thread_id: str

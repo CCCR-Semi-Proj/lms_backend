@@ -1549,3 +1549,37 @@ def test_admin_audit_log_limits_recent_rows_and_breaks_timestamp_ties(managed_us
     result = client.get("/api/v1/admin/audit-logs", headers=admin)
     assert result.status_code == 200
     assert [log["id"] for log in result.json()] == ["aud-000", *(f"aud-{n:03d}" for n in range(204, 5, -1))]
+
+
+def test_admin_permission_table_lists_registered_role_apis(managed_users):
+    client, db, admin, learner = managed_users
+    url = "/api/v1/admin/permissions"
+    assert client.get(url).status_code == 401
+    assert client.get(url, headers=learner).status_code == 403
+    db.execute("UPDATE users SET role = 'instructor' WHERE user_id = 'learner'")
+    assert client.get(url, headers=learner).status_code == 403
+
+    response = client.get(url, headers=admin)
+    assert response.status_code == 200
+    table = response.json()
+    assert [row["role"] for row in table] == ["learner", "instructor", "admin"]
+    assert all(row["mcpTools"] == [] for row in table)
+    assert all(row["apis"] == sorted(set(row["apis"])) for row in table)
+    permissions = {row["role"]: set(row["apis"]) for row in table}
+    assert permissions["learner"] & permissions["instructor"] == {"GET /auth/me"}
+    assert permissions["learner"] & permissions["admin"] == {"GET /auth/me"}
+    assert permissions["instructor"] & permissions["admin"] == {"GET /auth/me"}
+    assert {"GET /courses", "GET /quiz-attempts", "POST /appeals"} <= permissions["learner"]
+    assert {"GET /hitl/appeals", "POST /hitl/appeals/{id}/decision"} <= permissions["instructor"]
+    assert {"GET /admin/permissions", "GET /admin/users", "GET /admin/audit-logs"} <= permissions["admin"]
+
+    registered = {
+        f"{method.upper()} {path.removeprefix('/api/v1')}"
+        for path, operations in app.openapi()["paths"].items()
+        for method, operation in operations.items()
+        if isinstance(operation, dict) and operation.get("security")
+    }
+    listed = set.union(*permissions.values())
+    assert listed <= registered
+    assert "POST /auth/login" not in listed
+    assert "GET /examples/courses" not in listed
