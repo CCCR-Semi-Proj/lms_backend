@@ -2,9 +2,16 @@ from datetime import datetime
 from secrets import token_hex
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Path, Request
 from pydantic import BaseModel, StrictBool, StringConstraints
 
+from app.backend.assessment.exam_results import (
+    ExamResult,
+    SubmitExam,
+    read_exam_result,
+    require_owned_exam,
+    save_exam_submission,
+)
 from app.backend.auth.accounts import AuthDatabase, User
 from app.backend.auth.router import unauthorized
 from app.backend.errors import ApiError, ApiErrorBody, ApiRoute
@@ -155,3 +162,48 @@ def start_exam(body: StartExam, learner: Learner, db: AuthDatabase, request: Req
         raise RuntimeError("Saved exam did not produce a current session")
     db.commit()
     return result
+
+
+@router.post(
+    "/{examSessionId}/submit",
+    response_model=ExamResult,
+    response_model_exclude_none=True,
+    responses={status: {"model": ApiErrorBody} for status in (400, 404, 409)},
+)
+def submit_exam(
+    exam_id: Annotated[str, Path(alias="examSessionId")],
+    body: SubmitExam,
+    learner: Learner,
+    db: AuthDatabase,
+    request: Request,
+) -> ExamResult:
+    exam = require_owned_exam(db, learner, request, exam_id, for_submission=True)
+    if exam["status"] == "submitted":
+        raise ApiError(409, "ALREADY_SUBMITTED", "이미 제출한 시험입니다.")
+    if exam["status"] != "in_progress":
+        raise ApiError(409, "EXAM_NOT_ACTIVE", "진행 중인 시험만 제출할 수 있습니다.")
+
+    save_exam_submission(db, exam_id, body.answers)
+    result = read_exam_result(db, exam_id, learner.id)
+    db.commit()
+    return result
+
+
+@router.get(
+    "/{examSessionId}/result",
+    response_model=ExamResult,
+    response_model_exclude_none=True,
+    responses={404: {"model": ApiErrorBody}, 409: {"model": ApiErrorBody}},
+)
+def get_exam_result(
+    exam_id: Annotated[str, Path(alias="examSessionId")],
+    learner: Learner,
+    db: AuthDatabase,
+    request: Request,
+) -> ExamResult:
+    exam = require_owned_exam(db, learner, request, exam_id)
+    if exam["status"] == "in_progress":
+        raise ApiError(409, "EXAM_IN_PROGRESS", "시험을 제출한 뒤 결과를 볼 수 있습니다.")
+    if exam["status"] != "submitted":
+        raise ApiError(409, "EXAM_NOT_ACTIVE", "제출된 시험의 결과만 조회할 수 있습니다.")
+    return read_exam_result(db, exam_id, learner.id)
