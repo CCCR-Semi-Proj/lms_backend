@@ -1973,3 +1973,124 @@ def test_admin_content_list_returns_status_and_chunk_counts_per_version(managed_
     assert "error" not in rows[0]
     assert "internal chunk" not in response.text and "internal storage chunk" not in response.text
     assert db.execute("SELECT count(*) FROM audit_logs").fetchone() == (0,)
+
+
+@pytest.fixture
+def started_exam(exam_course_pool):
+    client, db, headers = exam_course_pool
+    response = client.post("/api/v1/exams/sessions", headers=headers, json={"courseId": "saa", "camera": {"ready": True}})
+    assert response.status_code == 200
+    return client, db, headers, response.json()
+
+
+def test_exam_submission_grades_unanswered_items_and_closes_vision(started_exam):
+    client, db, headers, exam = started_exam
+    exam_id = exam["examSessionId"]
+    url = f"/api/v1/exams/sessions/{exam_id}"
+    response = client.get(f"{url}/result", headers=headers)
+    assert response.status_code == 409
+    assert response.json()["code"] == "EXAM_IN_PROGRESS"
+
+    response = client.post(f"{url}/submit", headers=headers, json={"answers": {"eq-01": 0, "eq-02": 1}})
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert (result["examSessionId"], result["score"], result["total"], result["releasedAnswers"]) == (exam_id, 1, 10, [])
+    assert [item["examQuestionId"] for item in result["items"]] == [item["examQuestionId"] for item in exam["questions"]]
+    assert (result["items"][0]["chosenChoice"], result["items"][1]["chosenChoice"]) == (0, 1)
+    assert all(item["correctChoice"] == 0 and item["explanation"] for item in result["items"])
+    assert all("chosenChoice" not in item for item in result["items"][2:])
+    assert db.execute(
+        "SELECT exam_question_id, chosen_choice FROM exam_answers WHERE exam_session_id = %s ORDER BY exam_question_id",
+        (exam_id,),
+    ).fetchall() == [("eq-01", 0), ("eq-02", 1)]
+    status, submitted_at, closed_at = db.execute(
+        """
+        SELECT e.status, e.submitted_at, v.closed_at
+        FROM exam_sessions e JOIN vision_sessions v USING (exam_session_id) WHERE e.exam_session_id = %s
+        """,
+        (exam_id,),
+    ).fetchone()
+    assert status == "submitted" and submitted_at is not None and submitted_at == closed_at
+    assert client.get(f"{url}/result", headers=headers).json() == result
+    assert client.get("/api/v1/exams/sessions/current", headers=headers).json() is None
+    other = bearer(issue_access_token("other"))
+    assert client.get(f"{url}/result", headers=other).status_code == 404
+    assert client.post(f"{url}/submit", headers=other, json={}).status_code == 404
+
+
+def test_exam_submission_rejects_invalid_batches_and_serializes_retries(started_exam):
+    client, db, headers, exam = started_exam
+    url = f"/api/v1/exams/sessions/{exam['examSessionId']}"
+    for answers, code in (
+        ({"eq-01": 0, "unknown": 1}, "INVALID_EXAM_QUESTION"),
+        ({"eq-01": 0, "eq-02": -1}, "INVALID_CHOICE"),
+        ({"eq-01": 0, "eq-02": 2}, "INVALID_CHOICE"),
+    ):
+        response = client.post(f"{url}/submit", headers=headers, json={"answers": answers})
+        assert response.status_code == 400
+        assert response.json()["code"] == code
+    db.execute("DELETE FROM course_memberships WHERE user_id = 'learner' AND course_id = 'saa'")
+    response = client.post(f"{url}/submit", headers=headers, json={"answers": {"eq-01": 0}})
+    assert response.status_code == 403
+    assert response.json()["code"] == "NOT_ENROLLED"
+    assert db.execute("SELECT count(*) FROM exam_answers").fetchone() == (0,)
+    assert db.execute("SELECT status, submitted_at FROM exam_sessions").fetchone() == ("in_progress", None)
+    assert db.execute("SELECT closed_at FROM vision_sessions").fetchone() == (None,)
+    db.execute("INSERT INTO course_memberships VALUES ('learner', 'saa')")
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        pending = [
+            workers.submit(client.post, f"{url}/submit", headers=headers, json={"answers": {"eq-01": 0}})
+            for _ in range(2)
+        ]
+        accepted, rejected = sorted((call.result() for call in pending), key=lambda response: response.status_code)
+    assert accepted.status_code == 200
+    assert rejected.status_code == 409
+    assert rejected.json()["code"] == "ALREADY_SUBMITTED"
+    assert db.execute("SELECT count(*) FROM exam_answers").fetchone() == (1,)
+
+
+def test_exam_result_only_includes_released_answers_for_its_exam_and_owner(started_exam):
+    client, db, headers, exam = started_exam
+    exam_id = exam["examSessionId"]
+    db.execute("""
+        INSERT INTO exam_sessions (exam_session_id, user_id, course_id, title, rules, status, started_at, ends_at)
+        VALUES ('older', 'learner', 'saa', 'Older exam', 'Rules', 'submitted', now(), now() + interval '20 minutes');
+        INSERT INTO tutor_threads (thread_id, user_id, course_id, created_at)
+        VALUES ('learner-thread', 'learner', 'saa', now()), ('other-thread', 'other', 'saa', now());
+        INSERT INTO harness_rules VALUES ('rule-test');
+        INSERT INTO harness_rule_versions (rule_id, version, stage, name, description, enabled, updated_at)
+        VALUES ('rule-test', 1, 'pre', 'Rule', 'Fixture rule', true, now());
+    """)
+    db.execute("""
+        INSERT INTO tutor_turns (
+            turn_id, thread_id, exam_session_id, mode, safe_message, answer, status, request_id, trace_id, created_at
+        )
+        VALUES ('original', 'learner-thread', %s, 'exam', 'Masked question', NULL, 'blocked', 'req', 'trace', now()),
+            ('released', 'learner-thread', %s, 'exam', 'Masked question', 'Released explanation', 'answered', 'req', 'trace', now()),
+            ('hidden-q', 'learner-thread', %s, 'exam', 'Unreleased question', NULL, 'blocked', 'req', 'trace', now()),
+            ('hidden-a', 'learner-thread', %s, 'exam', 'Unreleased question', 'Unreleased answer', 'answered', 'req', 'trace', now()),
+            ('older-q', 'learner-thread', 'older', 'exam', 'Older question', NULL, 'blocked', 'req', 'trace', now()),
+            ('older-a', 'learner-thread', 'older', 'exam', 'Older question', 'Older answer', 'answered', 'req', 'trace', now()),
+            ('synthetic-q', 'learner-thread', %s, 'exam', 'Different answer owner', NULL, 'blocked', 'req', 'trace', now()),
+            ('foreign-a', 'other-thread', %s, 'exam', 'Different answer owner', 'Other user answer', 'answered', 'req', 'trace', now())
+    """, (exam_id,) * 6)
+    db.execute("""
+        INSERT INTO harness_events (event_id, feature, turn_id, rule_id, rule_version, outcome, created_at, request_id, trace_id)
+        SELECT 'evt-' || turn_id, 'tutor', turn_id, 'rule-test', 1, 'blocked', now(), 'req', 'trace'
+        FROM tutor_turns WHERE status = 'blocked';
+        INSERT INTO block_reports (report_id, event_id, thread_id, reporter_reason, context_snapshot,
+            status, regenerated_turn_id, created_at, released_at)
+        VALUES ('released-report', 'evt-original', 'report-thread-1', 'Reason', '{}', 'false_positive', 'released', now(), now()),
+            ('hidden-report', 'evt-hidden-q', 'report-thread-2', 'Reason', '{}', 'false_positive', 'hidden-a', now(), NULL),
+            ('older-report', 'evt-older-q', 'report-thread-3', 'Reason', '{}', 'false_positive', 'older-a', now(), now()),
+            ('foreign-report', 'evt-synthetic-q', 'report-thread-4', 'Reason', '{}', 'false_positive', 'foreign-a', now(), now());
+    """)
+    url = f"/api/v1/exams/sessions/{exam_id}"
+    assert client.get(f"{url}/result", headers=headers).status_code == 409
+    response = client.post(f"{url}/submit", headers=headers, json={"answers": {}})
+    assert response.status_code == 200, response.text
+    assert response.json()["score"] == 0
+    assert response.json()["releasedAnswers"] == [{
+        "reportId": "released-report", "question": "Masked question", "answer": "Released explanation",
+    }]

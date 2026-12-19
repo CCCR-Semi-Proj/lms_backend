@@ -658,8 +658,8 @@ ID는 문자열이며 프론트는 형식을 해석하지 않는다.
 { "answers": { "eq-01": 1, "eq-02": 0 } }   // 미응답 문항은 넣지 않는다 (EXAM_ANSWERS 행 없음)
 ```
 
-200: `ExamResult`. 세션을 `submitted`로 바꾸고 `submitted_at`, VISION_SESSIONS `closed_at`을 기록한다. 이 세션에서 오탐 확정된 신고의 답변을 재생성·공개한다(`released_at`).
-오류: `404`, `409 ALREADY_SUBMITTED`, `400 INVALID_EXAM_QUESTION`, `400 INVALID_CHOICE`
+200: `ExamResult`. 세션을 `submitted`로 바꾸고 `submitted_at`, VISION_SESSIONS `closed_at`을 기록한다. 오탐 답변의 재생성·공개는 후속 작업자가 처리하며, 결과 API에는 해당 시험의 이미 공개된 답변만 포함한다.
+오류: `404 NOT_FOUND`, `403 NOT_ENROLLED`, `409 ALREADY_SUBMITTED`, `409 EXAM_NOT_ACTIVE`, `400 INVALID_EXAM_QUESTION`, `400 INVALID_CHOICE`
 
 ### GET `/exams/sessions/{examSessionId}/result` — 수강생
 
@@ -678,7 +678,7 @@ ID는 문자열이며 프론트는 형식을 해석하지 않는다.
 }
 ```
 
-오류: `409 EXAM_IN_PROGRESS`
+오류: `404 NOT_FOUND`, `403 NOT_ENROLLED`, `409 EXAM_IN_PROGRESS`, `409 EXAM_NOT_ACTIVE`
 
 ### POST `/vision/events` — 수강생
 
