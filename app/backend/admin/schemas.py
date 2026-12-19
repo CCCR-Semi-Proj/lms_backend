@@ -115,6 +115,12 @@ class UpdateModelSettings(TypedDict, total=False):
     perLearnerDailyTokenLimit: Annotated[int, Field(strict=True, ge=0, le=2_147_483_647)]
 
 
+@with_config(ConfigDict(extra="forbid"))
+class UpdateHarnessRule(TypedDict, total=False):
+    enabled: StrictBool
+    thresholdValue: Annotated[float, Field(strict=True, allow_inf_nan=False)]
+
+
 class HarnessThreshold(BaseModel):
     label: str
     value: float
