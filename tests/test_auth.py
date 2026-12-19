@@ -564,3 +564,128 @@ def test_progress_returns_empty_report_and_audits_forbidden_scope(auth):
         ("learner", "access.denied", "course", "missing", "req_get_progress"),
         ("learner", "access.denied", "progress", "learner", "req_get_progress"),
     }
+
+
+@pytest.fixture
+def completed_quiz_unit(completion_units):
+    client, db, unit_url, headers = completion_units
+    db.execute("""
+        INSERT INTO section_completions VALUES ('learner', 'intro', now()), ('learner', 'lab', now());
+        INSERT INTO questions (
+            question_id, unit_id, question_type, prompt, is_active, max_score,
+            source_refs, choices, correct_choice, explanation, private_grading_material
+        )
+        SELECT 'mcq-' || n, 'unit-1', 'mcq', 'Question ' || n, n <= 20, 1,
+            '[]', '["A","B"]', 0, 'Private explanation', '{"answer":"Private MCQ material"}'
+        FROM generate_series(1, 21) AS numbers(n);
+        INSERT INTO questions (
+            question_id, unit_id, question_type, prompt, difficulty, max_score,
+            source_refs, rubric, private_grading_material
+        )
+        VALUES ('essay', 'unit-1', 'essay', 'Explain the design', 'hard', 5,
+            '[{"docId":"doc","docVersion":1,"unitId":"unit-1","chunkNo":2,"excerpt":"Public excerpt",
+               "internal":"Hidden source data"}]',
+            '[{"rubricId":"rp","criterion":"Explain redundancy","points":5,"acceptedAnswer":"Secret rubric input"}]',
+            '{"example":"Private example"}');
+        INSERT INTO questions (
+            question_id, unit_id, question_type, prompt, max_score, source_refs, choices, correct_choice, explanation
+        )
+        VALUES ('other-unit-question', 'unit-2', 'mcq', 'Question from another unit', 1, '[]', '["A","B"]', 0, 'Secret');
+    """)
+    return client, db, f"{unit_url}/quiz-sessions", headers
+
+
+def test_start_quiz_prioritizes_unmastered_active_questions_and_saves_public_items(completed_quiz_unit):
+    client, db, url, headers = completed_quiz_unit
+    db.execute("""
+        INSERT INTO unit_quiz_sessions VALUES
+            ('my-older-session', 'learner', 'unit-1', 4, now(), now()),
+            ('other-session', 'other', 'unit-1', 1, now(), now());
+        INSERT INTO unit_quiz_session_items VALUES
+            ('my-older-session', 1, 'mcq-1'), ('my-older-session', 2, 'mcq-3'), ('other-session', 1, 'mcq-2');
+        INSERT INTO quiz_attempts (
+            attempt_id, session_id, question_id, user_id, total_score, max_score, final_score,
+            status, submitted_at, chosen_choice
+        )
+        VALUES ('my-full-score', 'my-older-session', 'mcq-1', 'learner', 1, 1, 1, 'graded', now(), 0),
+            ('my-wrong-answer', 'my-older-session', 'mcq-3', 'learner', 0, 1, 0, 'graded', now(), 1),
+            ('other-full-score', 'other-session', 'mcq-2', 'other', 1, 1, 1, 'graded', now(), 0);
+    """)
+    response = client.post(url, headers=headers)
+    assert response.status_code == 200
+    quiz = response.json()
+    assert set(quiz) == {"id", "courseId", "unitId", "unitTitle", "roundNo", "startedAt", "items"}
+    assert (quiz["courseId"], quiz["unitId"], quiz["unitTitle"], quiz["roundNo"]) == ("saa", "unit-1", "Network", 5)
+    assert db.execute(
+        "SELECT user_id, unit_id, round_no, submitted_at FROM unit_quiz_sessions WHERE session_id = %s", (quiz["id"],),
+    ).fetchone() == ("learner", "unit-1", 5, None)
+    assert [item["position"] for item in quiz["items"]] == list(range(1, 21))
+    questions = {item["question"]["id"]: item["question"] for item in quiz["items"]}
+    assert set(questions) == {"essay", *(f"mcq-{n}" for n in range(2, 21))}
+    assert set(questions["mcq-2"]) == {
+        "id", "questionType", "unitId", "unitTitle", "prompt", "maxScore", "sourceRefs", "choices",
+    }
+    assert questions["mcq-2"]["choices"] == ["A", "B"]
+    assert questions["essay"] == {
+        "id": "essay", "questionType": "essay", "unitId": "unit-1", "unitTitle": "Network",
+        "prompt": "Explain the design", "maxScore": 5, "difficulty": "hard",
+        "sourceRefs": [{"docId": "doc", "docVersion": 1, "unitId": "unit-1", "chunkNo": 2, "excerpt": "Public excerpt"}],
+        "rubric": [{"rubricId": "rp", "criterion": "Explain redundancy", "points": 5}],
+    }
+    assert db.execute(
+        "SELECT position, question_id FROM unit_quiz_session_items WHERE session_id = %s ORDER BY position",
+        (quiz["id"],),
+    ).fetchall() == [(item["position"], item["question"]["id"]) for item in quiz["items"]]
+
+    db.execute("UPDATE questions SET is_active = false WHERE unit_id = 'unit-1' AND question_id NOT IN ('essay', 'mcq-1')")
+    response = client.post(url, headers=headers)
+    assert response.status_code == 200
+    assert response.json()["roundNo"] == 6
+    assert [item["question"]["id"] for item in response.json()["items"]] == ["essay", "mcq-1"]
+
+
+def test_concurrent_quiz_starts_allocate_distinct_rounds(completed_quiz_unit):
+    client, db, url, headers = completed_quiz_unit
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        pending = [workers.submit(client.post, url, headers=headers) for _ in range(2)]
+        responses = [request.result() for request in pending]
+    assert [response.status_code for response in responses] == [200, 200]
+    assert sorted(response.json()["roundNo"] for response in responses) == [1, 2]
+    assert db.execute(
+        """
+        SELECT sessions.round_no, count(items.question_id)
+        FROM unit_quiz_sessions sessions
+        JOIN unit_quiz_session_items items USING (session_id)
+        GROUP BY sessions.round_no ORDER BY sessions.round_no
+        """,
+    ).fetchall() == [(1, 20), (2, 20)]
+
+
+def test_start_quiz_requires_learner_enrollment_completion_and_questions(completion_units):
+    client, db, unit_url, headers = completion_units
+    url = f"{unit_url}/quiz-sessions"
+    assert client.post(url).status_code == 401
+    db.execute("UPDATE users SET role = 'instructor' WHERE user_id = 'learner'")
+    assert client.post(url, headers=headers).json()["code"] == "FORBIDDEN_ROLE"
+    db.execute("UPDATE users SET role = 'learner' WHERE user_id = 'learner'")
+
+    response = client.post("/api/v1/units/missing/quiz-sessions", headers=headers)
+    assert response.status_code == 404
+    assert response.json()["code"] == "NOT_FOUND"
+
+    response = client.post(url, headers=headers)
+    assert response.status_code == 409
+    assert response.json()["code"] == "UNIT_NOT_COMPLETED"
+    db.execute("INSERT INTO section_completions VALUES ('learner', 'intro', now()), ('learner', 'lab', now())")
+    response = client.post(url, headers=headers)
+    assert response.status_code == 404
+    assert response.json()["code"] == "NO_QUESTION"
+
+    db.execute("DELETE FROM course_memberships WHERE user_id = 'learner'")
+    response = client.post(url, headers={**headers, "X-Request-Id": "req_start_quiz"})
+    assert response.status_code == 403
+    assert response.json()["code"] == "NOT_ENROLLED"
+    assert db.execute(
+        "SELECT actor_user_id, action, target_type, target_id, request_id FROM audit_logs",
+    ).fetchall() == [("learner", "access.denied", "unit", "unit-1", "req_start_quiz")]
+    assert db.execute("SELECT count(*) FROM unit_quiz_sessions").fetchone() == (0,)
