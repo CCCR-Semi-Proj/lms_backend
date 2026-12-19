@@ -1829,3 +1829,105 @@ def test_admin_security_incidents_show_event_links_and_system_events(managed_use
             "request_id": "req-event", "createdAt": "2026-01-01T00:00:00Z",
         },
     ]
+
+
+@pytest.fixture
+def exam_course_pool(completed_quiz_unit):
+    client, db, _, headers = completed_quiz_unit
+    db.execute("""
+        INSERT INTO courses VALUES ('other-course', 'Other course');
+        INSERT INTO course_memberships VALUES ('learner', 'other-course');
+        INSERT INTO units (unit_id, course_id, sort_order, title)
+        VALUES ('other-course-unit', 'other-course', 1, 'Other course unit');
+        INSERT INTO questions (
+            question_id, unit_id, question_type, prompt, max_score, source_refs, choices, correct_choice, explanation
+        )
+        VALUES ('outside', 'other-course-unit', 'mcq', 'Different course question', 1, '[]', '["A","B"]', 0, 'Internal');
+    """)
+    return client, db, headers
+
+
+def test_exam_start_saves_public_questions_and_opens_vision_session(exam_course_pool):
+    client, db, headers = exam_course_pool
+    url = "/api/v1/exams/sessions"
+    assert client.get(f"{url}/current", headers=headers).json() is None
+    response = client.post(url, headers=headers, json={"courseId": "saa", "camera": {"ready": True}})
+    assert response.status_code == 200, response.text
+    exam = response.json()
+    assert (exam["courseId"], exam["userId"], exam["title"], exam["status"]) == (
+        "saa", "learner", "AWS SAA 모의시험", "in_progress",
+    )
+    assert datetime.fromisoformat(exam["endsAt"]) - datetime.fromisoformat(exam["startedAt"]) == timedelta(minutes=20)
+    assert len(exam["questions"]) == 10
+    assert [item["sortOrder"] for item in exam["questions"]] == list(range(1, 11))
+    assert [item["examQuestionId"] for item in exam["questions"]] == [f"eq-{pos:02d}" for pos in range(1, 11)]
+    assert all(set(item) == {"examQuestionId", "sortOrder", "prompt", "choices"} for item in exam["questions"])
+    assert "Private explanation" not in response.text and "Private MCQ material" not in response.text
+    recorded = db.execute(
+        "SELECT question_id, exam_question_id FROM exam_session_questions WHERE exam_session_id = %s ORDER BY sort_order",
+        (exam["examSessionId"],),
+    ).fetchall()
+    assert {question_id for question_id, _ in recorded} <= {
+        "other-unit-question", *(f"mcq-{n}" for n in range(1, 21)),
+    }
+    assert [exam_question_id for _, exam_question_id in recorded] == [
+        item["examQuestionId"] for item in exam["questions"]
+    ]
+    assert db.execute(
+        "SELECT opened_at, ui_heartbeat_at, inference_heartbeat_at FROM vision_sessions WHERE exam_session_id = %s",
+        (exam["examSessionId"],),
+    ).fetchone() == (datetime.fromisoformat(exam["startedAt"]), None, None)
+    assert client.get(f"{url}/current", headers=headers).json() == exam
+    assert client.get(f"{url}/current", headers=bearer(issue_access_token("other"))).json() is None
+
+
+def test_concurrent_exam_starts_return_one_session_across_courses(exam_course_pool):
+    client, db, headers = exam_course_pool
+    url = "/api/v1/exams/sessions"
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        pending = [
+            workers.submit(client.post, url, headers=headers, json={"courseId": course, "camera": {"ready": True}})
+            for course in ("saa", "other-course")
+        ]
+        responses = [call.result() for call in pending]
+    assert [response.status_code for response in responses] == [200, 200]
+    first, second = (response.json() for response in responses)
+    assert first == second
+    assert db.execute("SELECT count(*) FROM exam_sessions WHERE status = 'in_progress'").fetchone() == (1,)
+    assert db.execute("SELECT count(*) FROM vision_sessions").fetchone() == (1,)
+    assert db.execute("SELECT count(*) FROM exam_session_questions").fetchone() == (len(first["questions"]),)
+
+
+def test_exam_start_requires_camera_and_enrollment_and_preserves_course_scope(exam_course_pool):
+    client, db, headers = exam_course_pool
+    url = "/api/v1/exams/sessions"
+    assert client.post(url, json={"courseId": "saa", "camera": {"ready": True}}).status_code == 401
+    db.execute("UPDATE users SET role = 'instructor' WHERE user_id = 'learner'")
+    assert client.get(f"{url}/current", headers=headers).status_code == 403
+    assert client.post(url, headers=headers, json={"courseId": "saa", "camera": {"ready": True}}).status_code == 403
+    db.execute("""
+        UPDATE users SET role = 'learner' WHERE user_id = 'learner';
+        INSERT INTO courses VALUES ('no-pool', 'No questions');
+        INSERT INTO course_memberships VALUES ('learner', 'no-pool');
+    """)
+    response = client.post(url, headers=headers, json={"courseId": "saa", "camera": {"ready": False}})
+    assert response.status_code == 412
+    assert response.json()["code"] == "CAMERA_REQUIRED"
+    response = client.post(url, headers=headers, json={"courseId": "no-pool", "camera": {"ready": True}})
+    assert response.status_code == 404
+    assert response.json()["code"] == "NO_QUESTION"
+    response = client.post(url, headers=headers, json={"courseId": "not-enrolled", "camera": {"ready": True}})
+    assert response.status_code == 403
+    assert response.json()["code"] == "NOT_ENROLLED"
+    assert db.execute("SELECT count(*) FROM exam_sessions").fetchone() == (0,)
+
+    response = client.post(url, headers=headers, json={"courseId": "other-course", "camera": {"ready": True}})
+    assert response.status_code == 200
+    assert len(response.json()["questions"]) == 1
+    db.execute("DELETE FROM course_memberships WHERE user_id = 'learner' AND course_id = 'other-course'")
+    current = client.get(f"{url}/current", headers={**headers, "X-Request-Id": "req_revoked_exam"})
+    assert current.status_code == 403
+    assert current.json()["code"] == "NOT_ENROLLED"
+    assert db.execute(
+        "SELECT action, target_id, request_id FROM audit_logs WHERE request_id = 'req_revoked_exam'",
+    ).fetchone() == ("access.denied", "other-course", "req_revoked_exam")

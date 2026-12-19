@@ -640,15 +640,15 @@ ID는 문자열이며 프론트는 형식을 해석하지 않는다.
 
 - `camera.ready`는 카메라 권한 획득, 영상 프레임 수신, ONNX 모델 로딩, 최초 추론 성공 후에만 `true`로 보낸다. 준비되지 않으면 `412 CAMERA_REQUIRED`.
 - 학습자당 진행 중 시험 하나(`UNIQUE(user_id) WHERE status = 'in_progress'`). 이미 있으면 그 세션을 돌려준다.
-- 문항: 과목의 **활성 객관식**에서 무작위 10개(EXAM_SESSION_QUESTIONS). 응답에는 `prompt`·`choices`만 준다.
+- 문항: 과목의 **활성 객관식**에서 무작위로 최대 10개(EXAM_SESSION_QUESTIONS). 10개보다 적으면 있는 만큼 출제하며, 문항이 없으면 `404 NO_QUESTION`을 반환한다. 응답의 시험 문항에는 시험용 ID·순서·`prompt`·`choices`가 들어간다.
 - `title`·`rules`는 시작 시점 값을 저장한다.
-- VISION_SESSIONS 행을 함께 만든다(`opened_at`).
+- 시험 시간은 20분이다. VISION_SESSIONS 행을 함께 만들고 `opened_at`을 기록한다. heartbeat는 클라이언트의 첫 이벤트부터 기록한다.
 
 ### GET `/exams/sessions/current` — 수강생
 
 **용도**: 진행 중인 시험이 있으면 돌려준다. 새로고침 뒤 시험을 이어서 볼 때 쓴다.
 
-진행 중 `ExamSession` 또는 `null`.
+진행 중 `ExamSession` 또는 `null`. 진행 중 시험의 과목 수강 권한이 해제됐으면 `403 NOT_ENROLLED`를 반환한다.
 
 ### POST `/exams/sessions/{examSessionId}/submit` — 수강생
 
