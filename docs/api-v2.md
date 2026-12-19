@@ -901,6 +901,7 @@ GET `/admin/audit-logs` (최근 200건, 최신순)
 ```
 
 - `actorUserId`는 실제 사용자일 때만. 시스템·에이전트는 `actorName`(`system`, `appeal-graph`, `guardrail-graph`)과 `actorRole`로 구분한다.
+- 같은 시각의 로그는 감사 ID 내림차순으로 정렬한다. 이전 기록에 비밀번호·토큰·비공개 채점 필드가 있으면 `before`·`after` 응답에서 해당 필드를 제외한다.
 - 남는 `action`: `user.update`, `unit.create`, `unit.update`, `section.import`, `content.upload`, `content.reprocess`, `harness.rule.update`, `model.settings.update`, `hitl.interrupt`, `hitl.appeal.correct|maintain`, `hitl.block_report.false_positive|uphold`, `grade.correct_score`(MCP 연동 시 `mcp.grade.correct_score`), `harness.exception.applied`, `access.denied`, `config.seed`.
 
 ### 10.6 모델 비교·트레이스 (DB 밖)

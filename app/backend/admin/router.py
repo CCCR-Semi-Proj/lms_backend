@@ -7,10 +7,12 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from psycopg.types.json import Jsonb
 
+from app.backend.admin.audit import read_audit_logs
 from app.backend.admin.schemas import (
     AdminSection,
     AdminUnit,
     AdminUser,
+    AuditLog,
     CreateUnit,
     ImportResult,
     ImportSections,
@@ -88,6 +90,11 @@ def audit_change(
 @router.get("/users", response_model=list[AdminUser], response_model_exclude_none=True)
 def list_users(admin: Admin, db: AuthDatabase) -> list[AdminUser]:
     return read_admin_users(db)
+
+
+@router.get("/audit-logs", response_model=list[AuditLog], response_model_exclude_none=True)
+def list_audit_logs(admin: Admin, db: AuthDatabase) -> list[AuditLog]:
+    return read_audit_logs(db)
 
 
 @router.patch(

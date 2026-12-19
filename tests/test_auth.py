@@ -1492,3 +1492,60 @@ def test_concurrent_admin_user_edits_preserve_both_changes(managed_users):
     original = {"role": "learner", "active": True, "courseIds": ["saa"]}
     first = next((before, after) for before, after in audits if before == original)
     assert (first[1], {"role": "instructor", "active": True, "courseIds": ["bbb"]}) in audits
+
+
+def test_admin_audit_log_returns_account_changes_and_filters_private_fields(managed_users):
+    client, db, admin, learner = managed_users
+    url = "/api/v1/admin/audit-logs"
+    assert client.get(url).status_code == 401
+    assert client.get(url, headers=learner).status_code == 403
+    assert client.get(url, headers=admin).json() == []
+
+    response = client.patch("/api/v1/admin/users/learner", headers=admin, json={"courseIds": ["bbb"]})
+    assert response.status_code == 200
+    db.execute("""
+        INSERT INTO audit_logs (
+            audit_id, actor_name, actor_role, action, target_type, target_id, request_id,
+            trace_id, thread_id, approval_id, approval_type, resume, before_data, after_data, created_at
+        )
+        VALUES (
+            'aud-system', 'system', 'system', 'hitl.appeal.correct', 'appeal', 'apl-1', 'req_resume',
+            'trace-1', 'thread-1', 'apl-1', 'appeal',
+            '{"action":"correct","thread_id":"thread-1","subjectId":"apl-1","authorization":"fixture-only"}',
+            '{"score":2,"password_hash":"fixture-only"}',
+            '{"score":4,"items":[{"points":4,"acceptedAnswer":"fixture-only","refreshToken":"fixture-only"}]}',
+            now() - interval '1 day'
+        );
+        INSERT INTO audit_logs (audit_id, actor_name, actor_role, action, request_id, resume, created_at)
+        VALUES ('aud-old', 'legacy-tool', 'agent', 'config.seed', 'req_old', '{"action":"legacy"}', now() - interval '2 days');
+    """)
+    result = client.get(url, headers=admin)
+    assert result.status_code == 200, result.text
+    change, system, legacy = result.json()
+    assert change["action"] == "user.update"
+    assert (change["actorUserId"], change["actorName"], change["actorRole"]) == ("admin", "Administrator", "admin")
+    assert (change["targetType"], change["targetId"], change["request_id"]) == ("user", "learner", "req_update_user")
+    assert change["before"]["courseIds"] == ["saa"]
+    assert change["after"]["courseIds"] == ["bbb"]
+    assert "actorUserId" not in system
+    assert (system["actorRole"], system["trace_id"], system["approval_id"], system["approvalType"]) == (
+        "system", "trace-1", "apl-1", "appeal",
+    )
+    assert system["resume"] == {"action": "correct", "thread_id": "thread-1", "subjectId": "apl-1"}
+    assert system["before"] == {"score": 2}
+    assert system["after"] == {"score": 4, "items": [{"points": 4}]}
+    assert "fixture-only" not in result.text
+    assert legacy["id"] == "aud-old" and "resume" not in legacy
+
+
+def test_admin_audit_log_limits_recent_rows_and_breaks_timestamp_ties(managed_users):
+    client, db, admin, _ = managed_users
+    db.execute("""
+        INSERT INTO audit_logs (audit_id, actor_name, actor_role, action, request_id, created_at)
+        SELECT 'aud-' || lpad(n::text, 3, '0'), 'system', 'system', 'config.seed', 'req-test',
+            '2026-01-01T00:00:00Z'::timestamptz + CASE WHEN n = 0 THEN interval '1 second' ELSE interval '0 seconds' END
+        FROM generate_series(0, 204) AS seed(n)
+    """)
+    result = client.get("/api/v1/admin/audit-logs", headers=admin)
+    assert result.status_code == 200
+    assert [log["id"] for log in result.json()] == ["aud-000", *(f"aud-{n:03d}" for n in range(204, 5, -1))]
