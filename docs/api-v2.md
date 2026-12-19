@@ -474,7 +474,7 @@ ID는 문자열이며 프론트는 형식을 해석하지 않는다.
 
 **용도**: 내 문항별 답안 기록 전체. 서술형 채점 상세(항목별 점수·근거)와 이의신청 대상 확인에 쓴다.
 
-200: 내 `QuizAttempt[]` (QUIZ_ATTEMPTS, 최신순)
+200: 내가 제출한 회차의 `QuizAttempt[]` (QUIZ_ATTEMPTS, 답안 제출 시각 최신순). 답안이 없으면 빈 배열을 반환한다.
 
 ```json
 // 서술형
@@ -489,7 +489,6 @@ ID는 문자열이며 프론트는 형식을 해석하지 않는다.
   }],
   "totalScore": 2, "maxScore": 5, "finalScore": 2,
   "status": "graded",
-  "appealId": null,
   "submittedAt": "…"
 }
 // 객관식
@@ -498,7 +497,7 @@ ID는 문자열이며 프론트는 형식을 해석하지 않는다.
 
 - 정답 여부는 저장하지 않는다. `finalScore === maxScore`로 판단한다.
 - `status`: 객관식은 항상 `graded`. 서술형은 `graded → appealed → corrected | maintained`.
-- `appealId`(조인): 이 답안의 APPEALS.
+- `appealId`(조인): 이 답안의 APPEALS. 연결된 이의신청이 있으면 포함한다.
 
 ---
 

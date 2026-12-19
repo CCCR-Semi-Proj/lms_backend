@@ -890,3 +890,50 @@ def test_concurrent_quiz_submission_accepts_one_empty_attempt(quiz_submission):
     assert accepted.json()["attempts"] == []
     assert accepted.json()["result"]["accuracy"] == 0
     assert db.execute("SELECT count(*) FROM quiz_attempts").fetchone() == (0,)
+
+
+def test_quiz_attempt_history_matches_session_details_and_is_latest_first(quiz_submission):
+    client, db, session_url, headers = quiz_submission
+    url = "/api/v1/quiz-attempts"
+    assert client.get(url).status_code == 401
+    assert client.get(url, headers=headers).json() == []
+
+    submitted = client.post(f"{session_url}/submit", headers=headers, json={
+        "answers": [{"questionId": "essay", "answer": "Use two nodes."}, {"questionId": "mcq-1", "chosenChoice": 0}],
+    })
+    assert submitted.status_code == 200
+    db.execute("""
+        UPDATE quiz_attempts SET submitted_at = submitted_at - interval '1 second'
+        WHERE session_id = 'submit-round' AND question_id = 'mcq-1';
+        UPDATE quiz_attempts SET final_score = 5, status = 'corrected'
+        WHERE session_id = 'submit-round' AND question_id = 'essay';
+        INSERT INTO appeals (appeal_id, attempt_id, thread_id, reason, status, created_at)
+        SELECT 'grade-appeal', attempt_id, 'grade-thread', 'Recheck', 'corrected', now()
+        FROM quiz_attempts WHERE session_id = 'submit-round' AND question_id = 'essay';
+        UPDATE unit_quiz_sessions SET submitted_at = now() WHERE session_id = 'other-round';
+        INSERT INTO unit_quiz_sessions VALUES ('still-open', 'learner', 'unit-1', 2, now(), NULL);
+        INSERT INTO unit_quiz_session_items VALUES ('still-open', 1, 'mcq-1');
+        INSERT INTO quiz_attempts (
+            attempt_id, session_id, question_id, user_id, chosen_choice, total_score,
+            max_score, final_score, status, submitted_at
+        )
+        VALUES ('other-attempt', 'other-round', 'mcq-1', 'other', 0, 1, 1, 1, 'graded', now()),
+            ('open-attempt', 'still-open', 'mcq-1', 'learner', 0, 1, 1, 1, 'graded', now());
+    """)
+
+    response = client.get(url, headers=headers)
+    assert response.status_code == 200
+    essay, mcq = response.json()
+    detail = client.get(session_url, headers=headers).json()
+    assert [mcq, essay] == detail["attempts"]
+    assert (essay["appealId"], essay["status"], essay["totalScore"], essay["finalScore"]) == (
+        "grade-appeal", "corrected", 2.5, 5,
+    )
+    assert mcq["question"]["correctChoice"] == 0
+    assert "appealId" not in mcq and "gradedItems" not in mcq
+    assert "acceptedAnswer" not in response.text and "Private example" not in response.text
+
+    db.execute("UPDATE users SET role = 'instructor' WHERE user_id = 'learner'")
+    response = client.get(url, headers=headers)
+    assert response.status_code == 403
+    assert response.json()["code"] == "FORBIDDEN_ROLE"
