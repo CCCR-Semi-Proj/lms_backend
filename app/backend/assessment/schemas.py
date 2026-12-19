@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictInt, StringConstraints
 
 
 class SourceRef(BaseModel):
@@ -126,3 +126,13 @@ class SubmittedUnitQuizSession(QuizSessionInfo):
     submittedAt: datetime
     attempts: list[QuizAttempt]
     result: QuizResult
+
+
+class QuizAnswer(BaseModel):
+    questionId: str
+    chosenChoice: StrictInt | None = None
+    answer: Annotated[str, StringConstraints(pattern=r"^[^\x00]*$")] | None = None
+
+
+class SubmitQuiz(BaseModel):
+    answers: list[QuizAnswer] = Field(default_factory=list)

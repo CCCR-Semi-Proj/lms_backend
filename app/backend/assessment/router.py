@@ -4,7 +4,8 @@ from typing import Annotated
 from fastapi import APIRouter, Path, Request
 
 from app.backend.assessment.history import list_session_summaries, read_session
-from app.backend.assessment.schemas import QuizSessionSummary, SubmittedUnitQuizSession, UnitQuizSession
+from app.backend.assessment.schemas import QuizSessionSummary, SubmittedUnitQuizSession, SubmitQuiz, UnitQuizSession
+from app.backend.assessment.submission import submit_session
 from app.backend.auth.accounts import AuthDatabase
 from app.backend.errors import ApiError, ApiErrorBody, ApiRoute
 from app.backend.learning.router import Learner, read_unit_summaries, reject_unenrolled
@@ -124,3 +125,18 @@ def get_quiz_session(
     if session is None:
         raise ApiError(404, "NOT_FOUND", "회차를 찾을 수 없습니다.")
     return session
+
+
+@router.post(
+    "/quiz-sessions/{sessionId}/submit",
+    response_model=SubmittedUnitQuizSession,
+    response_model_exclude_none=True,
+    responses={status: {"model": ApiErrorBody} for status in (400, 404, 409, 503)},
+)
+def submit_quiz_session(
+    session_id: Annotated[str, Path(alias="sessionId")],
+    body: SubmitQuiz,
+    learner: Learner,
+    db: AuthDatabase,
+) -> SubmittedUnitQuizSession:
+    return submit_session(db, learner.id, session_id, body.answers)
