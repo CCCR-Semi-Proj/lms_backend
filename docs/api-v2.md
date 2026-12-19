@@ -782,6 +782,8 @@ v1은 계정을 DB 초기화로 넣고, 계정 생성 API는 두지 않는다.
 
 계정 수정에서 생략한 필드는 유지한다. `courseIds: []`는 과목 배정을 모두 해제한다. 존재하지 않는 과목이 포함되면 `400 INVALID_COURSE`를 반환하고 수정 내용을 저장하지 않는다.
 
+권한표의 `apis`는 등록된 인증 API를 `메서드 /경로` 형식으로 보여 준다. 본인·수강·담당 과목 검사는 실제 API가 수행한다. 현재 런타임에 연결된 MCP 도구가 없어 `mcpTools`는 빈 배열을 반환한다.
+
 ### 10.2 콘텐츠 (UNITS, DOCUMENTS, DOCUMENT_VERSIONS, DOCUMENT_CHUNKS)
 
 | API | 용도 | 요청 | 응답 |

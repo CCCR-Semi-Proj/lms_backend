@@ -8,6 +8,7 @@ from fastapi.responses import JSONResponse
 from psycopg.types.json import Jsonb
 
 from app.backend.admin.audit import read_audit_logs
+from app.backend.admin.permissions import read_role_permissions
 from app.backend.admin.schemas import (
     AdminSection,
     AdminUnit,
@@ -16,6 +17,7 @@ from app.backend.admin.schemas import (
     CreateUnit,
     ImportResult,
     ImportSections,
+    RolePermission,
     UpdateUnit,
     UpdateUser,
 )
@@ -90,6 +92,11 @@ def audit_change(
 @router.get("/users", response_model=list[AdminUser], response_model_exclude_none=True)
 def list_users(admin: Admin, db: AuthDatabase) -> list[AdminUser]:
     return read_admin_users(db)
+
+
+@router.get("/permissions", response_model=list[RolePermission])
+def list_permissions(admin: Admin, request: Request) -> list[RolePermission]:
+    return read_role_permissions(request.app.openapi()["paths"])
 
 
 @router.get("/audit-logs", response_model=list[AuditLog], response_model_exclude_none=True)
