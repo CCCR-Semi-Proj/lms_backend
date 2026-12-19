@@ -1683,3 +1683,62 @@ def test_model_settings_preserves_budget_and_today_spend_across_concurrent_chang
     assert (latest["perLearnerDailyTokenLimit"], latest["dailyBudgetUsd"], latest["todaySpendUsd"]) == (250, 15.25, 3.75)
     assert db.execute("SELECT model_id FROM feature_models WHERE config_version = 7 AND feature = 'tutor'").fetchone() == ("model-a",)
     assert db.execute("SELECT count(*) FROM llm_usage WHERE config_version = 7").fetchone() == (5,)
+
+
+def test_admin_harness_rules_show_current_settings_and_counts_across_versions(managed_users):
+    client, db, admin, learner = managed_users
+    url = "/api/v1/admin/harness/rules"
+    assert client.get(url).status_code == 401
+    assert client.get(url, headers=learner).status_code == 403
+    db.execute("UPDATE users SET role = 'instructor' WHERE user_id = 'learner'")
+    assert client.get(f"{url}/rule-a/versions", headers=learner).status_code == 403
+    assert client.get(url, headers=admin).json() == []
+    db.execute("""
+        INSERT INTO harness_rules VALUES ('rule-a'), ('rule-b'), ('rule-empty');
+        INSERT INTO harness_rule_versions (
+            rule_id, version, stage, name, description, enabled, threshold_value, threshold_label, updated_at, updated_by
+        )
+        VALUES ('rule-a', 1, 'pre', 'Rule A', 'Version one', true, 0.5, 'Detection score', '2026-01-01T00:00Z', NULL),
+            ('rule-a', 2, 'pre', 'Rule A', 'Version two', true, 0.75, 'Detection score', '2026-01-02T00:00Z', 'admin'),
+            ('rule-b', 1, 'post', 'Rule B', 'No threshold', false, NULL, NULL, '2026-01-01T00:00Z', NULL);
+        INSERT INTO harness_events (
+            event_id, feature, rule_id, rule_version, outcome, created_at, request_id, trace_id
+        )
+        VALUES ('evt-old', 'tutor', 'rule-a', 1, 'blocked', now(), 'req-old', 'trace-old'),
+            ('evt-new', 'tutor', 'rule-a', 2, 'blocked', now(), 'req-new', 'trace-new'),
+            ('evt-extra', 'tutor', 'rule-a', 2, 'blocked', now(), 'req-extra', 'trace-extra'),
+            ('evt-pass', 'tutor', 'rule-a', 2, 'passed', now(), 'req-pass', 'trace-pass');
+        INSERT INTO block_reports (report_id, event_id, thread_id, reporter_reason, context_snapshot,
+            ai_classification, status, created_at)
+        VALUES ('old', 'evt-old', 'thread-old', 'Check', '{}', '{"label":"false_positive"}', 'pending_instructor', now()),
+            ('new', 'evt-new', 'thread-new', 'Check', '{}', '{"label":"violation"}', 'false_positive', now()),
+            ('extra', 'evt-extra', 'thread-extra', 'Check', '{}', '{"label":"false_positive"}', 'upheld', now());
+    """)
+    response = client.get(url, headers=admin)
+    assert response.status_code == 200, response.text
+    rule, no_threshold = response.json()
+    assert rule == {
+        "id": "rule-a", "version": 2, "stage": "pre", "name": "Rule A", "description": "Version two",
+        "enabled": True, "threshold": {"label": "Detection score", "value": 0.75},
+        "updatedAt": "2026-01-02T00:00:00Z", "updatedBy": "Administrator",
+        "blockCount": 3, "falsePositiveCount": 2, "confirmedFalsePositives": 1,
+    }
+    assert no_threshold == {
+        "id": "rule-b", "version": 1, "stage": "post", "name": "Rule B", "description": "No threshold",
+        "enabled": False, "updatedAt": "2026-01-01T00:00:00Z", "updatedBy": "system",
+        "blockCount": 0, "falsePositiveCount": 0, "confirmedFalsePositives": 0,
+    }
+
+    newest, initial = client.get(f"{url}/rule-a/versions", headers=admin).json()
+    assert newest == {
+        **{key: value for key, value in rule.items() if key not in {"id", "blockCount", "falsePositiveCount", "confirmedFalsePositives"}},
+        "ruleId": "rule-a",
+    }
+    assert (initial["ruleId"], initial["version"], initial["threshold"]["value"], initial["updatedBy"]) == (
+        "rule-a", 1, 0.5, "system",
+    )
+    assert client.get(f"{url}/rule-empty/versions", headers=admin).json() == []
+    missing = client.get(f"{url}/missing/versions", headers=admin)
+    assert missing.status_code == 404
+    assert missing.json()["code"] == "NOT_FOUND"
+    assert db.execute("SELECT count(*) FROM audit_logs").fetchone() == (0,)

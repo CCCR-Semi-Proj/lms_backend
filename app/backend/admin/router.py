@@ -8,6 +8,7 @@ from fastapi.responses import JSONResponse
 from psycopg.types.json import Jsonb
 
 from app.backend.admin.audit import read_audit_logs
+from app.backend.admin.harness_rules import read_harness_rule_versions, read_harness_rules
 from app.backend.admin.model_settings import read_latest_config, read_model_settings, save_model_settings
 from app.backend.admin.permissions import read_role_permissions
 from app.backend.admin.schemas import (
@@ -16,6 +17,8 @@ from app.backend.admin.schemas import (
     AdminUser,
     AuditLog,
     CreateUnit,
+    HarnessRule,
+    HarnessRuleVersion,
     ImportResult,
     ImportSections,
     ModelSettings,
@@ -107,6 +110,21 @@ def list_permissions(admin: Admin, request: Request) -> list[RolePermission]:
 @router.get("/audit-logs", response_model=list[AuditLog], response_model_exclude_none=True)
 def list_audit_logs(admin: Admin, db: AuthDatabase) -> list[AuditLog]:
     return read_audit_logs(db)
+
+
+@router.get("/harness/rules", response_model=list[HarnessRule], response_model_exclude_none=True)
+def list_harness_rules(admin: Admin, db: AuthDatabase) -> list[HarnessRule]:
+    return read_harness_rules(db)
+
+
+@router.get(
+    "/harness/rules/{rule_id}/versions",
+    response_model=list[HarnessRuleVersion],
+    response_model_exclude_none=True,
+    responses={404: {"model": ApiErrorBody}},
+)
+def list_harness_rule_versions(rule_id: str, admin: Admin, db: AuthDatabase) -> list[HarnessRuleVersion]:
+    return read_harness_rule_versions(db, rule_id)
 
 
 @router.get("/models/settings", response_model=ModelSettings)
