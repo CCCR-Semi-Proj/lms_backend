@@ -36,6 +36,8 @@ from app.backend.admin.users import read_admin_users, update_user
 from app.backend.auth.accounts import AuthDatabase, User
 from app.backend.auth.router import get_current_user
 from app.backend.errors import ApiError, ApiErrorBody, ApiRoute, get_request_id
+from app.safety.vision.board import read_vision_board
+from app.safety.vision.schemas import VisionBoard
 
 
 class ContentRoute(ApiRoute):
@@ -145,6 +147,11 @@ def list_harness_review_queue(admin: Admin, db: AuthDatabase) -> list[RuleReview
 @router.get("/harness/incidents", response_model=list[SecurityIncident], response_model_exclude_none=True)
 def list_security_incidents(admin: Admin, db: AuthDatabase) -> list[SecurityIncident]:
     return read_security_incidents(db)
+
+
+@router.get("/vision/board", response_model=VisionBoard, response_model_exclude_unset=True)
+def get_vision_board(admin: Admin, db: AuthDatabase) -> VisionBoard:
+    return read_vision_board(db)
 
 
 @router.get("/models/settings", response_model=ModelSettings)
