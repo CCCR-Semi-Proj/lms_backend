@@ -1,8 +1,10 @@
+from datetime import datetime
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator, with_config
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StringConstraints, field_validator, with_config
 from typing_extensions import TypedDict
 
+from app.backend.auth.accounts import User, UserRole
 from app.backend.learning.schemas import SectionDetail
 
 RequiredText = Annotated[
@@ -32,6 +34,18 @@ class AdminUnit(BaseModel):
     summary: str
     sectionCount: int
     docCount: int
+
+
+class AdminUser(User):
+    active: bool
+    lastLoginAt: datetime | None = None
+
+
+@with_config(ConfigDict(extra="forbid"))
+class UpdateUser(TypedDict, total=False):
+    role: UserRole
+    active: StrictBool
+    courseIds: list[RequiredText]
 
 
 class SectionInput(BaseModel):

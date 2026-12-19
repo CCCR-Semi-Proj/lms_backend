@@ -7,13 +7,14 @@ from pydantic import BaseModel
 from app.database import get_db
 
 AUTH_SCHEMA = "lms_mvp"
+UserRole = Literal["learner", "instructor", "admin"]
 
 
 class User(BaseModel):
     id: str
     name: str
     email: str
-    role: Literal["learner", "instructor", "admin"]
+    role: UserRole
     courseIds: list[str]
 
 
