@@ -423,7 +423,7 @@ ID는 문자열이며 프론트는 형식을 해석하지 않는다.
 [{ "id": "ses-…", "unitId": "saa-u1", "unitTitle": "…", "roundNo": 2, "itemCount": 20, "startedAt": "…", "submittedAt": "…", "accuracy": 0.75 }]
 ```
 
-진행 중이면 `submittedAt`·`accuracy`가 없다.
+본인 회차만 시작 시각 최신순으로 반환한다. 진행 중이면 `submittedAt`·`accuracy`가 없다. 제출한 회차의 정답률은 최종 점수 비율의 합을 출제 문항 수로 나눈 값이다.
 
 ### 6.5 GET `/quiz-sessions/{sessionId}` — 수강생
 

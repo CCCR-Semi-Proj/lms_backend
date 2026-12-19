@@ -43,11 +43,86 @@ class UnitQuizSessionItem(BaseModel):
     question: Annotated[McqQuestion | EssayQuestion, Field(discriminator="questionType")]
 
 
-class UnitQuizSession(BaseModel):
+class QuizSessionInfo(BaseModel):
     id: str
-    courseId: str
     unitId: str
     unitTitle: str
     roundNo: int
     startedAt: datetime
+
+
+class UnitQuizSession(QuizSessionInfo):
+    courseId: str
     items: list[UnitQuizSessionItem]
+
+
+class QuizSessionSummary(QuizSessionInfo):
+    itemCount: int
+    submittedAt: datetime | None = None
+    accuracy: float | None = None
+
+
+class ReviewedMcqQuestion(McqQuestion):
+    correctChoice: int
+    explanation: str
+
+
+ReviewedQuestion = Annotated[ReviewedMcqQuestion | EssayQuestion, Field(discriminator="questionType")]
+
+
+class ReviewedQuizSessionItem(BaseModel):
+    position: int
+    question: ReviewedQuestion
+
+
+class GradeEvidence(BaseModel):
+    source: str
+    answerSentence: str | None = None
+
+
+class GradedItem(PublicRubricItem):
+    earned: float
+    rationale: str
+    evidence: GradeEvidence | None = None
+
+
+class QuizAttempt(BaseModel):
+    id: str
+    sessionId: str
+    userId: str
+    question: ReviewedQuestion
+    answer: str | None = None
+    chosenChoice: int | None = None
+    gradedItems: list[GradedItem] | None = None
+    totalScore: float
+    maxScore: float
+    finalScore: float
+    status: Literal["graded", "appealed", "corrected", "maintained"]
+    appealId: str | None = None
+    submittedAt: datetime
+
+
+class McqResult(BaseModel):
+    total: int
+    correct: int
+
+
+class EssayResult(BaseModel):
+    total: int
+    score: float
+    maxScore: float
+
+
+class QuizResult(BaseModel):
+    mcq: McqResult
+    essay: EssayResult
+    answered: int
+    accuracy: float
+
+
+class SubmittedUnitQuizSession(QuizSessionInfo):
+    courseId: str
+    items: list[ReviewedQuizSessionItem]
+    submittedAt: datetime
+    attempts: list[QuizAttempt]
+    result: QuizResult

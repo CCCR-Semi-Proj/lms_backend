@@ -3,7 +3,8 @@ from typing import Annotated
 
 from fastapi import APIRouter, Path, Request
 
-from app.backend.assessment.schemas import UnitQuizSession
+from app.backend.assessment.history import list_session_summaries, read_session
+from app.backend.assessment.schemas import QuizSessionSummary, SubmittedUnitQuizSession, UnitQuizSession
 from app.backend.auth.accounts import AuthDatabase
 from app.backend.errors import ApiError, ApiErrorBody, ApiRoute
 from app.backend.learning.router import Learner, read_unit_summaries, reject_unenrolled
@@ -101,3 +102,25 @@ def start_quiz_session(
     })
     db.commit()
     return result
+
+
+@router.get("/quiz-sessions", response_model=list[QuizSessionSummary], response_model_exclude_none=True)
+def list_quiz_sessions(learner: Learner, db: AuthDatabase) -> list[QuizSessionSummary]:
+    return list_session_summaries(db, learner.id)
+
+
+@router.get(
+    "/quiz-sessions/{sessionId}",
+    response_model=SubmittedUnitQuizSession | UnitQuizSession,
+    response_model_exclude_none=True,
+    responses={404: {"model": ApiErrorBody}},
+)
+def get_quiz_session(
+    session_id: Annotated[str, Path(alias="sessionId")],
+    learner: Learner,
+    db: AuthDatabase,
+) -> SubmittedUnitQuizSession | UnitQuizSession:
+    session = read_session(db, learner.id, session_id)
+    if session is None:
+        raise ApiError(404, "NOT_FOUND", "회차를 찾을 수 없습니다.")
+    return session
