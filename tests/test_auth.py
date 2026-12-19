@@ -1062,9 +1062,9 @@ def queued_appeal(appealable_answers):
     return client, db, headers, response.json()
 
 
-def run_review_job():
+def run_appeal_job():
     with psycopg.connect(autocommit=True, row_factory=dict_row, connect_timeout=5) as db:
-        return review_worker.process_next_review(db)
+        return review_worker.process_next_appeal_job(db)
 
 
 def test_appeal_review_moves_to_instructor_and_preserves_final_grade(queued_appeal):
@@ -1074,9 +1074,9 @@ def test_appeal_review_moves_to_instructor_and_preserves_final_grade(queued_appe
         WHERE question_id = 'essay'
     """)
     with ThreadPoolExecutor(max_workers=2) as workers:
-        pending = [workers.submit(run_review_job) for _ in range(2)]
+        pending = [workers.submit(run_appeal_job) for _ in range(2)]
         assert sorted(request.result() for request in pending) == [False, True]
-    assert run_review_job() is False
+    assert run_appeal_job() is False
     reviewed, = client.get("/api/v1/appeals", headers=headers).json()
     assert reviewed["id"] == appeal["id"]
     assert reviewed["status"] == "pending_instructor"
@@ -1097,8 +1097,8 @@ def test_appeal_review_moves_to_instructor_and_preserves_final_grade(queued_appe
 def test_appeal_review_marks_mismatched_data_for_manual_check(queued_appeal):
     client, db, headers, appeal = queued_appeal
     db.execute("UPDATE questions SET rubric = jsonb_set(rubric, '{0,points}', '3') WHERE question_id = 'essay'")
-    assert run_review_job() is True
-    assert run_review_job() is False
+    assert run_appeal_job() is True
+    assert run_appeal_job() is False
     pending, = client.get("/api/v1/appeals", headers=headers).json()
     assert (pending["id"], pending["status"], pending["finalScore"]) == (appeal["id"], "ai_reviewing", 2.5)
     assert "aiReview" not in pending
@@ -1122,7 +1122,7 @@ def test_appeal_review_retries_after_interrupted_transaction(queued_appeal, monk
     with monkeypatch.context() as patch:
         patch.setattr(review_worker, "review_appeal", fail_after_review)
         with pytest.raises(RuntimeError, match="Interrupted"):
-            run_review_job()
+            run_appeal_job()
     assert client.get("/api/v1/appeals", headers=headers).json() == [appeal]
     assert db.execute("SELECT status, attempts FROM workflow_jobs").fetchone() == ("queued", 0)
 
@@ -1173,7 +1173,7 @@ def test_instructor_appeal_decision_checks_course_and_registers_job(instructor_a
     response = client.post(decision_url, headers=teacher, json=body)
     assert response.status_code == 409
     assert response.json()["code"] == "APPEAL_NOT_READY"
-    assert run_review_job() is True
+    assert run_appeal_job() is True
 
     for overrides, code in (({"finalScore": 5.01}, "INVALID_SCORE"), ({"reason": " "}, "EMPTY_REASON")):
         response = client.post(decision_url, headers=teacher, json={**body, **overrides})
@@ -1214,7 +1214,7 @@ def test_instructor_appeal_decision_checks_course_and_registers_job(instructor_a
 
 def test_concurrent_instructor_decisions_keep_one_resume_job(instructor_appeals):
     client, db, _, appeal = instructor_appeals
-    assert run_review_job() is True
+    assert run_appeal_job() is True
     url = f"/api/v1/hitl/appeals/{appeal['id']}/decision"
     teacher = bearer(issue_access_token("teacher"))
     with ThreadPoolExecutor(max_workers=2) as workers:
@@ -1231,3 +1231,102 @@ def test_concurrent_instructor_decisions_keep_one_resume_job(instructor_appeals)
     assert db.execute(
         "SELECT count(*) FROM workflow_jobs WHERE job_type = 'resume_appeal'",
     ).fetchone() == (1,)
+
+
+def register_appeal_decision(client, appeal, action, final_score=None):
+    assert run_appeal_job() is True
+    body = {"action": action, "reason": "Apply the instructor decision."}
+    if final_score is not None:
+        body["finalScore"] = final_score
+    response = client.post(
+        f"/api/v1/hitl/appeals/{appeal['id']}/decision",
+        headers={**bearer(issue_access_token("teacher")), "Idempotency-Key": "resume-key", "X-Request-Id": "req_resume"},
+        json=body,
+    )
+    assert response.status_code == 202, response.text
+    return response.json()
+
+
+def test_resume_appeal_corrects_once_and_exposes_the_new_score(instructor_appeals):
+    client, db, headers, appeal = instructor_appeals
+    accepted = register_appeal_decision(client, appeal, "correct", 4.5)
+    assert accepted["item"]["finalScore"] == 2.5
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        pending = [workers.submit(run_appeal_job) for _ in range(2)]
+        assert sorted(request.result() for request in pending) == [False, True]
+    assert run_appeal_job() is False
+
+    resolved, = client.get("/api/v1/appeals", headers=headers).json()
+    assert (resolved["status"], resolved["finalScore"], resolved["job"]["status"]) == ("corrected", 4.5, "succeeded")
+    attempts = client.get("/api/v1/quiz-attempts", headers=headers).json()
+    essay = next(attempt for attempt in attempts if attempt["id"] == appeal["attemptId"])
+    assert (essay["status"], essay["totalScore"], essay["finalScore"]) == ("corrected", 2.5, 4.5)
+    session = client.get(f"/api/v1/quiz-sessions/{essay['sessionId']}", headers=headers).json()
+    assert session["result"]["essay"]["score"] == 4.5
+    progress = client.get("/api/v1/learners/me/progress?courseId=saa", headers=headers).json()
+    assert progress["quizAccuracy"] == pytest.approx(0.95)
+
+    db.execute("UPDATE workflow_jobs SET status = 'queued' WHERE job_type = 'resume_appeal'")
+    assert run_appeal_job() is True
+    audits = db.execute("""
+        SELECT action, actor_user_id, target_type, target_id, request_id, approval_id, thread_id,
+            before_data, after_data, resume
+        FROM audit_logs ORDER BY action
+    """).fetchall()
+    assert [row[0] for row in audits] == ["grade.correct_score", "hitl.appeal.correct"]
+    assert audits[0][2:4] == ("quiz_attempt", appeal["attemptId"])
+    assert audits[1][2:4] == ("appeal", appeal["id"])
+    for audit in audits:
+        assert audit[1] == "teacher"
+        assert audit[4:7] == ("req_resume", appeal["id"], appeal["threadId"])
+        assert audit[7]["score"] == 2.5
+        assert audit[8]["score"] == 4.5
+        assert audit[9] == {"action": "correct", "thread_id": appeal["threadId"], "subjectId": appeal["id"]}
+
+
+def test_resume_appeal_flags_invalid_jobs_and_maintains_the_score(instructor_appeals):
+    client, db, headers, appeal = instructor_appeals
+    register_appeal_decision(client, appeal, "maintain")
+    db.execute("""UPDATE workflow_jobs SET payload = '{"action":"unknown"}' WHERE job_type = 'resume_appeal'""")
+    assert run_appeal_job() is True
+    assert db.execute(
+        "SELECT status, last_error FROM workflow_jobs WHERE job_type = 'resume_appeal'",
+    ).fetchone() == ("needs_check", "invalid_decision_action")
+    pending, = client.get("/api/v1/appeals", headers=headers).json()
+    assert (pending["status"], pending["finalScore"]) == ("pending_instructor", 2.5)
+    assert pending["job"]["status"] == "needs_check" and "decision" not in pending
+    assert db.execute("SELECT count(*) FROM audit_logs").fetchone() == (0,)
+
+    db.execute("""
+        UPDATE workflow_jobs SET status = 'queued', payload = '{"action":"maintain"}' WHERE job_type = 'resume_appeal'
+    """)
+    assert run_appeal_job() is True
+    resolved, = client.get("/api/v1/appeals", headers=headers).json()
+    assert (resolved["status"], resolved["finalScore"]) == ("maintained", 2.5)
+    assert db.execute(
+        "SELECT status, final_score FROM quiz_attempts WHERE attempt_id = %s", (appeal["attemptId"],),
+    ).fetchone() == ("maintained", 2.5)
+    assert db.execute("SELECT action FROM audit_logs").fetchall() == [("hitl.appeal.maintain",)]
+
+
+def test_resume_appeal_can_retry_after_a_rolled_back_score_update(instructor_appeals, monkeypatch):
+    client, db, headers, appeal = instructor_appeals
+    register_appeal_decision(client, appeal, "correct", 5)
+    original = review_worker.resume_appeal
+
+    def interrupted(*args):
+        original(*args)
+        raise RuntimeError("Interrupted after applying the decision")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(review_worker, "resume_appeal", interrupted)
+        with pytest.raises(RuntimeError, match="Interrupted"):
+            run_appeal_job()
+    pending, = client.get("/api/v1/appeals", headers=headers).json()
+    assert (pending["status"], pending["finalScore"], pending["job"]["status"]) == ("pending_instructor", 2.5, "queued")
+    assert db.execute("SELECT count(*) FROM audit_logs").fetchone() == (0,)
+
+    monkeypatch.setattr(sys, "argv", ["review_worker", "--once"])
+    review_worker.main()
+    resolved, = client.get("/api/v1/appeals", headers=headers).json()
+    assert (resolved["status"], resolved["finalScore"], resolved["job"]["status"]) == ("corrected", 5, "succeeded")
