@@ -467,6 +467,7 @@ ID는 문자열이며 프론트는 형식을 해석하지 않는다.
     - `chosenChoice`와 `answer`가 둘 다 있거나 둘 다 없음 → `400 INVALID_ANSWER` (ERD `num_nonnulls(answer, chosen_choice) = 1`)
     - 보기 범위 밖 → `400 INVALID_CHOICE`, 공백만 있는 서술형 → `400 EMPTY_ANSWER`
 - 회차는 한 번만 제출한다(`409 ALREADY_SUBMITTED`). 제출 시각이 `UNIT_QUIZ_SESSIONS.submitted_at`.
+- 모델 채점 연동 전에는 서술형 루브릭 항목의 서버 전용 `strict` 키워드 목록으로 채점한다. 대소문자·유니코드·공백을 정규화한 답안에 해당 항목의 키워드가 하나라도 있으면 항목 배점을 부여한다. 답한 문항의 규칙이 없거나 배점이 맞지 않으면 `503 GRADER_UNAVAILABLE`을 반환하며 제출을 저장하지 않는다.
 - `result`(계산): `accuracy` = (Σ 답안 `final_score ÷ max_score`) ÷ 출제 문항 수. 서술형이 정정되면 다시 계산된다.
 
 ### 6.7 GET `/quiz-attempts` — 수강생

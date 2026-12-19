@@ -789,3 +789,104 @@ def test_submitted_quiz_history_reports_current_grades_and_counts_unanswered_ite
     assert corrected["result"]["essay"]["score"] == 5
     assert corrected["result"]["accuracy"] == pytest.approx(2 / 3)
     assert client.get(list_url, headers=headers).json()[1]["accuracy"] == pytest.approx(2 / 3)
+
+
+@pytest.fixture
+def quiz_submission(completed_quiz_unit):
+    client, db, _, headers = completed_quiz_unit
+    db.execute("""
+        INSERT INTO unit_quiz_sessions VALUES
+            ('submit-round', 'learner', 'unit-1', 1, now(), NULL),
+            ('other-round', 'other', 'unit-1', 1, now(), NULL);
+        INSERT INTO unit_quiz_session_items VALUES
+            ('submit-round', 1, 'mcq-1'), ('submit-round', 2, 'essay'), ('submit-round', 3, 'mcq-2'),
+            ('other-round', 1, 'mcq-1');
+        UPDATE questions SET rubric = '[
+            {"rubricId":"r1","criterion":"Explain redundancy","points":2.5,
+             "strict":["two nodes","replicas"],"acceptedAnswer":"Private accepted answer"},
+            {"rubricId":"r2","criterion":"Discuss failover","points":2.5,
+             "strict":["failover"],"acceptedAnswer":"Private failover rule"}
+        ]' WHERE question_id = 'essay';
+    """)
+    return client, db, "/api/v1/quiz-sessions/submit-round", headers
+
+
+def test_quiz_submission_grades_and_updates_history_and_progress(quiz_submission):
+    client, db, session_url, headers = quiz_submission
+    response = client.post(f"{session_url}/submit", headers=headers, json={
+        "answers": [{"questionId": "essay", "answer": "  Use TWO   NODES.  "}, {"questionId": "mcq-1", "chosenChoice": 0}],
+    })
+    assert response.status_code == 200, response.text
+    quiz = response.json()
+    assert quiz["result"] == {
+        "mcq": {"total": 2, "correct": 1},
+        "essay": {"total": 1, "score": 2.5, "maxScore": 5},
+        "answered": 2, "accuracy": 0.5,
+    }
+    assert quiz["items"][0]["question"]["correctChoice"] == 0
+    mcq, essay = quiz["attempts"]
+    assert mcq["question"]["id"] == "mcq-1"
+    assert (mcq["chosenChoice"], mcq["totalScore"], mcq["finalScore"]) == (0, 1, 1)
+    assert (essay["answer"], essay["totalScore"], essay["finalScore"]) == ("Use TWO   NODES.", 2.5, 2.5)
+    assert [(item["rubricId"], item["earned"]) for item in essay["gradedItems"]] == [("r1", 2.5), ("r2", 0)]
+    assert all(attempt["status"] == "graded" and attempt["submittedAt"] == quiz["submittedAt"] for attempt in quiz["attempts"])
+    assert "acceptedAnswer" not in response.text and "Private accepted answer" not in response.text
+    assert "strict" not in response.text and "Private example" not in response.text
+    assert db.execute(
+        "SELECT question_id FROM quiz_attempts WHERE session_id = 'submit-round' ORDER BY question_id",
+    ).fetchall() == [("essay",), ("mcq-1",)]
+    assert client.get(session_url, headers=headers).json() == quiz
+
+    listing = client.get("/api/v1/quiz-sessions", headers=headers).json()
+    assert listing[0]["accuracy"] == 0.5
+    progress = client.get("/api/v1/learners/me/progress?courseId=saa", headers=headers).json()
+    assert progress["units"][0]["quizAttempts"] == 1
+    assert progress["quizAccuracy"] == 0.75
+
+
+def test_quiz_submission_rejects_invalid_or_ungradable_answers_as_a_batch(quiz_submission):
+    client, db, session_url, headers = quiz_submission
+    url = f"{session_url}/submit"
+    valid = {"questionId": "mcq-1", "chosenChoice": 0}
+    for answers, code in (
+        ([valid, valid], "DUPLICATE_ANSWER"),
+        ([valid, {"questionId": "mcq-3", "chosenChoice": 0}], "QUESTION_NOT_IN_SESSION"),
+        ([valid, {"questionId": "mcq-2", "chosenChoice": 2}], "INVALID_CHOICE"),
+        ([valid, {"questionId": "mcq-2", "chosenChoice": 0, "answer": "A"}], "INVALID_ANSWER"),
+        ([valid, {"questionId": "mcq-2"}], "INVALID_ANSWER"),
+        ([valid, {"questionId": "essay", "answer": " \t "}], "EMPTY_ANSWER"),
+    ):
+        response = client.post(url, headers=headers, json={"answers": answers})
+        assert response.status_code == 400
+        assert response.json()["code"] == code
+
+    db.execute("UPDATE questions SET rubric = jsonb_set(rubric, '{0}', (rubric->0) - 'strict') WHERE question_id = 'essay'")
+    response = client.post(url, headers=headers, json={"answers": [valid, {"questionId": "essay", "answer": "two nodes"}]})
+    assert response.status_code == 503
+    assert response.json()["code"] == "GRADER_UNAVAILABLE"
+    assert db.execute("SELECT submitted_at FROM unit_quiz_sessions WHERE session_id = 'submit-round'").fetchone() == (None,)
+    assert db.execute("SELECT count(*) FROM quiz_attempts").fetchone() == (0,)
+
+    response = client.post(url, headers=headers, json={"answers": [{**valid, "chosenChoice": 1}]})
+    assert response.status_code == 200
+    assert response.json()["result"]["answered"] == 1
+    assert response.json()["attempts"][0]["finalScore"] == 0
+
+
+def test_concurrent_quiz_submission_accepts_one_empty_attempt(quiz_submission):
+    client, db, session_url, headers = quiz_submission
+    url = f"{session_url}/submit"
+    assert client.post(url, json={}).status_code == 401
+    other = client.post("/api/v1/quiz-sessions/other-round/submit", headers=headers, json={})
+    assert other.status_code == 404
+    assert other.json()["code"] == "NOT_FOUND"
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        pending = [workers.submit(client.post, url, headers=headers, json={"answers": []}) for _ in range(2)]
+        accepted, rejected = sorted((request.result() for request in pending), key=lambda response: response.status_code)
+    assert accepted.status_code == 200
+    assert rejected.status_code == 409
+    assert rejected.json()["code"] == "ALREADY_SUBMITTED"
+    assert accepted.json()["attempts"] == []
+    assert accepted.json()["result"]["accuracy"] == 0
+    assert db.execute("SELECT count(*) FROM quiz_attempts").fetchone() == (0,)
