@@ -89,6 +89,16 @@ MVP 기능의 DB 연결에는 `PGOPTIONS="-c search_path=lms_mvp,public"`을 지
 - `GET /api/v1/courses/{courseId}/units`는 단원 목록과 내가 완료한 섹션을 반환합니다. 미수강 과목은 `403 NOT_ENROLLED`를 반환합니다.
 - `GET /api/v1/units/{unitId}`는 단원 요약과 각 섹션의 마크다운 본문을 반환합니다.
 
+## 이의신청 재평가 작업자
+
+API와 동일한 PostgreSQL 연결 설정으로 별도 프로세스를 실행합니다.
+
+```powershell
+uv run --locked python -m app.backend.hitl.review_worker
+```
+
+`--once`를 붙이면 처리 가능한 대기 작업을 모두 처리한 뒤 종료합니다. 현재 작업자는 서술형 루브릭의 선택적 `lenient` 키워드를 사용합니다. 재평가 결과가 저장되면 신청이 강사 검토 상태로 바뀌고, 최종 점수는 강사가 결정할 때까지 유지됩니다.
+
 ## 환경 분리
 
 로컬은 .env를 사용합니다. AWS에서는 프라이빗 서브넷의 RDS PostgreSQL Multi-AZ를 대상으로
