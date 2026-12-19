@@ -12,9 +12,11 @@ from alembic import command
 from alembic.config import Config
 from fastapi.testclient import TestClient
 from psycopg import sql
+from psycopg.rows import dict_row
 
 from app.backend.auth import accounts, bootstrap_admin
 from app.backend.auth.security import JWT_ALGORITHM, issue_access_token, password_hash
+from app.backend.hitl import review_worker
 from app.main import app
 
 PASSWORD = "example-test-account-password"
@@ -1048,3 +1050,84 @@ def test_concurrent_appeal_retries_share_one_record_and_job(appealable_answers):
     assert db.execute(
         "SELECT (SELECT count(*) FROM appeals), (SELECT count(*) FROM workflow_jobs)",
     ).fetchone() == (1, 1)
+
+
+@pytest.fixture
+def queued_appeal(appealable_answers):
+    client, db, headers, _, essay = appealable_answers
+    response = client.post("/api/v1/appeals", headers={**headers, "Idempotency-Key": "queue-appeal"}, json={
+        "attemptId": essay["id"], "reason": "Recheck the criterion.",
+    })
+    assert response.status_code == 200
+    return client, db, headers, response.json()
+
+
+def run_review_job():
+    with psycopg.connect(autocommit=True, row_factory=dict_row, connect_timeout=5) as db:
+        return review_worker.process_next_review(db)
+
+
+def test_appeal_review_moves_to_instructor_and_preserves_final_grade(queued_appeal):
+    client, db, headers, appeal = queued_appeal
+    db.execute("""
+        UPDATE questions SET rubric = jsonb_set(rubric, '{1,lenient}', '["TWO NODES"]')
+        WHERE question_id = 'essay'
+    """)
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        pending = [workers.submit(run_review_job) for _ in range(2)]
+        assert sorted(request.result() for request in pending) == [False, True]
+    assert run_review_job() is False
+    reviewed, = client.get("/api/v1/appeals", headers=headers).json()
+    assert reviewed["id"] == appeal["id"]
+    assert reviewed["status"] == "pending_instructor"
+    assert reviewed["finalScore"] == 2.5
+    assert reviewed["aiReview"]["suggestedScore"] == 5
+    redundancy, failover = reviewed["aiReview"]["items"]
+    assert (redundancy["rubricId"], redundancy["originalEarned"], redundancy["suggestedEarned"]) == ("r1", 2.5, 2.5)
+    assert (failover["rubricId"], failover["originalEarned"], failover["suggestedEarned"]) == ("r2", 0, 2.5)
+    assert failover["matchedSentence"] == "Use two nodes."
+    assert "decision" not in reviewed
+    assert db.execute("SELECT status, attempts, last_error FROM workflow_jobs").fetchone() == ("succeeded", 1, None)
+    assert db.execute(
+        "SELECT status, final_score FROM quiz_attempts WHERE attempt_id = %s",
+        (appeal["attemptId"],),
+    ).fetchone() == ("appealed", 2.5)
+
+
+def test_appeal_review_marks_mismatched_data_for_manual_check(queued_appeal):
+    client, db, headers, appeal = queued_appeal
+    db.execute("UPDATE questions SET rubric = jsonb_set(rubric, '{0,points}', '3') WHERE question_id = 'essay'")
+    assert run_review_job() is True
+    assert run_review_job() is False
+    pending, = client.get("/api/v1/appeals", headers=headers).json()
+    assert (pending["id"], pending["status"], pending["finalScore"]) == (appeal["id"], "ai_reviewing", 2.5)
+    assert "aiReview" not in pending
+    assert db.execute(
+        "SELECT status, attempts, last_error FROM workflow_jobs",
+    ).fetchone() == ("needs_check", 1, "rubric_or_grade_mismatch")
+    assert db.execute(
+        "SELECT status, final_score FROM quiz_attempts WHERE attempt_id = %s",
+        (appeal["attemptId"],),
+    ).fetchone() == ("appealed", 2.5)
+
+
+def test_appeal_review_retries_after_interrupted_transaction(queued_appeal, monkeypatch):
+    client, db, headers, appeal = queued_appeal
+    original = review_worker.review_appeal
+
+    def fail_after_review(*args):
+        original(*args)
+        raise RuntimeError("Interrupted after saving the review")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(review_worker, "review_appeal", fail_after_review)
+        with pytest.raises(RuntimeError, match="Interrupted"):
+            run_review_job()
+    assert client.get("/api/v1/appeals", headers=headers).json() == [appeal]
+    assert db.execute("SELECT status, attempts FROM workflow_jobs").fetchone() == ("queued", 0)
+
+    monkeypatch.setattr(sys, "argv", ["review_worker", "--once"])
+    review_worker.main()
+    reviewed, = client.get("/api/v1/appeals", headers=headers).json()
+    assert reviewed["status"] == "pending_instructor"
+    assert reviewed["aiReview"]["suggestedScore"] == 2.5

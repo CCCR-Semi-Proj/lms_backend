@@ -547,7 +547,8 @@ ID는 문자열이며 프론트는 형식을 해석하지 않는다.
 - **서술형 답안만** 신청할 수 있다(`400 NOT_APPEALABLE`). 본인 답안만(`404`), 답안당 한 번(`409 ALREADY_APPEALED`, ERD `attempt_id` 유일).
 - AI 재평가는 최초 채점과 **같은 `rubricId` 집합**을 쓴다. 서버가 누락·중복·배점 초과를 검증한다. 제안 총점 = 제안 득점 합.
 - 응답 시점에 재평가가 끝나지 않았으면 `status: "ai_reviewing"`, `aiReview` 없이 돌려줘도 된다(프론트는 두 경우 모두 처리).
-- 접수 시 `WORKFLOW_JOBS`에 `review_appeal` 작업을 등록하고 답안 상태를 `appealed`로 바꾼다. 재평가 작업자가 연결되기 전에는 `ai_reviewing` 상태를 유지한다.
+- 접수 시 `WORKFLOW_JOBS`에 `review_appeal` 작업을 등록하고 답안 상태를 `appealed`로 바꾼다. 작업자는 모델 연동 전까지 루브릭의 선택적 `lenient` 키워드로 항목별 재평가 의견을 만든다. 추가로 일치하는 표현이 없으면 최초 항목 점수를 제안한다.
+- 재평가 결과가 저장되면 신청이 `pending_instructor`로 바뀐다. 답안의 최종 점수는 강사 결정 전까지 유지한다. 최초 채점 항목이나 배점이 루브릭과 다르면 작업을 `needs_check`로 기록한다.
 - `Idempotency-Key`가 비어 있거나 255자를 초과하면 `400 INVALID_IDEMPOTENCY_KEY`를 반환한다.
 
 ### GET `/appeals` — 수강생
