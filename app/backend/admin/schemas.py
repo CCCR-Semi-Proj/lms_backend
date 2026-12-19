@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, StringConstraints, field_validator, with_config
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, StrictBool, StringConstraints, field_validator, with_config
 from typing_extensions import TypedDict
 
 from app.backend.auth.accounts import User, UserRole
@@ -46,6 +46,32 @@ class UpdateUser(TypedDict, total=False):
     role: UserRole
     active: StrictBool
     courseIds: list[RequiredText]
+
+
+class AuditResume(BaseModel):
+    action: str
+    thread_id: str
+    subjectId: str
+
+
+class AuditLog(BaseModel):
+    id: str
+    actorUserId: str | None = None
+    actorName: str
+    actorRole: Literal["learner", "instructor", "admin", "system", "agent"]
+    action: str
+    targetType: str | None = None
+    targetId: str | None = None
+    before: JsonValue = None
+    after: JsonValue = None
+    request_id: str
+    trace_id: str | None = None
+    thread_id: str | None = None
+    exam_session_id: str | None = None
+    approval_id: str | None = None
+    approvalType: Literal["appeal", "block_report"] | None = None
+    resume: AuditResume | None = None
+    createdAt: datetime
 
 
 class SectionInput(BaseModel):
