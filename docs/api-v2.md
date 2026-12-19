@@ -794,6 +794,7 @@ v1은 계정을 DB 초기화로 넣고, 계정 생성 API는 두지 않는다.
 | POST `/admin/contents/{docId}/reprocess` | 처리에 실패한 자료를 다시 처리한다. | — | `ContentDocument` (`attempts + 1`). 감사 `content.reprocess` |
 
 - 단원 생성의 `sortOrder`는 1 이상의 정수이며, 같은 과목에서 이미 사용 중이면 `409 DUPLICATE_ORDER`를 반환한다. 존재하지 않는 과목은 `400 INVALID_COURSE`, 잘못된 제목이나 순서는 `400 INVALID_UNIT`이다. 생성 응답의 `sectionCount`와 `docCount`는 0이다.
+- 단원 수정에서는 생략한 필드를 유지하고 빈 문자열로 요약을 지울 수 있다. 공백만 있는 제목이나 수정할 수 없는 필드를 보내면 `400 INVALID_UNIT`, 단원이 없으면 `404 NOT_FOUND`를 반환한다. 실제 값이 바뀌면 `unit.update` 감사 로그를 남긴다.
 
 ```json
 {
