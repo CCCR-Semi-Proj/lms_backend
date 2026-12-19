@@ -847,6 +847,7 @@ v1은 계정을 DB 초기화로 넣고, 계정 생성 API는 두지 않는다.
 - 수정은 기존 행을 바꾸지 않고 **새 버전 행을 추가**한다. 모든 API 파드는 다음 요청부터 새 버전을 쓴다(DB 운영값 우선).
 - 필수 권한 검사, 개인정보 보호(PRE-PII-01), 시험 중 정답 비노출(POST-EXAM-01)은 비활성화할 수 없다.
 - 집계(계산, 버전 구분 없이 `rule_id` 기준): `blockCount` = HARNESS_EVENTS `outcome = blocked` 수, `falsePositiveCount` = AI가 오탐으로 분류한 신고 수, `confirmedFalsePositives` = `status = false_positive` 신고 수.
+- 버전이 등록된 규칙만 현재 설정 목록에 나타난다. 규칙은 등록됐지만 버전이 없으면 이력은 빈 배열이고, 등록되지 않은 규칙의 이력 조회는 `404 NOT_FOUND`를 반환한다.
 - 오류: `404`, `400 NO_THRESHOLD`
 
 ### 10.4 모델·비용 (LLM_MODELS, MODEL_CONFIGS, FEATURE_MODELS, LLM_USAGE)

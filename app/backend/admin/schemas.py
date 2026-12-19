@@ -90,6 +90,33 @@ class UpdateModelSettings(TypedDict, total=False):
     perLearnerDailyTokenLimit: Annotated[int, Field(strict=True, ge=0, le=2_147_483_647)]
 
 
+class HarnessThreshold(BaseModel):
+    label: str
+    value: float
+
+
+class HarnessRuleSettings(BaseModel):
+    version: int
+    stage: Literal["pre", "post", "limit"]
+    name: str
+    description: str
+    enabled: bool
+    threshold: HarnessThreshold | None = None
+    updatedAt: datetime
+    updatedBy: str
+
+
+class HarnessRule(HarnessRuleSettings):
+    id: str
+    blockCount: int
+    falsePositiveCount: int
+    confirmedFalsePositives: int
+
+
+class HarnessRuleVersion(HarnessRuleSettings):
+    ruleId: str
+
+
 class AuditResume(BaseModel):
     action: str
     thread_id: str
