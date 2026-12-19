@@ -8,6 +8,16 @@ from app.backend.auth.accounts import AuthDatabase, User
 from app.backend.auth.router import get_current_user
 from app.backend.errors import ApiError, ApiErrorBody, ApiRoute, get_request_id
 from app.backend.hitl.appeals import appeal_course, create_appeal, decide_appeal, read_appeals
+from app.backend.hitl.block_reports import (
+    BlockReport,
+    CreateBlockReport,
+    DecideBlockReport,
+    ReportDecisionAccepted,
+    create_block_report,
+    decide_block_report,
+    read_block_reports,
+    report_course,
+)
 from app.backend.hitl.idempotency import idempotent_response
 from app.backend.hitl.schemas import Appeal, AppealDecisionAccepted, CreateAppeal, DecideAppeal
 from app.backend.learning.router import Learner, audit_access_denied
@@ -30,6 +40,23 @@ def require_instructor(user: Annotated[User, Depends(get_current_user)]) -> User
 
 
 Instructor = Annotated[User, Depends(require_instructor)]
+
+
+def lock_course_assignment(
+    db: AuthDatabase, instructor: User, request: Request, course_id: str,
+    target_type: str, target_id: str, denied_message: str,
+) -> None:
+    membership = db.execute(
+        """
+        SELECT 1 FROM course_memberships
+        WHERE user_id = %s AND course_id = %s
+        FOR KEY SHARE
+        """,
+        (instructor.id, course_id),
+    ).fetchone()
+    if membership is None:
+        audit_access_denied(db, instructor, request, target_type, target_id)
+        raise ApiError(403, "NOT_ASSIGNED_COURSE", denied_message)
 
 
 @router.get("/appeals", response_model=list[Appeal], response_model_exclude_none=True)
@@ -82,20 +109,60 @@ def file_appeal_decision(
     request_hash: Annotated[str, Depends(request_body_hash)],
     idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
 ) -> AppealDecisionAccepted | JSONResponse:
-    course_id = appeal_course(db, appeal_id)
-    membership = db.execute(
-        """
-        SELECT 1 FROM course_memberships
-        WHERE user_id = %s AND course_id = %s
-        FOR KEY SHARE
-        """,
-        (instructor.id, course_id),
-    ).fetchone()
-    if membership is None:
-        audit_access_denied(db, instructor, request, "appeal", appeal_id)
-        raise ApiError(403, "NOT_ASSIGNED_COURSE", "담당 과목의 이의신청만 결정할 수 있습니다.")
-
+    lock_course_assignment(
+        db, instructor, request, appeal_course(db, appeal_id), "appeal", appeal_id,
+        "담당 과목의 이의신청만 결정할 수 있습니다.",
+    )
     return idempotent_response(
         db, instructor.id, f"POST /hitl/appeals/{appeal_id}/decision", idempotency_key, request_hash, 202,
         lambda: decide_appeal(db, instructor.id, appeal_id, body, get_request_id(request)),
+    )
+
+
+@router.get("/block-reports", response_model=list[BlockReport], response_model_exclude_none=True)
+def list_block_reports(learner: Learner, db: AuthDatabase) -> list[BlockReport]:
+    return read_block_reports(db, learner.id)
+
+
+@router.post(
+    "/block-reports", response_model=BlockReport, response_model_exclude_none=True,
+    responses={status: {"model": ApiErrorBody} for status in (400, 404, 409, 422)},
+)
+def file_block_report(
+    body: CreateBlockReport, learner: Learner, db: AuthDatabase,
+    request_hash: Annotated[str, Depends(request_body_hash)],
+    idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
+) -> BlockReport | JSONResponse:
+    return idempotent_response(
+        db, learner.id, "POST /block-reports", idempotency_key, request_hash, 200,
+        lambda: create_block_report(db, learner, body),
+    )
+
+
+@router.get("/hitl/block-reports", response_model=list[BlockReport], response_model_exclude_none=True)
+def instructor_block_reports(
+    instructor: Instructor, db: AuthDatabase,
+    status: Annotated[Literal["pending", "done"], Query()] = "pending",
+) -> list[BlockReport]:
+    return read_block_reports(db, instructor.id, instructor=True, decided=status == "done")
+
+
+@router.post(
+    "/hitl/block-reports/{id}/decision", status_code=202,
+    response_model=ReportDecisionAccepted, response_model_exclude_none=True,
+    responses={status: {"model": ApiErrorBody} for status in (400, 404, 409, 422)},
+)
+def file_block_report_decision(
+    report_id: Annotated[str, Path(alias="id", pattern=r"^[^\x00]+$", max_length=200)],
+    body: DecideBlockReport, instructor: Instructor, db: AuthDatabase, request: Request,
+    request_hash: Annotated[str, Depends(request_body_hash)],
+    idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
+) -> ReportDecisionAccepted | JSONResponse:
+    lock_course_assignment(
+        db, instructor, request, report_course(db, report_id), "block_report", report_id,
+        "담당 과목의 차단 신고만 결정할 수 있습니다.",
+    )
+    return idempotent_response(
+        db, instructor.id, f"POST /hitl/block-reports/{report_id}/decision", idempotency_key, request_hash, 202,
+        lambda: decide_block_report(db, instructor, report_id, body, get_request_id(request)),
     )
