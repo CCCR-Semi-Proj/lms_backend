@@ -8,6 +8,7 @@ from fastapi.responses import JSONResponse
 from psycopg.types.json import Jsonb
 
 from app.backend.admin.audit import read_audit_logs
+from app.backend.admin.model_settings import read_latest_config, read_model_settings, save_model_settings
 from app.backend.admin.permissions import read_role_permissions
 from app.backend.admin.schemas import (
     AdminSection,
@@ -17,7 +18,9 @@ from app.backend.admin.schemas import (
     CreateUnit,
     ImportResult,
     ImportSections,
+    ModelSettings,
     RolePermission,
+    UpdateModelSettings,
     UpdateUnit,
     UpdateUser,
 )
@@ -40,6 +43,8 @@ class ContentRoute(ApiRoute):
                     error = ApiError(400, "INVALID_SECTION", "섹션의 키, 제목, 종류 및 본문을 확인하세요.")
                 elif self.path.endswith("/users/{user_id}"):
                     error = ApiError(400, "INVALID_USER", "계정 역할, 활성 상태 및 과목 목록을 확인하세요.")
+                elif self.path.endswith("/models/settings"):
+                    error = ApiError(400, "INVALID_MODEL_SETTINGS", "기능별 모델과 일일 토큰 상한을 확인하세요.")
                 elif request.method == "PATCH":
                     error = ApiError(400, "INVALID_UNIT", "단원 제목과 요약을 확인하세요.")
                 elif any(item["loc"] == ("body", "courseId") for item in exc.errors()):
@@ -102,6 +107,25 @@ def list_permissions(admin: Admin, request: Request) -> list[RolePermission]:
 @router.get("/audit-logs", response_model=list[AuditLog], response_model_exclude_none=True)
 def list_audit_logs(admin: Admin, db: AuthDatabase) -> list[AuditLog]:
     return read_audit_logs(db)
+
+
+@router.get("/models/settings", response_model=ModelSettings)
+def get_model_settings(admin: Admin, db: AuthDatabase) -> ModelSettings:
+    return read_model_settings(db, read_latest_config(db))
+
+
+@router.put("/models/settings", response_model=ModelSettings, responses={400: {"model": ApiErrorBody}})
+def put_model_settings(
+    body: UpdateModelSettings, admin: Admin, db: AuthDatabase, request: Request,
+) -> ModelSettings:
+    before, after = save_model_settings(db, body)
+    result = read_model_settings(db, after)
+    audit_change(
+        db, admin, request, "model.settings.update", "model_settings",
+        before.model_dump(mode="json"), after.model_dump(mode="json"), target_type="model_settings",
+    )
+    db.commit()
+    return result
 
 
 @router.patch(

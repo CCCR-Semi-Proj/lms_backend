@@ -876,11 +876,13 @@ GET `/admin/models/settings`
 | `configVersion`, `perLearnerDailyTokenLimit`, `dailyBudgetUsd` | 최신 MODEL_CONFIGS |
 | `features` | 그 버전의 FEATURE_MODELS |
 | `availableModels` | LLM_MODELS (`input_per_1k_usd`, `output_per_1k_usd`) |
-| `todaySpendUsd` (계산) | 오늘 LLM_USAGE `cost_usd` 합 |
+| `todaySpendUsd` (계산) | 한국 시간 기준 오늘 기록된 LLM_USAGE `cost_usd` 합 |
 
 PUT `/admin/models/settings` — `{ features?: [{ feature, model }], perLearnerDailyTokenLimit? }` → 새 `config_version`으로 MODEL_CONFIGS·FEATURE_MODELS를 추가한다. 오류: `400 UNKNOWN_MODEL`. 감사 `model.settings.update`.
 
 **용도**: 기능별 모델과 학습자별 사용량 상한을 바꾼다. 새 설정 버전으로 저장된다.
+
+저장된 설정이 없으면 조회 응답의 버전은 0이고 기능별 배정 목록은 비어 있다. 첫 저장에는 학습자별 토큰 상한이 필요하다. 생략한 기능 배정과 기존 일 예산은 새 버전에 이어받는다.
 
 ### 10.5 감사 로그 (AUDIT_LOGS)
 

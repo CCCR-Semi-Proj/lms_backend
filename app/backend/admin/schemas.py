@@ -54,6 +54,42 @@ class RolePermission(BaseModel):
     mcpTools: list[str]
 
 
+ModelFeature = Literal["tutor", "grader", "fp_judge", "quiz_gen"]
+
+
+class ModelAssignment(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    feature: ModelFeature
+    model: RequiredText
+
+
+class FeatureModel(ModelAssignment):
+    label: str
+
+
+class AvailableModel(BaseModel):
+    id: str
+    provider: str
+    inputPer1k: float
+    outputPer1k: float
+
+
+class ModelSettings(BaseModel):
+    configVersion: int
+    features: list[FeatureModel]
+    availableModels: list[AvailableModel]
+    perLearnerDailyTokenLimit: int
+    dailyBudgetUsd: float
+    todaySpendUsd: float
+
+
+@with_config(ConfigDict(extra="forbid"))
+class UpdateModelSettings(TypedDict, total=False):
+    features: list[ModelAssignment]
+    perLearnerDailyTokenLimit: Annotated[int, Field(strict=True, ge=0, le=2_147_483_647)]
+
+
 class AuditResume(BaseModel):
     action: str
     thread_id: str

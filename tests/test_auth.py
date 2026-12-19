@@ -1583,3 +1583,103 @@ def test_admin_permission_table_lists_registered_role_apis(managed_users):
     assert listed <= registered
     assert "POST /auth/login" not in listed
     assert "GET /examples/courses" not in listed
+
+
+@pytest.fixture
+def model_settings_admin(managed_users):
+    client, db, admin, learner = managed_users
+    db.execute("""
+        INSERT INTO llm_models (model_id, provider, input_per_1k_usd, output_per_1k_usd)
+        VALUES ('model-a', 'provider-a', 0.001, 0.002), ('model-b', 'provider-b', 0.003, 0.006)
+    """)
+    return client, db, admin, learner
+
+
+def test_model_settings_initializes_and_saves_only_valid_versions(model_settings_admin):
+    client, db, admin, learner = model_settings_admin
+    url = "/api/v1/admin/models/settings"
+    assert client.get(url).status_code == 401
+    assert client.get(url, headers=learner).status_code == 403
+    assert client.put(url, headers=learner, json={"perLearnerDailyTokenLimit": 1}).status_code == 403
+    empty = client.get(url, headers=admin).json()
+    assert empty == {
+        "configVersion": 0, "features": [], "perLearnerDailyTokenLimit": 0, "dailyBudgetUsd": 0, "todaySpendUsd": 0,
+        "availableModels": [
+            {"id": "model-a", "provider": "provider-a", "inputPer1k": 0.001, "outputPer1k": 0.002},
+            {"id": "model-b", "provider": "provider-b", "inputPer1k": 0.003, "outputPer1k": 0.006},
+        ],
+    }
+    for payload, code in (
+        ({}, "INVALID_MODEL_SETTINGS"),
+        ({"perLearnerDailyTokenLimit": -1}, "INVALID_MODEL_SETTINGS"),
+        ({"perLearnerDailyTokenLimit": 100, "features": [{"feature": "tutor", "model": "unknown"}]}, "UNKNOWN_MODEL"),
+        ({"perLearnerDailyTokenLimit": 100, "features": [
+            {"feature": "tutor", "model": "model-a"}, {"feature": "tutor", "model": "model-b"},
+        ]}, "INVALID_MODEL_SETTINGS"),
+    ):
+        response = client.put(url, headers=admin, json=payload)
+        assert response.status_code == 400, response.text
+        assert response.json()["code"] == code
+    assert db.execute("SELECT count(*) FROM model_configs").fetchone() == (0,)
+    assert db.execute("SELECT count(*) FROM audit_logs").fetchone() == (0,)
+
+    first = client.put(url, headers=admin, json={
+        "perLearnerDailyTokenLimit": 100, "features": [{"feature": "tutor", "model": "model-a"}],
+    })
+    assert first.status_code == 200, first.text
+    assert first.json()["configVersion"] == 1
+    assert first.json()["features"] == [{"feature": "tutor", "label": "AI 튜터", "model": "model-a"}]
+    second = client.put(url, headers=admin, json={"features": [{"feature": "grader", "model": "model-b"}]})
+    assert second.status_code == 200, second.text
+    assert second.json()["configVersion"] == 2
+    assert second.json()["perLearnerDailyTokenLimit"] == 100
+    assert [(row["feature"], row["model"]) for row in second.json()["features"]] == [
+        ("tutor", "model-a"), ("grader", "model-b"),
+    ]
+    assert client.get(url, headers=admin).json() == second.json()
+    assert db.execute("SELECT config_version, feature, model_id FROM feature_models ORDER BY config_version, feature").fetchall() == [
+        (1, "tutor", "model-a"), (2, "grader", "model-b"), (2, "tutor", "model-a"),
+    ]
+    audit = db.execute("""
+        SELECT actor_user_id, action, target_type, request_id, before_data, after_data
+        FROM audit_logs ORDER BY created_at
+    """).fetchall()
+    assert [row[:4] for row in audit] == [("admin", "model.settings.update", "model_settings", "req_update_user")] * 2
+    assert [(row[4]["configVersion"], row[5]["configVersion"]) for row in audit] == [(0, 1), (1, 2)]
+    assert audit[1][5]["featureModels"] == {"tutor": "model-a", "grader": "model-b"}
+
+
+def test_model_settings_preserves_budget_and_today_spend_across_concurrent_changes(model_settings_admin):
+    client, db, admin, _ = model_settings_admin
+    url = "/api/v1/admin/models/settings"
+    db.execute("""
+        INSERT INTO model_configs VALUES (7, 100, 15.25);
+        INSERT INTO feature_models VALUES (7, 'tutor', 'model-a');
+        WITH day AS (SELECT date_trunc('day', now() AT TIME ZONE 'Asia/Seoul') AT TIME ZONE 'Asia/Seoul' AS starts_at)
+        INSERT INTO llm_usage (
+            usage_id, user_id, feature, model_id, config_version, request_id, trace_id, latency_ms, cost_usd, created_at
+        )
+        SELECT log_id, 'learner', 'tutor', 'model-a', 7, 'request', 'trace', 10, cost, starts_at + offset_from_start
+        FROM day CROSS JOIN (VALUES
+            ('at-start', 1.25, interval '0'),
+            ('during-day', 2.5, interval '10 minutes'),
+            ('unknown-cost', NULL, interval '1 hour'),
+            ('before-start', 10, '-1 microsecond'::interval),
+            ('next-day', 20, interval '24 hours')
+        ) AS usage(log_id, cost, offset_from_start)
+    """)
+    assert client.get(url, headers=admin).json()["todaySpendUsd"] == 3.75
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        pending = [
+            workers.submit(client.put, url, headers=admin, json=body)
+            for body in ({"features": [{"feature": "tutor", "model": "model-b"}]}, {"perLearnerDailyTokenLimit": 250})
+        ]
+        responses = [call.result() for call in pending]
+    assert [response.status_code for response in responses] == [200, 200]
+    assert sorted(response.json()["configVersion"] for response in responses) == [8, 9]
+    latest = client.get(url, headers=admin).json()
+    assert latest["configVersion"] == 9
+    assert latest["features"][0]["model"] == "model-b"
+    assert (latest["perLearnerDailyTokenLimit"], latest["dailyBudgetUsd"], latest["todaySpendUsd"]) == (250, 15.25, 3.75)
+    assert db.execute("SELECT model_id FROM feature_models WHERE config_version = 7 AND feature = 'tutor'").fetchone() == ("model-a",)
+    assert db.execute("SELECT count(*) FROM llm_usage WHERE config_version = 7").fetchone() == (5,)
