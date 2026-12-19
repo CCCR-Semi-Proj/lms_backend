@@ -3,8 +3,14 @@ from typing import Annotated
 
 from fastapi import APIRouter, Path, Request
 
-from app.backend.assessment.history import list_session_summaries, read_session
-from app.backend.assessment.schemas import QuizSessionSummary, SubmittedUnitQuizSession, SubmitQuiz, UnitQuizSession
+from app.backend.assessment.history import list_attempts, list_session_summaries, read_session
+from app.backend.assessment.schemas import (
+    QuizAttempt,
+    QuizSessionSummary,
+    SubmittedUnitQuizSession,
+    SubmitQuiz,
+    UnitQuizSession,
+)
 from app.backend.assessment.submission import submit_session
 from app.backend.auth.accounts import AuthDatabase
 from app.backend.errors import ApiError, ApiErrorBody, ApiRoute
@@ -140,3 +146,8 @@ def submit_quiz_session(
     db: AuthDatabase,
 ) -> SubmittedUnitQuizSession:
     return submit_session(db, learner.id, session_id, body.answers)
+
+
+@router.get("/quiz-attempts", response_model=list[QuizAttempt], response_model_exclude_none=True)
+def list_quiz_attempts(learner: Learner, db: AuthDatabase) -> list[QuizAttempt]:
+    return list_attempts(db, learner.id)
