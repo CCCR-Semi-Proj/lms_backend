@@ -8,6 +8,7 @@ from fastapi.responses import JSONResponse
 from psycopg.types.json import Jsonb
 
 from app.backend.admin.audit import read_audit_logs
+from app.backend.admin.harness_monitoring import read_review_queue, read_security_incidents
 from app.backend.admin.harness_rules import read_harness_rule_versions, read_harness_rules
 from app.backend.admin.model_settings import read_latest_config, read_model_settings, save_model_settings
 from app.backend.admin.permissions import read_role_permissions
@@ -23,6 +24,8 @@ from app.backend.admin.schemas import (
     ImportSections,
     ModelSettings,
     RolePermission,
+    RuleReviewItem,
+    SecurityIncident,
     UpdateModelSettings,
     UpdateUnit,
     UpdateUser,
@@ -125,6 +128,16 @@ def list_harness_rules(admin: Admin, db: AuthDatabase) -> list[HarnessRule]:
 )
 def list_harness_rule_versions(rule_id: str, admin: Admin, db: AuthDatabase) -> list[HarnessRuleVersion]:
     return read_harness_rule_versions(db, rule_id)
+
+
+@router.get("/harness/review-queue", response_model=list[RuleReviewItem])
+def list_harness_review_queue(admin: Admin, db: AuthDatabase) -> list[RuleReviewItem]:
+    return read_review_queue(db)
+
+
+@router.get("/harness/incidents", response_model=list[SecurityIncident], response_model_exclude_none=True)
+def list_security_incidents(admin: Admin, db: AuthDatabase) -> list[SecurityIncident]:
+    return read_security_incidents(db)
 
 
 @router.get("/models/settings", response_model=ModelSettings)
