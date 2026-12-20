@@ -35,3 +35,17 @@ def count_tokens(text: str, model: str | None = None) -> int:
         return len(text)
     # 사용자 글에 <|endoftext|> 같은 문자열이 있어도 일반 글자로 센다
     return len(encoding.encode(text, disallowed_special=()))
+
+
+def truncate_tokens(text: str, max_tokens: int, model: str | None = None) -> str:
+    """text의 앞부분을 max_tokens 이하로 자른다. 인코딩을 받지 못하면 글자 수로 자른다."""
+    try:
+        encoding = _encoding(model)
+    except Exception:
+        _log.warning("tiktoken encoding unavailable; truncating by characters")
+        return text[:max_tokens]
+    ids = encoding.encode(text, disallowed_special=())
+    if len(ids) <= max_tokens:
+        return text
+    # 한글 한 글자가 여러 토큰일 수 있어 경계에서 글자가 깨진다. 깨진 끝은 버린다
+    return encoding.decode(ids[:max_tokens]).rstrip("\ufffd")

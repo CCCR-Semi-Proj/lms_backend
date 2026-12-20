@@ -3,6 +3,7 @@
 import re
 from collections.abc import Sequence
 
+from app.ai.tokens import count_tokens
 from app.ai.tutor.ports import Chunk, LLMReply
 
 _TOKEN = re.compile(r"[0-9A-Za-z가-힣]+")
@@ -55,7 +56,7 @@ class FakeLLM:
             "prompt": prompt,
             "question": question,
             "chunk_ids": [c["chunk_id"] for c in chunks],
-            "context_chars": sum(len(c["text"]) for c in chunks),
+            "context_tokens": sum(count_tokens(c["text"]) for c in chunks),
             "max_output_tokens": max_output_tokens,
         })
         if self.error is not None:

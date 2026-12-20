@@ -33,3 +33,13 @@ def test_estimate_adds_the_margin_to_the_assembled_prompt():
     base = count_tokens(prompt)
     assert estimate_input_tokens(prompt, 0) == base
     assert estimate_input_tokens(prompt, 0.15) == pytest.approx(base * 1.15, abs=1) and estimate_input_tokens(prompt, 0.15) > base
+
+
+@pytest.mark.parametrize("limit", [1, 7, 20])
+def test_truncation_stays_within_the_budget_and_never_leaves_broken_characters(limit):
+    from app.ai.tokens import truncate_tokens
+
+    text = "서브넷은 한 AZ에 속합니다 🙂 " * 5
+    cut = truncate_tokens(text, limit)
+    assert count_tokens(cut) <= limit and text.startswith(cut) and "\ufffd" not in cut
+    assert truncate_tokens("짧다", 100) == "짧다"

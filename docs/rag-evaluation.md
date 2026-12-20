@@ -63,11 +63,11 @@ JSON Lines 한 줄에 문제 하나. 형식과 예시는 `app/ai/eval/sample/`�
 | hit@k | 정답 구절을 담은 청크가 상위 k위 안에 있는 문제 비율 | answerable |
 | recall@k | 정답 구절 중 상위 k위 청크에서 찾은 비율(구절이 여러 개인 문제용) | answerable의 gold 전체 |
 | MRR | 첫 정답 청크 순위의 역수 평균. 못 찾으면 0 | answerable |
-| **전달 적중** | 튜터가 실제 모델에 주는 청크(`select_context`: top_k·min_score·글자 예산)에 정답이 있는 비율 | answerable |
+| **전달 적중** | 튜터가 실제 모델에 주는 청크(`select_context`: top_k·min_score·토큰 예산)에 정답이 있는 비율 | answerable |
 | **부정 거름** | 답하면 안 되는 문제 중 전달할 청크가 없어 모델 호출 없이 끝난 비율 | not_found + unit_locked |
 | 범위 위반 | 허용 단원 밖 청크가 검색된 문제 수. **0이어야 한다** | 전체 |
 
-hit@k는 순위만 보고, **전달 적중**은 실제 서비스에서 모델이 받는 것을 본다. 정답이 3위여도 글자 예산에 잘리거나 `min_score`에 걸리면 모델은 못 받는다. 설정을 고를 때는 전달 적중을 본다.
+hit@k는 순위만 보고, **전달 적중**은 실제 서비스에서 모델이 받는 것을 본다. 정답이 3위여도 토큰 예산에 잘리거나 `min_score`에 걸리면 모델은 못 받는다. 설정을 고를 때는 전달 적중을 본다.
 
 **전달 적중과 부정 거름은 맞바꾸는 관계다.** `min_score`를 올리면 부정 거름은 오르고 전달 적중은 내린다. 비교표 옆의 `min_score` 표(`--details`)가 그 교환을 보여 준다.
 어디서 끊을지는 "답할 문제를 얼마나 잃어도 되는가"의 정책 문제이며, 학습자가 "AI가 아무것도 안 알려 준다"고 떠나는 오탐 비용과 근거 없는 답의 비용을 같이 본다.
@@ -94,8 +94,8 @@ hit@k는 순위만 보고, **전달 적중**은 실제 서비스에서 모델이
 
 | 순서 | 바꾸는 것 | 보는 지표 | 비고 |
 | --- | --- | --- | --- |
-| 1 | 청킹 전략·`max_chars` | 전달 적중, MRR, 청크 수 | 청크가 크면 한 청크에 정답이 들지만 글자 예산이 빨리 찬다 |
-| 2 | `top_k`, `context_char_budget` | 전달 적중, 입력 토큰 | 토큰 상한(요청당 4000)과 맞물린다 |
+| 1 | 청킹 전략·`max_chars` | 전달 적중, MRR, 청크 수 | 청크가 크면 한 청크에 정답이 들지만 토큰 예산이 빨리 찬다 |
+| 2 | `top_k`, `context_token_budget` | 전달 적중, 입력 토큰 | 토큰 상한(요청당 4000)과 맞물린다 |
 | 3 | `min_score` | `min_score` 표의 교환 곡선 | 임베딩을 바꾸면 점수 분포가 달라지므로 다시 정한다 |
 | 4 | 임베딩 모델 | 전체 | 의미 검색의 이득은 질문을 문서와 다르게 쓴 문제에서 드러난다 |
 | 5 | 그 이상(하이브리드, 재순위화 등) | 실패 목록에서 나온 문제만 | 하이브리드는 점수 척도를 바꿔 `min_score`를 무효로 만든다 |
@@ -111,10 +111,10 @@ uv run python -m app.ai.eval --cases app/ai/eval/sample/cases.jsonl --corpus app
     --strategy fixed --max-chars 300 600 900 --details
 ```
 
-`--overlap`(글자 수 또는 `10%`), `--context-budget`, `--top-k`, `--max-chars`에는 값을 여러 개 줄 수 있고 모든 조합을 한 번에 비교한다.
+`--overlap`(글자 수 또는 `10%`), `--context-budget`, `--top-k`, `--max-chars`에는 값을 여러 개 줄 수 있고 모든 조합을 한 번에 비교한다. `--context-budget`은 토큰 수(`tiktoken`), `--max-chars`는 글자 수다.
 
 ```bash
-uv run python -m app.ai.eval --cases ... --corpus ... --max-chars 500 600 --overlap 0% 10% --context-budget 1500 2400
+uv run python -m app.ai.eval --cases ... --corpus ... --max-chars 500 600 --overlap 0% 10% --context-budget 750 1500
 ```
 
 `--details`는 첫 설정의 `min_score` 표와 실패 문제 목록을 함께 출력한다. 범위 위반이 있으면 종료 코드가 1이고, 문제 파일 오류는 2다.

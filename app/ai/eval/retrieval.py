@@ -43,7 +43,7 @@ def evaluate_case(case: EvalCase, retriever: Retriever, *, course_id: str, confi
     )
     covered = tuple(any(chunk_matches(chunk, g) for chunk in ranked) for g in case.gold)
     context = select_context(
-        ranked, top_k=config.top_k, min_score=config.min_score, char_budget=config.context_char_budget,
+        ranked, top_k=config.top_k, min_score=config.min_score, token_budget=config.context_token_budget,
     )
     gold_scores = [c["score"] for c in ranked if any(chunk_matches(c, g) for g in case.gold)]
     return CaseRetrieval(
@@ -156,7 +156,7 @@ def evaluate_retrieval(
     ks: Sequence[int] = DEFAULT_KS,
     thresholds: Sequence[float] = DEFAULT_THRESHOLDS,
 ) -> RetrievalReport:
-    """모든 문제를 검색기에 넣고 지표를 계산한다. config는 튜터가 실제 쓰는 값(top_k, min_score, 글자 예산)이다."""
+    """모든 문제를 검색기에 넣고 지표를 계산한다. config는 튜터가 실제 쓰는 값(top_k, min_score, 토큰 예산)이다."""
     config = config or TutorConfig()
     results = [evaluate_case(case, retriever, course_id=course_id, config=config) for case in cases]
     return summarize(results, ks=ks, thresholds=thresholds)

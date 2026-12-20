@@ -8,7 +8,7 @@
 import math
 from collections.abc import Sequence
 
-from app.ai.tokens import count_tokens
+from app.ai.tokens import count_tokens, truncate_tokens
 from app.ai.tutor.models import NOT_FOUND_MESSAGE, TutorDeps, TutorModelError
 from app.ai.tutor.ports import Chunk
 from app.ai.tutor.prompting import build_tutor_prompt
@@ -32,21 +32,23 @@ SEARCH_TOOL_POLICY = ToolPolicy(
 _EXCERPT_CHARS = 200
 
 
-def select_context(chunks: Sequence[Chunk], *, top_k: int, min_score: float, char_budget: int) -> list[Chunk]:
-    """점수 높은 순으로 top_k개, 글자 수 예산 안에서 고른다. 첫 청크가 예산보다 길면 잘라서 쓴다."""
+def select_context(chunks: Sequence[Chunk], *, top_k: int, min_score: float, token_budget: int) -> list[Chunk]:
+    """점수 높은 순으로 top_k개, 토큰 예산 안에서 고른다. 첫 청크가 예산보다 길면 잘라서 쓴다."""
     ranked = sorted((c for c in chunks if c["score"] >= min_score), key=lambda c: c["score"], reverse=True)
     picked: list[Chunk] = []
     used = 0
     for chunk in ranked[:top_k]:
-        remaining = char_budget - used
+        remaining = token_budget - used
         if remaining <= 0:
             break
-        if len(chunk["text"]) > remaining:
+        size = count_tokens(chunk["text"])
+        if size > remaining:
             if picked:
                 continue
-            chunk = {**chunk, "text": chunk["text"][:remaining]}
+            chunk = {**chunk, "text": truncate_tokens(chunk["text"], remaining)}
+            size = count_tokens(chunk["text"])
         picked.append(chunk)
-        used += len(chunk["text"])
+        used += size
     return picked
 
 
@@ -105,7 +107,7 @@ class TutorNodes:
             query=str(args["query"]), course_id=str(args["course_id"]), unit_ids=list(args["unit_ids"])
         )
         cfg = self._deps.config
-        chunks = select_context(found, top_k=cfg.top_k, min_score=cfg.min_score, char_budget=cfg.context_char_budget)
+        chunks = select_context(found, top_k=cfg.top_k, min_score=cfg.min_score, token_budget=cfg.context_token_budget)
         return {"chunks": chunks}
 
     def route_after_retrieve(self, state: TutorState) -> str:

@@ -185,12 +185,12 @@ def test_negative_without_any_filter_reach_the_model():
     assert [r.case.id for r in rep.false_accepts()] == ["n1", "l1"]
 
 
-def test_context_char_budget_can_cut_the_gold_text():
+def test_context_token_budget_can_cut_the_gold_text():
     long = chunk("d1", "u1", "앞부분 " * 30 + "정답문장", score=0.9)
     case = answerable("q", "q?", "정답문장")
     full = evaluate_retrieval([case], ScriptedRetriever({"q?": [long]}), course_id=COURSE)
     cut = evaluate_retrieval(
-        [case], ScriptedRetriever({"q?": [long]}), course_id=COURSE, config=TutorConfig(context_char_budget=40),
+        [case], ScriptedRetriever({"q?": [long]}), course_id=COURSE, config=TutorConfig(context_token_budget=40),
     )
     assert full.context_hit_rate == 1.0 and cut.context_hit_rate == 0.0
     assert cut.hit_at[1] == 1.0  # 순위로는 찾았으나 모델에는 잘려서 전달됐다
@@ -455,7 +455,7 @@ def test_grid_combines_overlap_budget_and_top_k_with_distinct_names():
     assert len(experiments) == 16 and len({e.name for e in experiments}) == 16
     last = experiments[-1]
     assert last.name == "fixed-200-ov20-b900-k4"
-    assert (last.chunking.overlap_chars, last.tutor.context_char_budget, last.tutor.top_k) == (20, 900, 4)
+    assert (last.chunking.overlap_chars, last.tutor.context_token_budget, last.tutor.top_k) == (20, 900, 4)
 
 
 def test_grid_keeps_short_names_when_nothing_else_varies():
@@ -474,7 +474,7 @@ def test_shared_index_gives_the_same_result_as_a_separate_run():
 def test_cli_accepts_overlap_and_context_budget(capsys):
     assert run_cli("--max-chars", "100", "--overlap", "0%", "10%", "--context-budget", "200", "600") == 0
     out = capsys.readouterr().out
-    assert "fixed-100-ov10-b600" in out and "글자 예산=200, 600" in out
+    assert "fixed-100-ov10-b600" in out and "근거 토큰 예산=200, 600" in out
 
 
 def test_cli_rejects_bad_overlap_and_budget(capsys):
