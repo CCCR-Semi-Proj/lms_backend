@@ -7,7 +7,7 @@ import psycopg
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
-from app.ai.rag.chunking import DocMeta, chunk_markdown
+from app.ai.rag.chunking import DocMeta, chunk_document, format_of
 from app.ai.rag.embedding import Embedder, HashingEmbedder
 from app.backend.auth.accounts import AuthDatabase, use_auth_schema
 
@@ -18,7 +18,7 @@ def process_next_content(db: AuthDatabase, embedder: Embedder) -> bool:
         use_auth_schema(db)
         job = db.execute(
             """
-            SELECT v.doc_id, v.version, v.title, v.source_text, d.unit_id, u.course_id
+            SELECT v.doc_id, v.version, v.title, v.source_text, d.unit_id, d.file_name, u.course_id
             FROM document_versions v
             JOIN documents d ON d.doc_id = v.doc_id
             JOIN units u ON u.unit_id = d.unit_id
@@ -36,7 +36,7 @@ def process_next_content(db: AuthDatabase, embedder: Embedder) -> bool:
             course_id=job["course_id"], title=job["title"],
         )
         try:
-            chunks = chunk_markdown(job["source_text"], meta)
+            chunks = chunk_document(job["source_text"], meta, doc_format=format_of(job["file_name"]))
             if not chunks:
                 raise ValueError("Document has no text chunks")
             vectors = np.asarray(embedder.embed([chunk.text for chunk in chunks]), dtype=float)
