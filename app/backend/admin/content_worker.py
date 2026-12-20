@@ -8,13 +8,14 @@ import psycopg
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
-from app.ai.rag.chunking import DocMeta, chunk_document, format_of
+from app.ai.rag.chunking import ChunkingConfig, DocMeta, chunk_document, format_of
 from app.ai.rag.embedding import Embedder, HashingEmbedder
 from app.ai.rag.factory import EmbeddingConfigError, create_embedder
+from app.ai.settings import SettingsError, load_chunking
 from app.backend.auth.accounts import AuthDatabase, use_auth_schema
 
 
-def process_next_content(db: AuthDatabase, embedder: Embedder) -> bool:
+def process_next_content(db: AuthDatabase, embedder: Embedder, chunking: ChunkingConfig | None = None) -> bool:
     # Processing status is the durable queue; a stopped worker rolls back the locked version.
     with db.transaction():
         use_auth_schema(db)
@@ -38,7 +39,10 @@ def process_next_content(db: AuthDatabase, embedder: Embedder) -> bool:
             course_id=job["course_id"], title=job["title"],
         )
         try:
-            chunks = chunk_document(job["source_text"], meta, doc_format=format_of(job["file_name"]))
+            doc_format = format_of(job["file_name"])
+            # 마크다운은 형식 기본값(제목 단위)을 쓴다
+            config = None if doc_format == "markdown" else chunking
+            chunks = chunk_document(job["source_text"], meta, doc_format=doc_format, config=config)
             if not chunks:
                 raise ValueError("Document has no text chunks")
             vectors = np.asarray(embedder.embed([chunk.text for chunk in chunks]), dtype=float)
@@ -92,12 +96,13 @@ def main() -> None:
     args = parser.parse_args()
     try:
         embedder = HashingEmbedder() if args.local_embeddings else create_embedder()
-    except EmbeddingConfigError as exc:
+        chunking = load_chunking()
+    except (EmbeddingConfigError, SettingsError) as exc:
         parser.error(str(exc))
     with psycopg.connect(autocommit=True, row_factory=dict_row, connect_timeout=5) as db:
         try:
             while True:
-                if not process_next_content(db, embedder):
+                if not process_next_content(db, embedder, chunking):
                     if args.once:
                         return
                     sleep(1)

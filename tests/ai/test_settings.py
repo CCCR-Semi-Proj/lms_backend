@@ -1,0 +1,95 @@
+from types import SimpleNamespace
+
+import pytest
+
+from app.ai import settings
+from app.ai.rag.embedding import HashingEmbedder
+from app.ai.tutor import runtime
+from app.backend.admin import content_worker
+
+NAMES = ["LMS_EMBEDDING_MODEL", "LMS_CHUNK_MAX_CHARS", "LMS_CHUNK_OVERLAP_CHARS", "LMS_RETRIEVAL_TOP_K",
+         "LMS_CONTEXT_TOKEN_BUDGET", "LMS_RETRIEVAL_MIN_SCORE"]
+
+
+@pytest.fixture(autouse=True)
+def clean_env(monkeypatch):
+    for name in NAMES:
+        monkeypatch.delenv(name, raising=False)
+
+
+def test_defaults_are_the_evaluated_values():
+    config, chunking = settings.load_tutor_config(), settings.load_chunking()
+    assert (config.top_k, config.context_token_budget, config.min_score) == (6, 1000, 0.0)
+    assert (chunking.strategy, chunking.max_chars, chunking.overlap_chars) == ("fixed", 300, 60)
+
+
+def test_min_score_default_follows_the_embedding_model(monkeypatch):
+    monkeypatch.setenv("LMS_EMBEDDING_MODEL", "text-embedding-3-large")
+    assert settings.load_tutor_config().min_score == 0.30
+    monkeypatch.setenv("LMS_RETRIEVAL_MIN_SCORE", "0.2")
+    assert settings.load_tutor_config().min_score == 0.2
+
+
+def test_environment_overrides_the_defaults(monkeypatch):
+    for name, value in [("LMS_RETRIEVAL_TOP_K", "3"), ("LMS_CONTEXT_TOKEN_BUDGET", "500"), ("LMS_CHUNK_MAX_CHARS", "100")]:
+        monkeypatch.setenv(name, value)
+    config = settings.load_tutor_config()
+    assert (config.top_k, config.context_token_budget) == (3, 500)
+    assert (settings.load_chunking().max_chars, settings.load_chunking().overlap_chars) == (100, 20)
+
+
+@pytest.mark.parametrize("name, value", [
+    ("LMS_RETRIEVAL_TOP_K", "0"), ("LMS_CONTEXT_TOKEN_BUDGET", "many"), ("LMS_RETRIEVAL_MIN_SCORE", "nan"),
+    ("LMS_CHUNK_MAX_CHARS", "5"), ("LMS_CHUNK_OVERLAP_CHARS", "200"),
+])
+def test_bad_values_are_rejected(monkeypatch, name, value):
+    monkeypatch.setenv(name, value)
+    with pytest.raises(settings.SettingsError):
+        settings.load_tutor_config()
+        settings.load_chunking()
+
+
+def test_retriever_limit_follows_top_k():
+    seen = []
+
+    class DB:
+        def execute(self, query, params=()):
+            seen.append(params)
+            return SimpleNamespace(fetchone=lambda: {"nspname": "public"}, fetchall=lambda: [])
+
+    runtime.DocumentRetriever(DB(), HashingEmbedder(), (), limit=3).search(query="q", course_id="c", unit_ids=["u1"])
+    assert seen[-1][-1] == 3
+
+
+@pytest.mark.parametrize("file_name, strategy", [("a.md", "heading"), ("a.pdf", "fixed"), ("a.txt", "fixed")])
+def test_worker_applies_chunk_settings_only_to_non_markdown(file_name, strategy):
+    rows = []
+
+    class Cursor:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def executemany(self, query, values):
+            rows.extend(values)
+
+    class DB:
+        def execute(self, query, params=()):
+            job = {"doc_id": "d", "version": 1, "title": "t", "unit_id": "u", "course_id": "c",
+                   "file_name": file_name, "source_text": "# 제목\n\n" + "본문 " * 200}
+            return SimpleNamespace(fetchone=lambda: job)
+
+        def cursor(self):
+            return Cursor()
+
+        def transaction(self):
+            from contextlib import nullcontext
+
+            return nullcontext()
+
+    content_worker.process_next_content(DB(), HashingEmbedder(), settings.load_chunking())
+    assert {row[6].obj["strategy"] for row in rows} == {strategy}
+    longest = max(len(row[3]) for row in rows)
+    assert longest <= (300 if strategy == "fixed" else 600)
