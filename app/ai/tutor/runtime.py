@@ -10,6 +10,7 @@ from psycopg import Connection, sql
 from app.ai.rag.embedding import Embedder, HashingEmbedder
 from app.ai.rag.factory import EmbeddingConfigError, create_embedder
 from app.ai.settings import SettingsError, load_tutor_config
+from app.ai.tutor.litellm_llm import LiteLLMTutorModel
 from app.ai.tutor.models import TutorConfig, TutorModelError
 from app.ai.tutor.ports import LLM, Chunk, LLMReply, make_chunk_id
 from app.backend.errors import ApiError
@@ -36,7 +37,8 @@ def get_tutor_runtime() -> TutorRuntime:
     except (EmbeddingConfigError, SettingsError) as exc:
         logging.getLogger(__name__).error("tutor unavailable: %s", exc)
         raise ApiError(503, "TUTOR_UNAVAILABLE", "현재 AI 튜터를 사용할 수 없습니다.") from None
-    return TutorRuntime(embedder=embedder, config=config)
+    # 모델 이름은 DB의 모델 설정(feature_models)에서 온다. 입력 정책과 안전성 검사기가 없으면 모델을 부르지 않는다
+    return TutorRuntime(embedder=embedder, config=config, llm_for_model=LiteLLMTutorModel)
 
 
 class DocumentRetriever:
