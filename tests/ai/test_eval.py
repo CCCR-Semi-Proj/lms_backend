@@ -448,3 +448,35 @@ def test_git_revision_flags_uncommitted_code_including_new_files(tmp_path, monke
     assert git_revision() == clean
     (tmp_path / "app" / "new.py").write_text("y = 2\n", encoding="utf-8")
     assert "커밋되지 않은 변경" in git_revision()
+
+
+def test_grid_combines_overlap_budget_and_top_k_with_distinct_names():
+    experiments = chunking_grid(["fixed"], [100, 200], overlaps=["0", "10%"], budgets=[500, 900], top_ks=[2, 4])
+    assert len(experiments) == 16 and len({e.name for e in experiments}) == 16
+    last = experiments[-1]
+    assert last.name == "fixed-200-ov20-b900-k4"
+    assert (last.chunking.overlap_chars, last.tutor.context_char_budget, last.tutor.top_k) == (20, 900, 4)
+
+
+def test_grid_keeps_short_names_when_nothing_else_varies():
+    assert [e.name for e in chunking_grid(["fixed"], [300])] == ["fixed-300"]
+
+
+def test_shared_index_gives_the_same_result_as_a_separate_run():
+    cases, docs = sample()
+    grid = chunking_grid(["fixed"], [60], budgets=[30, 500])
+    together = run_experiments(grid, docs, cases, course_id=COURSE)
+    apart = [run_experiment(e, docs, cases, course_id=COURSE) for e in grid]
+    assert [(r.chunk_count, r.report.context_hit_rate) for r in together] == [
+        (r.chunk_count, r.report.context_hit_rate) for r in apart]
+
+
+def test_cli_accepts_overlap_and_context_budget(capsys):
+    assert run_cli("--max-chars", "100", "--overlap", "0%", "10%", "--context-budget", "200", "600") == 0
+    out = capsys.readouterr().out
+    assert "fixed-100-ov10-b600" in out and "글자 예산=200, 600" in out
+
+
+def test_cli_rejects_bad_overlap_and_budget(capsys):
+    assert run_cli("--max-chars", "100", "--overlap", "90%") == 2
+    assert run_cli("--context-budget", "0") == 2

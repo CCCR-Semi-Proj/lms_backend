@@ -60,17 +60,52 @@ def run_experiments(
     names = [e.name for e in experiments]
     if len(names) != len(set(names)):
         raise ValueError("experiment names must be unique")
-    return [run_experiment(e, documents, cases, course_id=course_id) for e in experiments]
+    # 청킹과 임베딩이 같으면 색인을 다시 만들지 않는다(튜터 설정만 다른 조합이 많다)
+    indexes: dict[tuple[str, int], InMemoryIndex] = {}
+    results = []
+    for e in experiments:
+        key = (e.chunking.fingerprint, id(e.embedder))
+        if key not in indexes:
+            indexes[key] = build_index(documents, course_id=course_id, chunking=e.chunking, embedder=e.embedder)
+        report = evaluate_retrieval(cases, indexes[key], course_id=course_id, config=e.tutor)
+        results.append(ExperimentResult(e, len(indexes[key]), report))
+    return results
+
+
+def overlap_chars(spec: str | int, max_chars: int) -> int:
+    """겹침 지정값을 글자 수로 바꾼다. "10%"는 max_chars의 10%, 숫자는 글자 수다."""
+    text = str(spec).strip()
+    if text.endswith("%"):
+        return max_chars * int(text[:-1]) // 100
+    return int(text)
 
 
 def chunking_grid(
-    strategies: Sequence[str], max_chars: Sequence[int], *, tutor: TutorConfig | None = None,
-    embedder: Embedder | None = None,
+    strategies: Sequence[str], max_chars: Sequence[int], *, overlaps: Sequence[str | int] = (0,),
+    budgets: Sequence[int] | None = None, top_ks: Sequence[int] | None = None,
+    tutor: TutorConfig | None = None, embedder: Embedder | None = None,
 ) -> list[Experiment]:
-    """청킹 전략 × 최대 글자 수의 모든 조합. 나머지 설정은 고정한다."""
-    base = Experiment("base", tutor=tutor or TutorConfig(), embedder=embedder or HashingEmbedder())
-    return [
-        replace(base, name=f"{s}-{m}", chunking=ChunkingConfig(strategy=s, max_chars=m))
-        for s in strategies
-        for m in max_chars
-    ]
+    """청킹 전략 × 최대 글자 수 × 겹침 × 글자 예산 × top_k의 모든 조합. 나머지 설정은 고정한다.
+
+    이름에는 기본과 다른 항목만 붙는다. 겹침은 0이 아닌 값이 있을 때(-ov), 예산(-b)과 top_k(-k)는 여러 개일 때.
+    """
+    tutor = tutor or TutorConfig()
+    embedder = embedder or HashingEmbedder()
+    budgets = budgets or (tutor.context_char_budget,)
+    top_ks = top_ks or (tutor.top_k,)
+    with_overlap = any(str(o).strip() not in {"0", "0%"} for o in overlaps)
+    experiments = []
+    for s in strategies:
+        for m in max_chars:
+            for o in overlaps:
+                chunking = ChunkingConfig(strategy=s, max_chars=m, overlap_chars=overlap_chars(o, m))
+                for b in budgets:
+                    for k in top_ks:
+                        name = f"{s}-{m}"
+                        name += f"-ov{chunking.overlap_chars}" if with_overlap else ""
+                        name += f"-b{b}" if len(budgets) > 1 else ""
+                        name += f"-k{k}" if len(top_ks) > 1 else ""
+                        experiments.append(Experiment(
+                            name, chunking, replace(tutor, context_char_budget=b, top_k=k), embedder,
+                        ))
+    return experiments

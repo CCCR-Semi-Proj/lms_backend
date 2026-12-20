@@ -44,7 +44,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--course", default="course-eval", help="평가용 과목 ID")
     parser.add_argument("--strategy", nargs="+", default=["fixed"], choices=["heading", "fixed"])
     parser.add_argument("--max-chars", nargs="+", type=int, default=[600])
-    parser.add_argument("--top-k", type=int, default=TutorConfig.top_k)
+    parser.add_argument("--overlap", nargs="+", default=["0"], help='청크 겹침. 글자 수(60) 또는 비율("10%%")')
+    parser.add_argument("--top-k", nargs="+", type=int, default=[TutorConfig.top_k])
+    parser.add_argument("--context-budget", nargs="+", type=int, default=[TutorConfig.context_char_budget],
+                        help="모델에 넘기는 근거 본문의 총 글자 수 상한")
     parser.add_argument("--min-score", type=float, default=TutorConfig.min_score)
     parser.add_argument("--embedder", choices=["hashing", "litellm"], default="hashing")
     parser.add_argument("--embedding-model", default="text-embedding-3-small", help="--embedder litellm일 때 모델 이름")
@@ -66,12 +69,20 @@ def main(argv: list[str] | None = None) -> int:
         print("문제 파일에 오류가 있어 평가를 중단합니다:", *problems, sep="\n- ", file=sys.stderr)
         return 2
 
-    tutor = TutorConfig(top_k=args.top_k, min_score=args.min_score)
+    if min(args.top_k) < 1 or min(args.context_budget) < 1:
+        print("입력 오류: --top-k와 --context-budget은 1 이상이어야 합니다", file=sys.stderr)
+        return 2
+    tutor = TutorConfig(min_score=args.min_score)
+    top_k_text = ", ".join(map(str, args.top_k))
+    budget_text = ", ".join(map(str, args.context_budget))
     embedder = make_embedder(args)
     try:
         results = run_experiments(
-            chunking_grid(args.strategy, args.max_chars, tutor=tutor, embedder=embedder), documents, cases,
-            course_id=args.course,
+            chunking_grid(
+                args.strategy, args.max_chars, overlaps=args.overlap, budgets=args.context_budget,
+                top_ks=args.top_k, tutor=tutor, embedder=embedder,
+            ),
+            documents, cases, course_id=args.course,
         )
     except ValueError as exc:
         print(f"입력 오류: {exc}", file=sys.stderr)
@@ -81,13 +92,13 @@ def main(argv: list[str] | None = None) -> int:
         print(issue_comment(
             results, argv=[a for a in raw_args if a != "--issue-comment"], commit=git_revision(),
             dataset=dataset_hash(args.cases, args.corpus), embedder_id=embedder.model_id, n_cases=len(cases),
-            top_k=args.top_k, min_score=args.min_score, embed_calls=calls,
+            top_k=top_k_text, context_budget=budget_text, min_score=args.min_score, embed_calls=calls,
         ))
         return 1 if any(r.report.scope_leaks for r in results) else 0
     answerable = results[0].report.n_answerable
     negative = results[0].report.n_negative
     print(f"문제 {len(cases)}개 (답할 수 있는 문제 {answerable}, 답하면 안 되는 문제 {negative}), "
-          f"top_k={args.top_k}, min_score={args.min_score}, 임베딩={embedder.model_id}\n")
+          f"top_k={top_k_text}, 글자 예산={budget_text}, min_score={args.min_score}, 임베딩={embedder.model_id}\n")
     print(comparison_table(results))
     if args.details:
         print("\n[min_score 조정 — 첫 설정]\n" + sweep_table(results[0].report, step=2))
