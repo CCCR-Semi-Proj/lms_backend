@@ -119,7 +119,19 @@ uv run --locked alembic -x schema=lms_mvp upgrade head
 uv run --locked python -m app.backend.admin.content_worker --local-embeddings --once
 ```
 
-`--once`를 생략하면 새 작업을 계속 확인합니다. `--local-embeddings`는 개발용 해시 임베딩을 선택합니다. S3 업로드와 운영 임베딩은 별도 연동입니다.
+`--once`를 생략하면 새 작업을 계속 확인합니다. `--local-embeddings`는 개발용 해시 임베딩을 선택합니다. S3 업로드는 별도 연동입니다.
+
+### 임베딩 설정
+
+튜터 API와 문서 작업자는 같은 환경 변수로 임베딩 모델을 정합니다. 설정이 없으면 튜터 API는 503(`TUTOR_UNAVAILABLE`)을 돌려주고 작업자는 시작하지 않습니다.
+
+| 변수 | 로컬 개발 | 배포 |
+|---|---|---|
+| `LMS_EMBEDDING_MODEL` | `hashing` | `text-embedding-3-large` |
+| `LMS_EMBEDDING_DIMENSION` | 비움 | `1536` |
+| `OPENAI_API_KEY` | 비움 | Secrets Manager에서 주입 |
+
+모델이나 차원을 바꾸면 기존 문서는 검색되지 않으므로 다시 처리해야 합니다.
 
 ## 환경 분리
 
