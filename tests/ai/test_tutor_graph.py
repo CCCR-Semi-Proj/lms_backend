@@ -7,7 +7,7 @@ import pytest
 
 from app.ai.tutor.fakes import FakeLLM, FakeRetriever
 from app.ai.tutor.models import NOT_FOUND_MESSAGE, TutorConfig, TutorDeps, TutorModelError, TutorRequest
-from app.ai.tutor.nodes import SEARCH_TOOL_POLICY, select_context, verify_citations
+from app.ai.tutor.nodes import SEARCH_TOOL_POLICY, estimate_input_tokens, select_context, verify_citations
 from app.ai.tutor.ports import Chunk, LLMReply, make_chunk_id
 from app.ai.tutor.service import run_tutor
 from app.safety.harness.context import ActiveExam, build_context
@@ -156,7 +156,7 @@ def test_answer_without_valid_citation_is_not_found(cite):
 
 def test_only_provided_chunks_are_cited():
     class MixedLLM:
-        def generate(self, *, question, chunks, max_output_tokens):
+        def generate(self, *, prompt, question, chunks, max_output_tokens):
             return LLMReply("답", (chunks[0]["chunk_id"], "doc-made-up:1:9"), 100, 50)
 
     deps, _, _ = make_deps(llm=MixedLLM())
@@ -296,3 +296,20 @@ def test_verify_citations_dedupes_and_keeps_model_order():
 
 def replace_score(c: Chunk, score: float) -> Chunk:
     return {**c, "score": score}
+
+
+def test_the_model_receives_exactly_the_prompt_that_was_counted():
+    deps, _, llm = make_deps()
+    hooks_seen = []
+    factory = deps.hooks_factory
+
+    def spy(ctx):
+        hooks = factory(ctx)
+        original = hooks.before_model
+        hooks.before_model = lambda estimate, limit: (hooks_seen.append((estimate, limit)), original(estimate, limit))[1]
+        return hooks
+
+    ask("S3 객체 스토리지가 뭐예요?", replace(deps, hooks_factory=spy))
+    (call,), (seen,) = llm.calls, hooks_seen
+    assert seen == (estimate_input_tokens(call["prompt"], deps.config.token_margin), call["max_output_tokens"])
+    assert "[근거]" in call["prompt"] and call["question"] in call["prompt"]

@@ -5,10 +5,13 @@
 노드마다 요청 하나의 HarnessHooks를 쓰므로 노드는 요청마다 새로 만든다.
 """
 
+import math
 from collections.abc import Sequence
 
+from app.ai.tokens import count_tokens
 from app.ai.tutor.models import NOT_FOUND_MESSAGE, TutorDeps, TutorModelError
 from app.ai.tutor.ports import Chunk
+from app.ai.tutor.prompting import build_tutor_prompt
 from app.ai.tutor.state import CitationDict, TutorState
 from app.safety.harness.context import Feature, HarnessContext
 from app.safety.harness.hooks import HarnessHooks, ToolPolicy
@@ -47,9 +50,12 @@ def select_context(chunks: Sequence[Chunk], *, top_k: int, min_score: float, cha
     return picked
 
 
-def estimate_input_tokens(question: str, chunks: Sequence[Chunk], overhead: int) -> int:
-    """입력 토큰 추정. 글자 1개를 토큰 1개로 보는 보수적 값이다(한국어 기준). 정산은 실제 사용량으로 한다."""
-    return len(question) + sum(len(c["text"]) for c in chunks) + overhead
+def estimate_input_tokens(prompt: str, margin: float) -> int:
+    """호출 전 입력 토큰 추정: 보낼 프롬프트를 세고 여유분을 더한다.
+
+    여유분은 API가 메시지에 붙이는 형식 토큰과 모델별 토크나이저 차이를 덮는다. 정산은 실제 사용량으로 한다.
+    """
+    return math.ceil(count_tokens(prompt) * (1 + margin))
 
 
 def verify_citations(cited_ids: Sequence[str], provided: Sequence[Chunk]) -> list[Chunk]:
@@ -110,11 +116,13 @@ class TutorNodes:
         cfg = self._deps.config
         chunks = state["chunks"]
         question = state["safe_message"]
-        permit = self._hooks.before_model(
-            estimate_input_tokens(question, chunks, cfg.prompt_overhead_tokens), cfg.max_output_tokens
-        )
+        # 먼저 조립하고, 센 문자열을 그대로 모델에 보낸다
+        prompt = build_tutor_prompt(question, chunks)
+        permit = self._hooks.before_model(estimate_input_tokens(prompt, cfg.token_margin), cfg.max_output_tokens)
         try:
-            reply = self._deps.llm.generate(question=question, chunks=chunks, max_output_tokens=cfg.max_output_tokens)
+            reply = self._deps.llm.generate(
+                prompt=prompt, question=question, chunks=chunks, max_output_tokens=cfg.max_output_tokens
+            )
         except BaseException as exc:
             # 실패·취소 모두 예약한 호출을 정산한다. 사용량을 모르면 하네스가 이후 호출을 막는다
             self._hooks.fail_model(permit)

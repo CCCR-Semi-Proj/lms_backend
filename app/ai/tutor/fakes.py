@@ -50,8 +50,9 @@ class FakeLLM:
         self.answer, self.cite, self.usage, self.error, self.model = answer, cite, usage, error, model
         self.calls: list[dict[str, object]] = []
 
-    def generate(self, *, question: str, chunks: Sequence[Chunk], max_output_tokens: int) -> LLMReply:
+    def generate(self, *, prompt: str, question: str, chunks: Sequence[Chunk], max_output_tokens: int) -> LLMReply:
         self.calls.append({
+            "prompt": prompt,
             "question": question,
             "chunk_ids": [c["chunk_id"] for c in chunks],
             "context_chars": sum(len(c["text"]) for c in chunks),
