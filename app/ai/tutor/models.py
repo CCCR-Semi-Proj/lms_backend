@@ -24,7 +24,7 @@ class TutorConfig:
     min_score: float = 0.0  # 이보다 낮은 점수의 청크는 근거로 쓰지 않는다
     context_char_budget: int = 1500  # 모델에 주는 근거 본문의 총 글자 수 상한
     max_output_tokens: int = 500
-    prompt_overhead_tokens: int = 800  # 지시문(prompts.py의 TUTOR_PROMPT)과 청크 머리줄 등 고정 분량의 추정치
+    token_margin: float = 0.15  # 호출 전 입력 토큰 추정에 더하는 비율
 
 
 @dataclass(frozen=True)

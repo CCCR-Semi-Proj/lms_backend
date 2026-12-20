@@ -47,6 +47,12 @@ class LLMReply:
 
 
 class LLM(Protocol):
-    """근거 청크만으로 답하는 모델. 프롬프트 조립은 구현 쪽에서 한다."""
+    """근거 청크만으로 답하는 모델.
 
-    def generate(self, *, question: str, chunks: Sequence[Chunk], max_output_tokens: int) -> LLMReply: ...
+    prompt는 호출자가 조립해 토큰을 센 입력이다. 구현은 이 문자열을 바꾸거나 덧붙이지 않고 보내고,
+    max_output_tokens를 모델 API의 답변 상한으로 전달해야 한다. question과 chunks는 참고용이다.
+    """
+
+    def generate(
+        self, *, prompt: str, question: str, chunks: Sequence[Chunk], max_output_tokens: int,
+    ) -> LLMReply: ...

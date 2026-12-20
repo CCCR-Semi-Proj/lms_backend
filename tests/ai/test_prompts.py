@@ -51,12 +51,6 @@ def test_json_example_braces_survive_because_there_is_no_templating():
     assert '{"answer": "학습자에게 보여줄 답변", "cited_chunk_ids": ["근거 ID", "근거 ID"]}' in built
 
 
-def test_token_overhead_estimate_covers_the_instruction_text():
-    """지시문이 길어져 사전 토큰 예산 추정(prompt_overhead_tokens)보다 커지면 실패한다. 청크 머리줄은 60자로 본다."""
-    config = TutorConfig()
-    assert len(TUTOR_PROMPT.text) + config.top_k * 60 <= config.prompt_overhead_tokens
-
-
 # ---------- 조립 ----------
 
 

@@ -96,7 +96,7 @@ class MeteredTutorModel:
         self.runtime = runtime
         self.usage: dict | None = None
 
-    def generate(self, *, question: str, chunks: Sequence[Chunk], max_output_tokens: int) -> LLMReply:
+    def generate(self, *, prompt: str, question: str, chunks: Sequence[Chunk], max_output_tokens: int) -> LLMReply:
         runtime = self.runtime
         if (
             runtime.llm_for_model is None
@@ -117,7 +117,7 @@ class MeteredTutorModel:
         model_id = config["model_id"]
         model = runtime.llm_for_model(model_id)
         started = monotonic()
-        reply = model.generate(question=question, chunks=chunks, max_output_tokens=max_output_tokens)
+        reply = model.generate(prompt=prompt, question=question, chunks=chunks, max_output_tokens=max_output_tokens)
         latency_ms = round((monotonic() - started) * 1000)
         input_tokens, output_tokens = reply.input_tokens, reply.output_tokens
         if any(value is not None and (type(value) is not int or value < 0) for value in (input_tokens, output_tokens)):
