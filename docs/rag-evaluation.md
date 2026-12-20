@@ -111,6 +111,12 @@ uv run python -m app.ai.eval --cases app/ai/eval/sample/cases.jsonl --corpus app
     --strategy fixed --max-chars 300 600 900 --details
 ```
 
+`--overlap`(글자 수 또는 `10%`), `--context-budget`, `--top-k`, `--max-chars`에는 값을 여러 개 줄 수 있고 모든 조합을 한 번에 비교한다.
+
+```bash
+uv run python -m app.ai.eval --cases ... --corpus ... --max-chars 500 600 --overlap 0% 10% --context-budget 1500 2400
+```
+
 `--details`는 첫 설정의 `min_score` 표와 실패 문제 목록을 함께 출력한다. 범위 위반이 있으면 종료 코드가 1이고, 문제 파일 오류는 2다.
 
 ### 실제 임베딩으로 재기
@@ -151,6 +157,5 @@ report = evaluate_tutor(cases, deps, course_id="saa")   # deps = 운영과 같�
 ## 7. 지금의 한계
 
 - 실제 자료와 그 질문 파일은 저장소에 없다(`eval_data/private/`, 로컬 전용). `sample/`은 형식을 보이는 최소 예시이며 여기서 나온 숫자는 의미가 없다.
-- CLI에는 겹침(overlap)과 글자 예산(`context_char_budget`) 옵션이 아직 없다.
 - 평가 코퍼스는 `.pdf`(파일명의 "N장"이 단원이 된다, `app/ai/eval/pdf_loader.py`) 또는 머리말이 있는 `.md`다. PDF는 `pypdf`로 텍스트만 뽑으므로 제목 구조가 없어 `heading` 전략은 `.md`에서만 비교한다.
 - 청킹은 형식별로 다르다(`chunk_document`). `.md`는 `heading`·`fixed`를 비교할 수 있고, PDF는 `fixed`만 된다(`heading`을 주면 입력 오류). 청크에는 PDF의 쪽 번호(`page_start`, `page_end`)가 남는다.
