@@ -3,7 +3,7 @@
 모델 이름만 바꿔 공급자를 바꾼다("text-embedding-3-small" → OpenAI, "bedrock/amazon.titan-embed-text-v2:0" → Bedrock 등).
 공급자별 인증은 LiteLLM이 환경 변수에서 읽는다(OpenAI는 OPENAI_API_KEY). 키를 코드나 저장소에 넣지 않는다.
 
-litellm은 선택 의존성(`uv sync --group eval`)이라 실제로 부를 때만 가져온다.
+litellm은 불러오는 데 시간이 걸려 실제로 부를 때만 가져온다.
 """
 
 from collections.abc import Callable, Sequence
@@ -30,6 +30,7 @@ class LiteLLMEmbedder:
         batch_size: int = 64,
         max_attempts: int = 3,
         retry_wait: float = 1.0,
+        timeout: float | None = None,
         embed_fn: Callable[..., Any] | None = None,
     ) -> None:
         if batch_size < 1:
@@ -38,6 +39,7 @@ class LiteLLMEmbedder:
         self._requested_dimension = dimension
         self._dimension = dimension
         self._batch_size = batch_size
+        self._timeout = timeout
         self._embed_fn = embed_fn
         self._call = retry(
             stop=stop_after_attempt(max_attempts), wait=wait_fixed(retry_wait),
@@ -66,12 +68,14 @@ class LiteLLMEmbedder:
     def _request(self, batch: list[str]) -> np.ndarray:
         embed_fn = self._embed_fn
         if embed_fn is None:
-            import litellm  # 선택 의존성
+            import litellm  # 불러오는 데 시간이 걸려 쓸 때 가져온다
 
             embed_fn = litellm.embedding
         kwargs: dict[str, Any] = {"model": self.model, "input": batch}
         if self._requested_dimension is not None:
             kwargs["dimensions"] = self._requested_dimension
+        if self._timeout is not None:
+            kwargs["timeout"] = self._timeout
         response = embed_fn(**kwargs)
         items = sorted(response.data, key=lambda item: _field(item, "index"))
         if len(items) != len(batch):

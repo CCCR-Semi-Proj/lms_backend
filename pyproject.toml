@@ -6,6 +6,7 @@ dependencies = [
     "alembic>=1.16,<2",
     "fastapi>=0.115,<1",
     "langgraph>=1.3.4",
+    "litellm>=1.114.2",
     "numpy>=2.4.6",
     "psycopg[binary]>=3.2,<4",
     "pwdlib[argon2]>=0.3,<1",
@@ -21,7 +22,6 @@ dev = [
     "pytest>=8,<10",
 ]
 eval = [
-    "litellm>=1.114.2",
     "pypdf>=7.4.2",
 ]
 

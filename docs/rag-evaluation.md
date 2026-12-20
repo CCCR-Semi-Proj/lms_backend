@@ -125,7 +125,7 @@ uv run python -m app.ai.eval --cases ... --corpus ... --max-chars 500 600 --over
 LiteLLM으로 부르므로 `--embedding-model`만 바꿔 공급자를 바꾼다(OpenAI는 `text-embedding-3-small` 등, Bedrock은 `bedrock/...` 형식).
 
 ```bash
-uv sync --group eval                      # litellm 설치(선택 의존성)
+uv sync --group eval                      # PDF 읽기(pypdf) 설치
 echo 'OPENAI_API_KEY=...' >> .env         # .env는 git에서 제외되어 있다. 키를 명령줄이나 코드에 쓰지 않는다
 uv run python -m app.ai.eval --cases ... --corpus ... --embedder litellm --embedding-model text-embedding-3-small \
     --strategy fixed --max-chars 300 600 900

@@ -1,3 +1,4 @@
+import logging
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from secrets import token_hex
@@ -7,8 +8,10 @@ import numpy as np
 from psycopg import Connection, sql
 
 from app.ai.rag.embedding import Embedder, HashingEmbedder
+from app.ai.rag.factory import EmbeddingConfigError, create_embedder
 from app.ai.tutor.models import TutorModelError
 from app.ai.tutor.ports import LLM, Chunk, LLMReply, make_chunk_id
+from app.backend.errors import ApiError
 from app.safety.harness.context import HarnessContext
 from app.safety.harness.hooks import InputPolicy
 from app.safety.harness.input_checks import mask_pii
@@ -25,7 +28,12 @@ class TutorRuntime:
 
 
 def get_tutor_runtime() -> TutorRuntime:
-    return TutorRuntime()
+    try:
+        embedder = create_embedder()
+    except EmbeddingConfigError as exc:
+        logging.getLogger(__name__).error("tutor unavailable: %s", exc)
+        raise ApiError(503, "TUTOR_UNAVAILABLE", "현재 AI 튜터를 사용할 수 없습니다.") from None
+    return TutorRuntime(embedder=embedder)
 
 
 class DocumentRetriever:
@@ -37,7 +45,11 @@ class DocumentRetriever:
     def search(self, *, query: str, course_id: str, unit_ids: Sequence[str]) -> list[Chunk]:
         if not unit_ids:
             return []
-        vector = np.asarray(self.embedder.embed([query]), dtype=np.float32)
+        try:
+            vector = np.asarray(self.embedder.embed([query]), dtype=np.float32)
+        except Exception as exc:  # 공급자 오류(인증, 네트워크, 한도). 튜터는 사용 불가로 응답한다
+            logging.getLogger(__name__).error("query embedding failed: %s", type(exc).__name__)
+            raise TutorModelError("Query embedding failed") from exc
         if vector.shape != (1, self.embedder.dimension) or not np.isfinite(vector).all():
             raise TutorModelError("Invalid query embedding")
         if not np.any(vector):
