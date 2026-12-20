@@ -22,7 +22,7 @@ class TutorConfig:
 
     top_k: int = 4
     min_score: float = 0.0  # 이보다 낮은 점수의 청크는 근거로 쓰지 않는다
-    context_char_budget: int = 1500  # 모델에 주는 근거 본문의 총 글자 수 상한
+    context_token_budget: int = 750  # 모델에 주는 근거 본문의 총 토큰 수 상한. 평가로 조정한다
     max_output_tokens: int = 500
     token_margin: float = 0.15  # 호출 전 입력 토큰 추정에 더하는 비율
 

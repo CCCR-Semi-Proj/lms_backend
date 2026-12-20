@@ -5,6 +5,7 @@ from datetime import UTC, datetime
 
 import pytest
 
+from app.ai.tokens import count_tokens
 from app.ai.tutor.fakes import FakeLLM, FakeRetriever
 from app.ai.tutor.models import NOT_FOUND_MESSAGE, TutorConfig, TutorDeps, TutorModelError, TutorRequest
 from app.ai.tutor.nodes import SEARCH_TOOL_POLICY, estimate_input_tokens, select_context, verify_citations
@@ -244,7 +245,7 @@ def test_long_chunks_are_trimmed_so_the_token_budget_holds():
     long_chunk = chunk("doc-long", "saa-u1", "S3 객체 스토리지 " * 2000)  # 약 2만 글자
     deps, _, llm = make_deps(chunks=[long_chunk])
     result = ask("S3 객체 스토리지가 뭐예요?", deps)
-    assert result.status == "answered" and llm.calls[0]["context_chars"] <= TutorConfig().context_char_budget
+    assert result.status == "answered" and llm.calls[0]["context_tokens"] <= TutorConfig().context_token_budget
 
 
 def test_token_budget_exceeded_by_actual_usage_blocks_the_answer():
@@ -277,15 +278,17 @@ def test_skipping_input_check_is_refused_by_the_hooks():
 
 def test_select_context_orders_by_score_and_respects_top_k_and_budget():
     a, b, c = (replace_score(chunk("d", "u", "가" * 100, no=i), s) for i, s in ((1, 0.5), (2, 0.9), (3, 0.7)))
-    picked = select_context([a, b, c], top_k=2, min_score=0.0, char_budget=1000)
+    size = count_tokens("가" * 100)
+    picked = select_context([a, b, c], top_k=2, min_score=0.0, token_budget=size * 10)
     assert [x["chunk_no"] for x in picked] == [2, 3]
-    assert [x["chunk_no"] for x in select_context([a, b, c], top_k=3, min_score=0.0, char_budget=150)] == [2]
-    assert select_context([a], top_k=3, min_score=0.6, char_budget=1000) == []
+    assert [x["chunk_no"] for x in select_context([a, b, c], top_k=3, min_score=0.0, token_budget=size * 3 // 2)] == [2]
+    assert select_context([a], top_k=3, min_score=0.6, token_budget=size * 10) == []
 
 
 def test_select_context_trims_a_first_chunk_longer_than_the_budget():
-    picked = select_context([replace_score(chunk("d", "u", "가" * 500), 0.9)], top_k=1, min_score=0.0, char_budget=100)
-    assert len(picked[0]["text"]) == 100
+    text = "가용 영역은 한 리전 안에서 장애가 격리된 영역입니다. " * 30
+    (picked,) = select_context([replace_score(chunk("d", "u", text), 0.9)], top_k=1, min_score=0.0, token_budget=100)
+    assert 0 < count_tokens(picked["text"]) <= 100 and text.startswith(picked["text"])
 
 
 def test_verify_citations_dedupes_and_keeps_model_order():

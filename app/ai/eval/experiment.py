@@ -85,13 +85,13 @@ def chunking_grid(
     budgets: Sequence[int] | None = None, top_ks: Sequence[int] | None = None,
     tutor: TutorConfig | None = None, embedder: Embedder | None = None,
 ) -> list[Experiment]:
-    """청킹 전략 × 최대 글자 수 × 겹침 × 글자 예산 × top_k의 모든 조합. 나머지 설정은 고정한다.
+    """청킹 전략 × 최대 글자 수 × 겹침 × 근거 토큰 예산 × top_k의 모든 조합. 나머지 설정은 고정한다.
 
     이름에는 기본과 다른 항목만 붙는다. 겹침은 0이 아닌 값이 있을 때(-ov), 예산(-b)과 top_k(-k)는 여러 개일 때.
     """
     tutor = tutor or TutorConfig()
     embedder = embedder or HashingEmbedder()
-    budgets = budgets or (tutor.context_char_budget,)
+    budgets = budgets or (tutor.context_token_budget,)
     top_ks = top_ks or (tutor.top_k,)
     with_overlap = any(str(o).strip() not in {"0", "0%"} for o in overlaps)
     experiments = []
@@ -106,6 +106,6 @@ def chunking_grid(
                         name += f"-b{b}" if len(budgets) > 1 else ""
                         name += f"-k{k}" if len(top_ks) > 1 else ""
                         experiments.append(Experiment(
-                            name, chunking, replace(tutor, context_char_budget=b, top_k=k), embedder,
+                            name, chunking, replace(tutor, context_token_budget=b, top_k=k), embedder,
                         ))
     return experiments

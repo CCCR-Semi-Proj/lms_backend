@@ -97,7 +97,7 @@ def issue_comment(
         f"- 명령: `{shlex.join(['python', '-m', 'app.ai.eval', *argv])}`",
         f"- 코드 커밋: {commit}",
         f"- 데이터 해시: `{dataset}` (질문 {n_cases}개: 답할 수 있는 {first.n_answerable}, 답하면 안 되는 {first.n_negative})",
-        f"- 임베딩: `{embedder_id}`, top_k={top_k}, 글자 예산={context_budget}, min_score={min_score}",
+        f"- 임베딩: `{embedder_id}`, top_k={top_k}, 근거 토큰 예산={context_budget}, min_score={min_score}",
     ]
     if embed_calls is not None:
         lines.append(f"- 임베딩 호출: 새로 {embed_calls[0]}건, 캐시 {embed_calls[1]}건")
