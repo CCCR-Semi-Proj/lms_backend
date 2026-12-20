@@ -20,9 +20,9 @@ class TutorConfig:
     LIM-TOKEN-01(요청당 4000토큰)을 넘지 않게 근거 분량과 출력 상한을 작게 잡았다.
     """
 
-    top_k: int = 4
+    top_k: int = 6
     min_score: float = 0.0  # 이보다 낮은 점수의 청크는 근거로 쓰지 않는다
-    context_token_budget: int = 750  # 모델에 주는 근거 본문의 총 토큰 수 상한. 평가로 조정한다
+    context_token_budget: int = 1000  # 모델에 주는 근거 본문의 총 토큰 수 상한
     max_output_tokens: int = 500
     token_margin: float = 0.15  # 호출 전 입력 토큰 추정에 더하는 비율
 

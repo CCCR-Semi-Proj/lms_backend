@@ -133,6 +133,18 @@ uv run --locked python -m app.backend.admin.content_worker --local-embeddings --
 
 모델이나 차원을 바꾸면 기존 문서는 검색되지 않으므로 다시 처리해야 합니다.
 
+### 검색 설정
+
+비워 두면 검색 평가(#72)로 정한 값을 씁니다. 청크 설정은 마크다운이 아닌 문서(PDF, 평문)에만 적용하며, 바꾸면 문서를 다시 처리해야 합니다.
+
+| 변수 | 기본값 |
+|---|---|
+| `LMS_CHUNK_MAX_CHARS` | 300 |
+| `LMS_CHUNK_OVERLAP_CHARS` | 60 |
+| `LMS_RETRIEVAL_TOP_K` | 6 |
+| `LMS_CONTEXT_TOKEN_BUDGET` | 1000 |
+| `LMS_RETRIEVAL_MIN_SCORE` | `text-embedding-3-large`는 0.30, 그 밖은 0.0 |
+
 ## 환경 분리
 
 로컬은 .env를 사용합니다. AWS에서는 프라이빗 서브넷의 RDS PostgreSQL Multi-AZ를 대상으로

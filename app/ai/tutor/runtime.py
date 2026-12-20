@@ -9,7 +9,8 @@ from psycopg import Connection, sql
 
 from app.ai.rag.embedding import Embedder, HashingEmbedder
 from app.ai.rag.factory import EmbeddingConfigError, create_embedder
-from app.ai.tutor.models import TutorModelError
+from app.ai.settings import SettingsError, load_tutor_config
+from app.ai.tutor.models import TutorConfig, TutorModelError
 from app.ai.tutor.ports import LLM, Chunk, LLMReply, make_chunk_id
 from app.backend.errors import ApiError
 from app.safety.harness.context import HarnessContext
@@ -21,6 +22,7 @@ from app.safety.harness.output_checks import ExamSemanticChecker, SemanticChecke
 @dataclass(frozen=True)
 class TutorRuntime:
     embedder: Embedder = field(default_factory=HashingEmbedder)
+    config: TutorConfig = field(default_factory=TutorConfig)
     llm_for_model: Callable[[str], LLM] | None = None
     input_policy: InputPolicy | None = None
     semantic_checker: SemanticChecker | None = None
@@ -30,14 +32,18 @@ class TutorRuntime:
 def get_tutor_runtime() -> TutorRuntime:
     try:
         embedder = create_embedder()
-    except EmbeddingConfigError as exc:
+        config = load_tutor_config()
+    except (EmbeddingConfigError, SettingsError) as exc:
         logging.getLogger(__name__).error("tutor unavailable: %s", exc)
         raise ApiError(503, "TUTOR_UNAVAILABLE", "현재 AI 튜터를 사용할 수 없습니다.") from None
-    return TutorRuntime(embedder=embedder)
+    return TutorRuntime(embedder=embedder, config=config)
 
 
 class DocumentRetriever:
-    def __init__(self, db: Connection, embedder: Embedder, registered_names: tuple[str, ...]) -> None:
+    def __init__(
+        self, db: Connection, embedder: Embedder, registered_names: tuple[str, ...], limit: int = TutorConfig.top_k,
+    ) -> None:
+        self.limit = limit
         self.db = db
         self.embedder = embedder
         self.registered_names = registered_names
@@ -82,10 +88,13 @@ class DocumentRetriever:
                 )
                 SELECT *, 1 - distance AS score FROM scored
                 WHERE distance < 1
-                ORDER BY distance, doc_id, doc_version, chunk_no LIMIT 4
+                ORDER BY distance, doc_id, doc_version, chunk_no LIMIT %s
                 """
             ).format(vector_schema=sql.Identifier(extension["nspname"])),
-            (course_id, list(unit_ids), self.embedder.dimension, str(vector[0].tolist()), self.embedder.model_id),
+            (
+                course_id, list(unit_ids), self.embedder.dimension, str(vector[0].tolist()), self.embedder.model_id,
+                self.limit,
+            ),
         ).fetchall()
         return [
             Chunk(
