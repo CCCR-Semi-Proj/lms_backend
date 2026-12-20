@@ -19,6 +19,10 @@ dev = [
     "httpx2>=2.18.1",
     "pytest>=8,<10",
 ]
+eval = [
+    "litellm>=1.114.2",
+    "pypdf>=7.4.2",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

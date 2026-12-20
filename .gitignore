@@ -11,3 +11,6 @@ __pycache__/
 *.db
 .idea/
 .vscode/
+
+# 평가용 비공개 자료(저작권 자료, 변환 결과, 평가 결과). 저장소에 올리지 않는다
+eval_data/private/
