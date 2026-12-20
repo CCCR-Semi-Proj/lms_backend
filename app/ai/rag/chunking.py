@@ -1,4 +1,10 @@
-"""마크다운 문서를 검색용 청크로 나눈다.
+"""문서를 검색용 청크로 나눈다. 어떻게 나눌지는 문서 형식이 정한다.
+
+진입점은 chunk_document다. 형식은 파일 확장자로 정한다(format_of).
+- markdown(.md, .markdown): chunk_markdown. 아래 전략 중 설정한 것을 쓴다(기본 heading).
+- pdf(쪽 목록): chunk_pdf. 머리말·꼬리말을 지우고 길이로 나누며 쪽 번호를 기록한다.
+- text(그 밖, 그리고 쪽 정보 없이 문자열로 온 pdf): chunk_plain. 길이로만 나눈다.
+PDF 파일에서 쪽별 텍스트를 뽑는 일은 이 모듈이 하지 않는다. 앞 단계가 한다.
 
 순수 함수다. 같은 입력과 같은 설정이면 항상 같은 결과를 돌려준다. 그래서 같은 문서 버전을 다시 처리해도
 `(doc_id, doc_version, chunk_no)`가 같은 청크를 가리키고 중복이 생기지 않는다.
@@ -14,11 +20,17 @@
 import hashlib
 import json
 import re
+from bisect import bisect_right
+from collections import Counter
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass
+from pathlib import PurePath
 
 # DB는 chunk_no >= 0을 허용한다. 명세와 프론트 예시가 1부터 쓰므로 1에서 시작한다(확정 전).
 FIRST_CHUNK_NO = 1
 STRATEGIES = ("heading", "fixed")
+FORMATS = ("markdown", "pdf", "text")
+_PAGE_MARK = re.compile(r"^\s*Page\s+\d+\s+of\s+\d+\s*$", re.IGNORECASE)
 
 _HEADING = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
 _FENCE = re.compile(r"^\s*(```|~~~)")
@@ -80,6 +92,87 @@ class ChunkDraft:
     chunk_no: int
     text: str
     source: dict  # jsonb 객체: title, heading_path, strategy, chunking 등
+
+
+def format_of(file_name: str) -> str:
+    """파일 확장자로 문서 형식을 정한다. 모르는 확장자는 text다. 내용은 보지 않는다."""
+    suffix = PurePath(file_name).suffix.lower()
+    if suffix in {".md", ".markdown"}:
+        return "markdown"
+    return "pdf" if suffix == ".pdf" else "text"
+
+
+def chunk_document(
+    content: str | Sequence[str], meta: DocMeta, *, doc_format: str, config: ChunkingConfig | None = None,
+) -> list[ChunkDraft]:
+    """형식에 맞는 함수로 나눈다. content는 본문 문자열이고, pdf는 쪽별 텍스트 목록도 받는다.
+
+    config를 생략하면 형식별 기본 설정을 쓴다. 평가에서는 config를 넘겨 비교한다.
+    """
+    if doc_format not in FORMATS:
+        raise ValueError(f"doc_format must be one of {FORMATS}, got {doc_format!r}")
+    if not isinstance(content, str):
+        if doc_format != "pdf":
+            raise ValueError("page lists are only supported for pdf")
+        return chunk_pdf(content, meta, config)
+    if doc_format == "markdown":
+        return chunk_markdown(content, meta, config)
+    return chunk_plain(content, meta, config)  # 쪽 정보가 없는 pdf도 평문으로 다룬다
+
+
+def chunk_plain(text: str, meta: DocMeta, config: ChunkingConfig | None = None) -> list[ChunkDraft]:
+    """구조를 가정하지 않고 길이로만 나눈다."""
+    config = _fixed_only(config, "text")
+    return chunk_markdown(text, meta, config)  # fixed 전략은 마크다운 문법을 해석하지 않는다
+
+
+def chunk_pdf(pages: Sequence[str], meta: DocMeta, config: ChunkingConfig | None = None) -> list[ChunkDraft]:
+    """쪽별 텍스트를 받아 머리말·꼬리말을 지우고 길이로 나눈다. source에 page_start, page_end를 남긴다(1부터)."""
+    config = _fixed_only(config, "pdf")
+    cleaned = strip_page_furniture([page.replace("\r\n", "\n").replace("\r", "\n").split("\n") for page in pages])
+    parts: list[str] = []
+    starts: list[int] = []  # parts[i]가 body에서 시작하는 위치
+    numbers: list[int] = []  # parts[i]의 원래 쪽 번호. 빈 쪽이 있어도 번호는 유지한다
+    offset = 0
+    for number, lines in enumerate(cleaned, start=1):
+        part = "\n".join(line.rstrip() for line in lines).strip()
+        if part:
+            parts.append(part)
+            starts.append(offset)
+            numbers.append(number)
+            offset += len(part) + 1
+    body = "\n".join(parts)
+    base = {"title": meta.title, "strategy": config.strategy, "chunking": config.fingerprint, "heading_path": []}
+    drafts = []
+    for i, (text, start, end) in enumerate(_fixed_chunks(body, config)):
+        first = start + len(body[start:end]) - len(body[start:end].lstrip())
+        last = first + len(text) - 1
+        source = {
+            **base, "start": start, "end": end,
+            "page_start": numbers[bisect_right(starts, first) - 1],
+            "page_end": numbers[bisect_right(starts, last) - 1],
+        }
+        drafts.append(ChunkDraft(
+            meta.doc_id, meta.doc_version, meta.unit_id, meta.course_id, FIRST_CHUNK_NO + i, text, source,
+        ))
+    return drafts
+
+
+def strip_page_furniture(pages: list[list[str]]) -> list[list[str]]:
+    """쪽 번호 표시와, 절반 이상의 쪽에 똑같이 나오는 줄(머리말·꼬리말)을 지운다. 3쪽 미만이면 번호만 지운다."""
+    counts: Counter[str] = Counter()
+    for lines in pages:
+        counts.update({ln.strip() for ln in lines if ln.strip()})
+    repeated = {line for line, n in counts.items() if len(pages) >= 3 and n * 2 >= len(pages)}
+    return [[ln for ln in lines if not _PAGE_MARK.match(ln) and ln.strip() not in repeated] for lines in pages]
+
+
+def _fixed_only(config: ChunkingConfig | None, doc_format: str) -> ChunkingConfig:
+    if config is None:
+        return ChunkingConfig(strategy="fixed")
+    if config.strategy != "fixed":
+        raise ValueError(f"{doc_format} 문서는 fixed 전략만 지원합니다(제목 구조가 없습니다)")
+    return config
 
 
 def chunk_markdown(text: str, meta: DocMeta, config: ChunkingConfig | None = None) -> list[ChunkDraft]:
