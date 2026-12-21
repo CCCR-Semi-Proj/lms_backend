@@ -1,4 +1,5 @@
 from hashlib import sha256
+from json import loads
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, Header, Path, Query, Request
@@ -31,6 +32,17 @@ router = APIRouter(
 
 async def request_body_hash(request: Request) -> str:
     return sha256(await request.body()).hexdigest()
+
+
+def log_approval_context(
+    request: Request,
+    result: Appeal | BlockReport | AppealDecisionAccepted | ReportDecisionAccepted | JSONResponse,
+) -> None:
+    data = loads(result.body) if isinstance(result, JSONResponse) else result.model_dump()
+    item = data.get("item", data)
+    request.state.approval_id = item["id"]
+    request.state.thread_id = item["threadId"]
+    request.state.exam_session_id = item.get("context", {}).get("examSessionId")
 
 
 def require_instructor(user: Annotated[User, Depends(get_current_user)]) -> User:
@@ -78,10 +90,12 @@ def file_appeal(
     request_hash: Annotated[str, Depends(request_body_hash)],
     idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
 ) -> Appeal | JSONResponse:
-    return idempotent_response(
+    result = idempotent_response(
         db, learner.id, "POST /appeals", idempotency_key, request_hash, 200,
         lambda: create_appeal(db, learner.id, body, get_request_id(request)),
     )
+    log_approval_context(request, result)
+    return result
 
 
 @router.get("/hitl/appeals", response_model=list[Appeal], response_model_exclude_none=True)
@@ -113,10 +127,13 @@ def file_appeal_decision(
         db, instructor, request, appeal_course(db, appeal_id), "appeal", appeal_id,
         "담당 과목의 이의신청만 결정할 수 있습니다.",
     )
-    return idempotent_response(
+    request.state.approval_id = appeal_id
+    result = idempotent_response(
         db, instructor.id, f"POST /hitl/appeals/{appeal_id}/decision", idempotency_key, request_hash, 202,
         lambda: decide_appeal(db, instructor.id, appeal_id, body, get_request_id(request)),
     )
+    log_approval_context(request, result)
+    return result
 
 
 @router.get("/block-reports", response_model=list[BlockReport], response_model_exclude_none=True)
@@ -129,14 +146,16 @@ def list_block_reports(learner: Learner, db: AuthDatabase) -> list[BlockReport]:
     responses={status: {"model": ApiErrorBody} for status in (400, 404, 409, 422)},
 )
 def file_block_report(
-    body: CreateBlockReport, learner: Learner, db: AuthDatabase,
+    body: CreateBlockReport, learner: Learner, db: AuthDatabase, request: Request,
     request_hash: Annotated[str, Depends(request_body_hash)],
     idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
 ) -> BlockReport | JSONResponse:
-    return idempotent_response(
+    result = idempotent_response(
         db, learner.id, "POST /block-reports", idempotency_key, request_hash, 200,
         lambda: create_block_report(db, learner, body),
     )
+    log_approval_context(request, result)
+    return result
 
 
 @router.get("/hitl/block-reports", response_model=list[BlockReport], response_model_exclude_none=True)
@@ -162,7 +181,10 @@ def file_block_report_decision(
         db, instructor, request, report_course(db, report_id), "block_report", report_id,
         "담당 과목의 차단 신고만 결정할 수 있습니다.",
     )
-    return idempotent_response(
+    request.state.approval_id = report_id
+    result = idempotent_response(
         db, instructor.id, f"POST /hitl/block-reports/{report_id}/decision", idempotency_key, request_hash, 202,
         lambda: decide_block_report(db, instructor, report_id, body, get_request_id(request)),
     )
+    log_approval_context(request, result)
+    return result

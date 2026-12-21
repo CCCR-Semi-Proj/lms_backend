@@ -219,6 +219,9 @@ def ask_tutor(
         completed_unit_ids=[row["id"] for row in units if row["completed"]],
         active_exam=active, current_unit_id=body.unitId,
     )
+    request.state.thread_id = ctx.thread_id
+    request.state.trace_id = ctx.trace_id
+    request.state.exam_session_id = ctx.exam_session_id
     try:
         snapshot = load_rule_snapshot(db)
     except RuleConfigError:

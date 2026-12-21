@@ -29,6 +29,7 @@ def receive_vision_event(body: VisionMessage, learner: Learner, db: AuthDatabase
     ).fetchone()
     if exam is None or exam["status"] != "in_progress":
         raise closed_session()
+    request.state.exam_session_id = body.exam_session_id
     membership = db.execute(
         "SELECT 1 FROM course_memberships WHERE user_id = %s AND course_id = %s FOR KEY SHARE",
         (learner.id, exam["course_id"]),

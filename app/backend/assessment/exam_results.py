@@ -48,6 +48,7 @@ def require_owned_exam(
     if exam is None:
         raise ApiError(404, "NOT_FOUND", "시험 세션을 찾을 수 없습니다.")
 
+    request.state.exam_session_id = exam_id
     membership_lock = "FOR KEY SHARE" if for_submission else ""
     membership = db.execute(
         f"SELECT 1 FROM course_memberships WHERE user_id = %s AND course_id = %s {membership_lock}",

@@ -1,3 +1,4 @@
+import re
 from secrets import token_hex
 
 from fastapi import HTTPException, Request, Response
@@ -20,7 +21,8 @@ class ApiError(HTTPException):
 def get_request_id(request: Request) -> str:
     request_id = getattr(request.state, "request_id", None)
     if request_id is None:
-        request_id = request.headers.get("X-Request-Id") or f"req_{token_hex(8)}"
+        supplied = request.headers.get("X-Request-Id", "")
+        request_id = supplied if re.fullmatch(r"[!-~]{1,255}", supplied) else f"req_{token_hex(8)}"
         request.state.request_id = request_id
     return request_id
 
