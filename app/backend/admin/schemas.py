@@ -45,7 +45,7 @@ class ContentDocument(BaseModel):
     unitTitle: str
     version: int
     s3Key: str
-    status: Literal["uploaded", "processing", "completed", "failed"]
+    status: Literal["uploaded", "pending", "processing", "completed", "failed"]
     chunkCount: int
     error: str | None = None
     attempts: int
@@ -58,7 +58,7 @@ class RegisterContent(BaseModel):
     fileName: SummaryText = ""
     title: SummaryText | None = None
     unitId: RequiredText
-    body: Annotated[str, StringConstraints(max_length=500_000, pattern=r"^[^\x00]*$")] | None = None
+    body: Annotated[str, StringConstraints(max_length=500_000, pattern=r"^[^\x00]*$")]
 
 
 class AdminUser(User):

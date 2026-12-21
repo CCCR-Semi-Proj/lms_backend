@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
 from secrets import token_urlsafe
+from unittest.mock import Mock
 from uuid import uuid4
 
 import jwt
@@ -12,6 +13,7 @@ import psycopg
 import pytest
 from alembic import command
 from alembic.config import Config
+from botocore.exceptions import ClientError
 from fastapi.testclient import TestClient
 from psycopg import sql
 from psycopg.rows import dict_row
@@ -20,7 +22,7 @@ from app.ai.rag.embedding import HashingEmbedder
 from app.ai.tutor.fakes import FakeAux, FakeLLM
 from app.ai.tutor.models import TutorConfig
 from app.ai.tutor.runtime import TutorRuntime, get_tutor_runtime
-from app.backend.admin import content_worker, system_status
+from app.backend.admin import content_storage, content_worker, router as admin_router, system_status
 from app.backend.auth import accounts, bootstrap_admin
 from app.backend.auth.security import JWT_ALGORITHM, issue_access_token, password_hash
 from app.backend.hitl import review_worker
@@ -2778,7 +2780,34 @@ def test_vision_state_deadlines_use_opened_at_until_heartbeats_arrive():
 
 
 @pytest.fixture
-def content_processing_admin(managed_users):
+def content_s3(monkeypatch):
+    objects = {}
+    s3 = Mock()
+    s3.get_bucket_versioning.return_value = {"Status": "Enabled"}
+
+    def put_object(*, Bucket, Key, Body, ContentType):
+        assert Bucket == "lms-content-test"
+        assert ContentType == "text/markdown; charset=utf-8"
+        version_id = uuid4().hex
+        objects[Bucket, Key, version_id] = Body
+        return {"VersionId": version_id}
+
+    def get_object(*, Bucket, Key, VersionId):
+        return {"Body": BytesIO(objects[Bucket, Key, VersionId])}
+
+    def delete_object(*, Bucket, Key, VersionId):
+        del objects[Bucket, Key, VersionId]
+
+    s3.put_object.side_effect = put_object
+    s3.get_object.side_effect = get_object
+    s3.delete_object.side_effect = delete_object
+    monkeypatch.setenv("LMS_CONTENT_BUCKET", "lms-content-test")
+    monkeypatch.setattr(content_storage, "s3_client", lambda: s3)
+    return s3, objects
+
+
+@pytest.fixture
+def content_processing_admin(managed_users, content_s3):
     client, db, admin, learner = managed_users
     db.execute("""
         INSERT INTO units (unit_id, course_id, sort_order, title)
@@ -2792,49 +2821,69 @@ def run_content_job(embedder):
         return content_worker.process_next_content(db, embedder)
 
 
-def test_admin_document_registration_and_worker_persist_only_versioned_chunks(content_processing_admin, monkeypatch):
+def test_admin_document_registration_and_worker_persist_only_versioned_chunks(
+    content_processing_admin, content_s3, monkeypatch,
+):
     client, db, admin, learner = content_processing_admin
+    _, objects = content_s3
     url = "/api/v1/admin/contents"
-    payload = {"fileName": "guide.md", "title": "Network guide", "unitId": "network"}
+    original = "# Routes\n\nPrivate test source about routing tables."
+    payload = {"fileName": "guide.md", "title": "Network guide", "unitId": "network", "body": original}
     assert client.post(url, json=payload).status_code == 401
     assert client.post(url, headers=learner, json=payload).status_code == 403
     assert client.post(url, headers=admin, json={**payload, "fileName": ""}).json()["code"] == "EMPTY_FILE"
     assert client.post(url, headers=admin, json={**payload, "unitId": "none"}).json()["code"] == "INVALID_UNIT"
     assert client.post(url, headers=admin, json={**payload, "body": " \n"}).json()["code"] == "EMPTY_FILE"
+    assert client.post(url, headers=admin, json={"fileName": "guide.md", "unitId": "network"}).status_code == 400
 
     waiting = client.post(url, headers=admin, json=payload)
     assert waiting.status_code == 200, waiting.text
     waiting = waiting.json()
-    assert (waiting["version"], waiting["status"], waiting["attempts"]) == (1, "uploaded", 0)
-    body = "# Routes\n\nPrivate test source about routing tables."
-    queued = client.post(url, headers=admin, json={**payload, "body": body})
+    assert (waiting["version"], waiting["status"], waiting["attempts"]) == (1, "pending", 0)
+    assert waiting["s3Key"] == f"raw/network/{waiting['docId']}.md"
+    edited = "# Updated routes\n\n새 버전 본문."
+    queued = client.post(url, headers=admin, json={**payload, "body": edited})
     assert queued.status_code == 200, queued.text
     queued = queued.json()
     assert (queued["docId"], queued["version"], queued["status"], queued["attempts"]) == (
-        waiting["docId"], 2, "processing", 1,
+        waiting["docId"], 2, "pending", 0,
     )
+    assert queued["s3Key"] == waiting["s3Key"]
     other = client.post(url, headers=admin, json={**payload, "unitId": "storage"})
     assert other.status_code == 200
     assert other.json()["docId"] != queued["docId"]
+
+    rows = db.execute("""
+        SELECT s3_bucket, s3_key, s3_version_id, source_text FROM document_versions
+        WHERE doc_id = %s ORDER BY version
+    """, (queued["docId"],)).fetchall()
+    assert all(row[3] is None for row in rows)
+    assert [objects[row[:3]] for row in rows] == [original.encode(), edited.encode()]
+    assert db.execute("SELECT count(*) FROM document_chunks").fetchone() == (0,)
+    assert db.execute("SELECT count(*) FROM sections").fetchone() == (0,)
+    assert client.post(f"{url}/{queued['docId']}/reprocess", headers=admin).json()["code"] == "ALREADY_PROCESSING"
 
     monkeypatch.setattr(sys, "argv", ["content_worker", "--local-embeddings", "--once"])
     content_worker.main()
     response = client.get(url, headers=admin)
     assert "Private test source" not in response.text
     versions = {row["version"]: row for row in response.json() if row["docId"] == queued["docId"]}
-    assert versions[1] == waiting
-    assert versions[2]["status"] == "completed" and versions[2]["chunkCount"] == 1
-    version, unit_id, chunk, vector, source = db.execute(
-        "SELECT doc_version, unit_id, body, embedding::text, source FROM document_chunks",
-    ).fetchone()
-    assert (version, unit_id) == (2, "network")
+    assert {(row["status"], row["chunkCount"], row["attempts"]) for row in versions.values()} == {
+        ("completed", 1, 1)
+    }
+    chunks = db.execute("""
+        SELECT doc_version, body, embedding::text, source FROM document_chunks
+        WHERE doc_id = %s ORDER BY doc_version
+    """, (queued["docId"],)).fetchall()
+    version, chunk, vector, source = chunks[0]
+    assert version == 1 and "새 버전 본문." in chunks[1][1]
     assert "Private test source about routing tables." in chunk
     assert len(json.loads(vector)) == 256
     assert (source["title"], source["heading_path"], source["strategy"]) == ("Network guide", ["Routes"], "heading")
     assert db.execute(
         "SELECT source_text, embedding_model_id FROM document_versions WHERE doc_id = %s AND version = 2",
         (queued["docId"],),
-    ).fetchone() == (body, "hashing-v1")
+    ).fetchone() == (None, "hashing-v1")
     assert client.post(f"{url}/{queued['docId']}/reprocess", headers=admin).json()["code"] == "CONTENT_NOT_FAILED"
     audits = client.get("/api/v1/admin/audit-logs", headers=admin).json()
     assert len(audits) == 3 and all(row["action"] == "content.upload" for row in audits)
@@ -2889,7 +2938,7 @@ def test_content_worker_failure_and_concurrent_retry_replace_chunks_atomically(c
 def test_concurrent_document_registrations_allocate_versions_for_one_document(content_processing_admin):
     client, db, admin, _ = content_processing_admin
     url = "/api/v1/admin/contents"
-    payload = {"fileName": "shared.md", "unitId": "network"}
+    payload = {"fileName": "shared.md", "unitId": "network", "body": "# Shared"}
     with ThreadPoolExecutor(max_workers=2) as workers:
         pending = [workers.submit(client.post, url, headers=admin, json=payload) for _ in range(2)]
         responses = [call.result() for call in pending]
@@ -2898,3 +2947,52 @@ def test_concurrent_document_registrations_allocate_versions_for_one_document(co
     assert rows[0]["docId"] == rows[1]["docId"]
     assert sorted(row["version"] for row in rows) == [1, 2]
     assert db.execute("SELECT count(*) FROM documents").fetchone() == (1,)
+
+
+def test_content_upload_failures_do_not_register_a_document(content_processing_admin, content_s3, monkeypatch):
+    client, db, admin, _ = content_processing_admin
+    s3, objects = content_s3
+    url = "/api/v1/admin/contents"
+    payload = {"fileName": "failure.md", "unitId": "network", "body": "# Routes"}
+
+    monkeypatch.delenv("LMS_CONTENT_BUCKET", raising=False)
+    assert client.post(url, headers=admin, json=payload).json()["code"] == "CONTENT_STORAGE_UNAVAILABLE"
+    s3.get_bucket_versioning.assert_not_called()
+    monkeypatch.setenv("LMS_CONTENT_BUCKET", "lms-content-test")
+
+    s3.get_bucket_versioning.return_value = {"Status": "Suspended"}
+    assert client.post(url, headers=admin, json=payload).status_code == 503
+    s3.put_object.assert_not_called()
+    s3.get_bucket_versioning.return_value = {"Status": "Enabled"}
+
+    put_object = s3.put_object.side_effect
+    s3.put_object.side_effect = ClientError({"Error": {"Code": "AccessDenied", "Message": "internal"}}, "PutObject")
+    response = client.post(url, headers=admin, json=payload)
+    assert response.status_code == 503
+    assert "internal" not in response.text
+    s3.put_object.side_effect = put_object
+
+    def fail_audit(*args, **kwargs):
+        raise RuntimeError("Simulated pre-commit failure")
+
+    monkeypatch.setattr(admin_router, "audit_change", fail_audit)
+    with pytest.raises(RuntimeError, match="Simulated pre-commit failure"):
+        client.post(url, headers=admin, json=payload)
+    s3.delete_object.assert_called_once()
+    assert objects == {}
+    assert db.execute("SELECT count(*) FROM documents").fetchone() == (0,)
+    assert db.execute("SELECT count(*) FROM document_versions").fetchone() == (0,)
+
+
+def test_content_worker_preserves_legacy_db_source_processing(content_processing_admin, content_s3):
+    _, db, _, _ = content_processing_admin
+    s3, _ = content_s3
+    db.execute("""
+        INSERT INTO documents VALUES ('doc-legacy', 'network', 'guide.md');
+        INSERT INTO document_versions (
+            doc_id, version, title, s3_key, status, attempts, source_text, updated_at
+        ) VALUES ('doc-legacy', 1, 'Guide', 'planned-key', 'processing', 1, 'A legacy guide.', now());
+    """)
+    assert run_content_job(HashingEmbedder()) is True
+    s3.get_object.assert_not_called()
+    assert db.execute("SELECT status, attempts FROM document_versions").fetchone() == ("completed", 1)

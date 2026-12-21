@@ -112,16 +112,20 @@ uv run --locked python -m app.safety.vision.worker
 
 작업자는 5초마다 진행 중인 시험을 확인하고 자리 확인 상태의 변경을 기록합니다. `--once`를 붙이면 한 번만 확인하고 종료합니다. 관제 API는 과목별 알람 조건을 보여 주며, 외부 알림 전달과 벤치마크 데이터는 연동 전입니다.
 
-## 학습 자료 전처리 작업자
+## 학습 자료 업로드와 전처리 작업자
 
-개발 환경에서는 최신 Alembic 리비전을 적용한 뒤 `POST /api/v1/admin/contents`에 `fileName`, `unitId`, 선택적 `title`, Markdown `body`를 보냅니다. 다음 명령으로 대기 문서를 청킹·임베딩하고 PostgreSQL에 저장할 수 있습니다.
+1. S3 버킷의 버전 관리를 활성화하고 API 환경의 `LMS_CONTENT_BUCKET`에 버킷 이름을 지정합니다. AWS SDK가 사용할 리전과 IAM 역할을 배포 환경에 설정합니다.
+2. API 역할에는 해당 버킷의 `s3:GetBucketVersioning`과 `raw/*` 객체의 `s3:PutObject`, `s3:DeleteObjectVersion`이 필요합니다. 작업자 역할에는 같은 객체의 `s3:GetObjectVersion`을 부여합니다. DB가 참조하는 S3 버전은 버킷 수명 주기 정책에서 보존합니다.
+3. Alembic 마이그레이션을 적용한 뒤 새 API와 작업자를 배포합니다. `POST /api/v1/admin/contents`에 `fileName`, `unitId`, 선택적 `title`, Markdown `body`를 보냅니다. API는 원본을 `raw/<unitId>/<docId>.md`에 올리고 PostgreSQL에 `pending` 버전 메타데이터를 저장합니다. 학습 화면의 본문은 `sections:import`에서 등록합니다.
 
 ```powershell
 uv run --locked alembic -x schema=lms_mvp upgrade head
 uv run --locked python -m app.backend.admin.content_worker --local-embeddings --once
 ```
 
-`--once`를 생략하면 새 작업을 계속 확인합니다. `--local-embeddings`는 개발용 해시 임베딩을 선택합니다. S3 업로드는 별도 연동입니다.
+`--once`를 생략하면 새 작업을 계속 확인합니다. `--local-embeddings`는 개발용 해시 임베딩을 선택합니다. 작업자는 DB에 기록된 버킷·객체 키·버전 ID를 사용해 업로드 당시의 원본을 읽습니다. 전환 전에 DB 본문으로 등록한 작업도 처리합니다.
+
+DB 커밋 결과가 불확실하거나 S3 응답이 유실된 경우에는 DB에 연결되지 않은 S3 버전이 남을 수 있습니다. 정리할 때는 먼저 `document_versions`의 `s3_bucket`, `s3_key`, `s3_version_id`를 대조해 해당 버전의 참조 여부를 확인합니다.
 
 ### 임베딩 설정
 

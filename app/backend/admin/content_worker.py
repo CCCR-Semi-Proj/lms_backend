@@ -1,6 +1,6 @@
 import argparse
-import logging
 import json
+import logging
 from time import sleep
 
 import numpy as np
@@ -12,20 +12,24 @@ from app.ai.rag.chunking import ChunkingConfig, DocMeta, chunk_document, format_
 from app.ai.rag.embedding import Embedder, HashingEmbedder
 from app.ai.rag.factory import EmbeddingConfigError, create_embedder
 from app.ai.settings import SettingsError, load_chunking
+from app.backend.admin.content_storage import read_markdown
 from app.backend.auth.accounts import AuthDatabase, use_auth_schema
+from app.observability import configure_app_logging
 
 
 def process_next_content(db: AuthDatabase, embedder: Embedder, chunking: ChunkingConfig | None = None) -> bool:
-    # Processing status is the durable queue; a stopped worker rolls back the locked version.
+    # A stopped worker rolls back the locked job and another worker can pick it up.
     with db.transaction():
         use_auth_schema(db)
         job = db.execute(
             """
-            SELECT v.doc_id, v.version, v.title, v.source_text, d.unit_id, d.file_name, u.course_id
+            SELECT v.doc_id, v.version, v.title, v.source_text, v.status, v.s3_bucket, v.s3_key, v.s3_version_id,
+                   d.unit_id, d.file_name, u.course_id
             FROM document_versions v
             JOIN documents d ON d.doc_id = v.doc_id
             JOIN units u ON u.unit_id = d.unit_id
-            WHERE v.status = 'processing' AND v.source_text IS NOT NULL
+            WHERE (v.status = 'pending' AND v.s3_version_id IS NOT NULL)
+               OR (v.status = 'processing' AND (v.source_text IS NOT NULL OR v.s3_version_id IS NOT NULL))
             ORDER BY v.updated_at, v.doc_id, v.version
             LIMIT 1 FOR NO KEY UPDATE OF v SKIP LOCKED
             """
@@ -34,15 +38,26 @@ def process_next_content(db: AuthDatabase, embedder: Embedder, chunking: Chunkin
             return False
 
         key = (job["doc_id"], job["version"])
+        if job["status"] == "pending":
+            db.execute(
+                "UPDATE document_versions SET status = 'processing', attempts = attempts + 1 "
+                "WHERE doc_id = %s AND version = %s",
+                key,
+            )
         meta = DocMeta(
             doc_id=job["doc_id"], doc_version=job["version"], unit_id=job["unit_id"],
             course_id=job["course_id"], title=job["title"],
         )
         try:
-            doc_format = format_of(job["file_name"])
+            if job["s3_version_id"] is not None:
+                source_text = read_markdown(job["s3_bucket"], job["s3_key"], job["s3_version_id"])
+                doc_format = "markdown"
+            else:
+                source_text = job["source_text"]
+                doc_format = format_of(job["file_name"])
             # 마크다운은 형식 기본값(제목 단위)을 쓴다
             config = None if doc_format == "markdown" else chunking
-            chunks = chunk_document(job["source_text"], meta, doc_format=doc_format, config=config)
+            chunks = chunk_document(source_text, meta, doc_format=doc_format, config=config)
             if not chunks:
                 raise ValueError("Document has no text chunks")
             vectors = np.asarray(embedder.embed([chunk.text for chunk in chunks]), dtype=float)
@@ -87,7 +102,8 @@ def process_next_content(db: AuthDatabase, embedder: Embedder, chunking: Chunkin
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Process staged Markdown in the local development database.")
+    configure_app_logging()
+    parser = argparse.ArgumentParser(description="Process queued learning documents.")
     parser.add_argument(
         "--local-embeddings", action="store_true",
         help="Use the local hashing embedder instead of LMS_EMBEDDING_MODEL.",

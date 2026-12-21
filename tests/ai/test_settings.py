@@ -79,7 +79,8 @@ def test_worker_applies_chunk_settings_only_to_non_markdown(file_name, strategy)
     class DB:
         def execute(self, query, params=()):
             job = {"doc_id": "d", "version": 1, "title": "t", "unit_id": "u", "course_id": "c",
-                   "file_name": file_name, "source_text": "# 제목\n\n" + "본문 " * 200}
+                   "file_name": file_name, "source_text": "# 제목\n\n" + "본문 " * 200,
+                   "status": "processing", "s3_version_id": None}
             return SimpleNamespace(fetchone=lambda: job)
 
         def cursor(self):
