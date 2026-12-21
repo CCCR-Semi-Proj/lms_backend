@@ -1,3 +1,4 @@
+import logging
 from hashlib import sha256
 from secrets import token_hex
 from typing import Annotated
@@ -8,6 +9,7 @@ from fastapi.responses import JSONResponse
 from psycopg.types.json import Jsonb
 
 from app.backend.admin.audit import read_audit_logs
+from app.backend.admin.content_storage import ContentStorageError
 from app.backend.admin.contents import read_contents, register_document, reprocess_document
 from app.backend.admin.harness_monitoring import read_review_queue, read_security_incidents
 from app.backend.admin.harness_rules import read_harness_rule_versions, read_harness_rules, update_harness_rule
@@ -129,15 +131,19 @@ def list_contents(admin: Admin, db: AuthDatabase) -> list[ContentDocument]:
 
 @router.post(
     "/contents", response_model=ContentDocument, response_model_exclude_none=True,
-    responses={400: {"model": ApiErrorBody}, 409: {"model": ApiErrorBody}},
+    responses={400: {"model": ApiErrorBody}, 409: {"model": ApiErrorBody}, 503: {"model": ApiErrorBody}},
 )
 def upload_content(body: RegisterContent, admin: Admin, db: AuthDatabase, request: Request) -> ContentDocument:
-    document = register_document(db, body)
     fields = {"version", "status", "attempts", "s3Key"}
-    audit_change(
-        db, admin, request, "content.upload", f"{document.docId} v{document.version}",
-        None, document.model_dump(include=fields), target_type="document_version",
-    )
+    try:
+        with register_document(db, body) as document:
+            audit_change(
+                db, admin, request, "content.upload", f"{document.docId} v{document.version}",
+                None, document.model_dump(include=fields), target_type="document_version",
+            )
+    except ContentStorageError as exc:
+        logging.getLogger(__name__).warning("Content upload unavailable: %s", exc)
+        raise ApiError(503, "CONTENT_STORAGE_UNAVAILABLE", "현재 자료 원본을 저장할 수 없습니다.") from None
     db.commit()
     return document
 

@@ -84,7 +84,8 @@ def test_worker_marks_a_provider_failure_instead_of_crashing():
         def execute(self, query, params=()):
             executed.append(str(query))
             job = {"doc_id": "d", "version": 1, "title": "t", "unit_id": "u", "course_id": "c",
-                   "file_name": "a.md", "source_text": "# 제목\n\n본문"}
+                   "file_name": "a.md", "source_text": "# 제목\n\n본문",
+                   "status": "processing", "s3_version_id": None}
             return SimpleNamespace(fetchone=lambda: job)
 
         def transaction(self):
