@@ -35,6 +35,18 @@ _EXCERPT_CHARS = 200
 def select_context(chunks: Sequence[Chunk], *, top_k: int, min_score: float, token_budget: int) -> list[Chunk]:
     """점수 높은 순으로 top_k개, 토큰 예산 안에서 고른다. 첫 청크가 예산보다 길면 잘라서 쓴다."""
     ranked = sorted((c for c in chunks if c["score"] >= min_score), key=lambda c: c["score"], reverse=True)
+    return _take(ranked, top_k, token_budget)
+
+
+def select_ranked_context(chunks: Sequence[Chunk], *, top_k: int, token_budget: int) -> list[Chunk]:
+    """검색기가 정한 순서(벡터와 키워드 순위를 합친 순서)를 바꾸지 않고 top_k개를 토큰 예산 안에서 고른다.
+
+    점수 하한은 검색기가 질문 단위로 적용한다. 청크별 점수로 다시 정렬하거나 거르면 키워드로 찾은 청크가 빠진다.
+    """
+    return _take(list(chunks), top_k, token_budget)
+
+
+def _take(ranked: Sequence[Chunk], top_k: int, token_budget: int) -> list[Chunk]:
     picked: list[Chunk] = []
     used = 0
     for chunk in ranked[:top_k]:
@@ -107,7 +119,10 @@ class TutorNodes:
             query=str(args["query"]), course_id=str(args["course_id"]), unit_ids=list(args["unit_ids"])
         )
         cfg = self._deps.config
-        chunks = select_context(found, top_k=cfg.top_k, min_score=cfg.min_score, token_budget=cfg.context_token_budget)
+        if cfg.keyword_search:
+            chunks = select_ranked_context(found, top_k=cfg.top_k, token_budget=cfg.context_token_budget)
+        else:
+            chunks = select_context(found, top_k=cfg.top_k, min_score=cfg.min_score, token_budget=cfg.context_token_budget)
         return {"chunks": chunks}
 
     def route_after_retrieve(self, state: TutorState) -> str:

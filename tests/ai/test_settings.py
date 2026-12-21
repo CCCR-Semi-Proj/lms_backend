@@ -8,7 +8,7 @@ from app.ai.tutor import runtime
 from app.backend.admin import content_worker
 
 NAMES = ["LMS_EMBEDDING_MODEL", "LMS_CHUNK_MAX_CHARS", "LMS_CHUNK_OVERLAP_CHARS", "LMS_RETRIEVAL_TOP_K",
-         "LMS_CONTEXT_TOKEN_BUDGET", "LMS_RETRIEVAL_MIN_SCORE"]
+         "LMS_CONTEXT_TOKEN_BUDGET", "LMS_RETRIEVAL_MIN_SCORE", "LMS_RETRIEVAL_KEYWORD"]
 
 
 @pytest.fixture(autouse=True)
@@ -93,3 +93,16 @@ def test_worker_applies_chunk_settings_only_to_non_markdown(file_name, strategy)
     assert {row[6].obj["strategy"] for row in rows} == {strategy}
     longest = max(len(row[3]) for row in rows)
     assert longest <= (300 if strategy == "fixed" else 600)
+
+
+def test_keyword_search_is_on_by_default_and_can_be_turned_off(monkeypatch):
+    assert settings.load_tutor_config().keyword_search is True
+    for value in ("false", "0", "off"):
+        monkeypatch.setenv("LMS_RETRIEVAL_KEYWORD", value)
+        assert settings.load_tutor_config().keyword_search is False
+
+
+def test_keyword_flag_rejects_other_values(monkeypatch):
+    monkeypatch.setenv("LMS_RETRIEVAL_KEYWORD", "maybe")
+    with pytest.raises(settings.SettingsError):
+        settings.load_tutor_config()
