@@ -41,14 +41,28 @@ def get_tutor_runtime() -> TutorRuntime:
     return TutorRuntime(embedder=embedder, config=config, llm_for_model=LiteLLMTutorModel)
 
 
+# 벡터와 키워드 검색이 각각 후보 몇 개까지 순위를 매기는지, 순위 결합(RRF)의 상수
+VECTOR_CANDIDATES = 50
+KEYWORD_CANDIDATES = 50
+RRF_K = 60
+
+
 class DocumentRetriever:
     def __init__(
         self, db: Connection, embedder: Embedder, registered_names: tuple[str, ...], limit: int = TutorConfig.top_k,
+        *, keyword: bool = False, min_score: float = 0.0,
     ) -> None:
+        """keyword를 켜면 벡터 순위와 키워드 순위를 RRF로 합쳐 limit개를 돌려준다.
+
+        이때 min_score는 질문 단위로 적용한다. 가장 높은 벡터 점수가 min_score보다 낮으면 근거가 없는 질문으로 보고
+        아무것도 돌려주지 않는다(청크별로 거르면 키워드로 찾은 청크가 빠진다). 끄면 예전처럼 벡터 순위 limit개다.
+        """
         self.limit = limit
         self.db = db
         self.embedder = embedder
         self.registered_names = registered_names
+        self.keyword = keyword
+        self.min_score = min_score
 
     def search(self, *, query: str, course_id: str, unit_ids: Sequence[str]) -> list[Chunk]:
         if not unit_ids:
@@ -70,6 +84,8 @@ class DocumentRetriever:
         ).fetchone()
         if not extension:
             raise TutorModelError("Vector extension unavailable")
+        if self.keyword:
+            return self._hybrid(query, vector, course_id, unit_ids, extension["nspname"])
         rows = self.db.execute(
             sql.SQL(
                 """
@@ -107,6 +123,72 @@ class DocumentRetriever:
             )
             for row in rows
         ]
+
+    def _hybrid(self, query: str, vector: np.ndarray, course_id: str, unit_ids: Sequence[str], schema: str) -> list[Chunk]:
+        rows = self.db.execute(
+            sql.SQL(
+                """
+                WITH latest AS (
+                    SELECT DISTINCT ON (v.doc_id) v.doc_id, v.version, v.title, v.embedding_model_id
+                    FROM document_versions v
+                    JOIN documents d USING (doc_id)
+                    JOIN units u USING (unit_id)
+                    WHERE u.course_id = %s AND u.unit_id = ANY(%s::text[]) AND v.status = 'completed'
+                    ORDER BY v.doc_id, v.version DESC
+                ), scope AS (
+                    SELECT c.doc_id, c.doc_version, c.chunk_no, c.unit_id, c.body, l.title, c.search_vec,
+                        CASE WHEN {vector_schema}.vector_dims(c.embedding) = %s THEN
+                            c.embedding OPERATOR({vector_schema}.<=>) %s::{vector_schema}.vector
+                        END AS distance
+                    FROM latest l JOIN document_chunks c ON c.doc_id = l.doc_id AND c.doc_version = l.version
+                    WHERE l.embedding_model_id = %s
+                ), vec AS (
+                    SELECT doc_id, doc_version, chunk_no, 1 - distance AS score,
+                        row_number() OVER (ORDER BY distance, doc_id, doc_version, chunk_no) AS rn
+                    FROM scope WHERE distance < 1
+                    ORDER BY distance, doc_id, doc_version, chunk_no LIMIT %s
+                ), q AS (
+                    SELECT to_tsquery('simple', array_to_string(ARRAY(SELECT DISTINCT unnest(search_tokens(%s))), ' | ')) AS query
+                ), kw AS (
+                    SELECT s.doc_id, s.doc_version, s.chunk_no,
+                        row_number() OVER (
+                            ORDER BY ts_rank(s.search_vec, q.query) DESC, s.doc_id, s.doc_version, s.chunk_no
+                        ) AS rn
+                    FROM scope s, q WHERE s.search_vec @@ q.query
+                    ORDER BY ts_rank(s.search_vec, q.query) DESC, s.doc_id, s.doc_version, s.chunk_no LIMIT %s
+                ), fused AS (
+                    SELECT doc_id, doc_version, chunk_no, sum(1.0 / (%s + rn)) AS rrf
+                    FROM (
+                        SELECT doc_id, doc_version, chunk_no, rn FROM vec
+                        UNION ALL SELECT doc_id, doc_version, chunk_no, rn FROM kw
+                    ) ranked
+                    GROUP BY doc_id, doc_version, chunk_no
+                )
+                SELECT s.doc_id, s.doc_version, s.chunk_no, s.unit_id, s.body, s.title,
+                    coalesce(1 - s.distance, 0) AS score, (SELECT max(score) FROM vec) AS best
+                FROM fused f JOIN scope s USING (doc_id, doc_version, chunk_no)
+                ORDER BY f.rrf DESC, s.doc_id, s.doc_version, s.chunk_no LIMIT %s
+                """
+            ).format(vector_schema=sql.Identifier(schema)),
+            (
+                course_id, list(unit_ids), self.embedder.dimension, str(vector[0].tolist()), self.embedder.model_id,
+                VECTOR_CANDIDATES, query, KEYWORD_CANDIDATES, RRF_K, self.limit,
+            ),
+        ).fetchall()
+        if not rows:
+            return []
+        best = rows[0]["best"]
+        if self.min_score > 0 and (best is None or best < self.min_score):
+            return []
+        return [self._chunk(row) for row in rows]
+
+    def _chunk(self, row: dict) -> Chunk:
+        return Chunk(
+            chunk_id=make_chunk_id(row["doc_id"], row["doc_version"], row["chunk_no"]),
+            unit_id=row["unit_id"], doc_id=row["doc_id"], doc_version=row["doc_version"],
+            chunk_no=row["chunk_no"], title=self._mask(row["title"]), text=self._mask(row["body"]),
+            score=max(float(row["score"]), 0.0),
+        )
 
     def _mask(self, text: str) -> str:
         return mask_secrets(mask_pii(text, self.registered_names).text)[0]

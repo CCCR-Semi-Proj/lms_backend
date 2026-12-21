@@ -7,6 +7,7 @@
 | LMS_RETRIEVAL_TOP_K | 6 | 다음 요청부터 |
 | LMS_CONTEXT_TOKEN_BUDGET | 1000 | 다음 요청부터 |
 | LMS_RETRIEVAL_MIN_SCORE | 임베딩 모델에 따라 | 다음 요청부터 |
+| LMS_RETRIEVAL_KEYWORD | true | 다음 요청부터. false면 벡터 검색만 쓴다(키워드 검색을 끄는 되돌리기용) |
 
 청크 설정은 마크다운이 아닌 문서(PDF, 평문)에만 쓴다. 마크다운의 제목 단위 분할은 평가하지 않아 그대로 둔다.
 """
@@ -38,6 +39,17 @@ def _number(name: str, default, cast, *, minimum):
     return value
 
 
+def _flag(name: str, default: bool) -> bool:
+    raw = os.environ.get(name, "").strip().lower()
+    if not raw:
+        return default
+    if raw in {"1", "true", "yes", "on"}:
+        return True
+    if raw in {"0", "false", "no", "off"}:
+        return False
+    raise SettingsError(f"{name} must be true or false")
+
+
 def load_tutor_config() -> TutorConfig:
     model = os.environ.get("LMS_EMBEDDING_MODEL", "").strip()
     defaults = TutorConfig()
@@ -45,6 +57,7 @@ def load_tutor_config() -> TutorConfig:
         top_k=_number("LMS_RETRIEVAL_TOP_K", defaults.top_k, int, minimum=1),
         context_token_budget=_number("LMS_CONTEXT_TOKEN_BUDGET", defaults.context_token_budget, int, minimum=1),
         min_score=_number("LMS_RETRIEVAL_MIN_SCORE", MIN_SCORE_BY_MODEL.get(model, 0.0), float, minimum=-1.0),
+        keyword_search=_flag("LMS_RETRIEVAL_KEYWORD", True),
     )
 
 

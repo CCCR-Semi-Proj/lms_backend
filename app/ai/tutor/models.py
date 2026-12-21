@@ -21,7 +21,8 @@ class TutorConfig:
     """
 
     top_k: int = 6
-    min_score: float = 0.0  # 이보다 낮은 점수의 청크는 근거로 쓰지 않는다
+    keyword_search: bool = False  # True면 벡터 검색에 키워드 검색을 더해 순위를 합친다(검색기가 정한 순서를 그대로 쓴다)
+    min_score: float = 0.0  # 키워드 검색을 켜면: 가장 높은 벡터 점수가 이보다 낮을 때 근거 없음. 끄면: 이보다 낮은 청크를 뺀다
     context_token_budget: int = 1000  # 모델에 주는 근거 본문의 총 토큰 수 상한
     max_output_tokens: int = 500
     token_margin: float = 0.15  # 호출 전 입력 토큰 추정에 더하는 비율

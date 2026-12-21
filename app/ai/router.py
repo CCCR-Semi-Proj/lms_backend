@@ -226,7 +226,11 @@ def ask_tutor(
     names = (learner.name,)
     model = MeteredTutorModel(db, ctx, runtime)
     deps = TutorDeps(
-        retriever=DocumentRetriever(db, runtime.embedder, names, limit=runtime.config.top_k), llm=model,
+        retriever=DocumentRetriever(
+            db, runtime.embedder, names, limit=runtime.config.top_k, keyword=runtime.config.keyword_search,
+            min_score=runtime.config.min_score,
+        ),
+        llm=model,
         config=runtime.config,
         hooks_factory=lambda context: HarnessHooks(
             context, snapshot, daily_usage=daily_usage, tool_policies=(SEARCH_TOOL_POLICY,),

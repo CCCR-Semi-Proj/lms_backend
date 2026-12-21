@@ -144,6 +144,9 @@ uv run --locked python -m app.backend.admin.content_worker --local-embeddings --
 | `LMS_RETRIEVAL_TOP_K` | 6 |
 | `LMS_CONTEXT_TOKEN_BUDGET` | 1000 |
 | `LMS_RETRIEVAL_MIN_SCORE` | `text-embedding-3-large`는 0.30, 그 밖은 0.0 |
+| `LMS_RETRIEVAL_KEYWORD` | `true` (`false`면 벡터 검색만) |
+
+`LMS_RETRIEVAL_KEYWORD`가 켜져 있으면 벡터 검색과 키워드 검색(PostgreSQL `tsvector`, 한국어는 글자 2-gram)의 순위를 RRF로 합칩니다. 이때 `LMS_RETRIEVAL_MIN_SCORE`는 청크별이 아니라 질문 단위로 적용됩니다(가장 높은 벡터 점수가 기준보다 낮으면 근거 없음). 키워드 검색은 마이그레이션 `0005`가 만드는 `document_chunks.search_vec`(생성 컬럼)와 GIN 인덱스를 씁니다. 기존 문서도 마이그레이션으로 채워지므로 재처리는 필요 없습니다.
 
 ## 환경 분리
 
