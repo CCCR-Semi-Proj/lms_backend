@@ -35,7 +35,7 @@ uv sync --locked
 docker compose up -d --wait db
 uv run python -m app.database
 uv run pytest -q
-uv run uvicorn app.main:app --reload
+uv run uvicorn app.main:app --reload --no-access-log
 ```
 
 초기화 명령은 vector 확장과 courses 테이블을 생성합니다. 이후에는 DB와 API만 실행하면 됩니다.
@@ -44,7 +44,9 @@ DB 중지 명령은 `docker compose stop db`입니다. 데이터는 Docker 볼�
 
 [Swagger UI](http://127.0.0.1:8000/docs)에서 POST /api/v1/courses에
 `{"title":"파이썬 기초"}`를 보내고 GET /api/v1/examples/courses 또는 GET /api/v1/courses/{course_id}로 조회합니다.
-GET /health는 API 프로세스 상태만 확인합니다.
+`GET /healthz`와 기존 `GET /health`는 API 프로세스 상태를 확인합니다.
+`GET /readyz`는 PostgreSQL에서 `SELECT 1`을 실행하며 실패하면 `503`을 반환합니다.
+API는 `X-Request-Id`를 응답 헤더로 반환하고 각 요청의 상태 코드와 추적 식별자를 stdout에 한 줄 JSON으로 기록합니다.
 
 ## MVP 데이터베이스 마이그레이션
 

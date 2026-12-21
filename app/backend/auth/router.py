@@ -1,6 +1,6 @@
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Response
+from fastapi import APIRouter, Depends, Request, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from jwt import InvalidTokenError
 from pydantic import BaseModel, StringConstraints
@@ -46,15 +46,16 @@ def get_token_subject(
         raise unauthorized() from None
 
 
-def get_current_user(user_id: Annotated[str, Depends(get_token_subject)], db: AuthDatabase) -> User:
+def get_current_user(user_id: Annotated[str, Depends(get_token_subject)], db: AuthDatabase, request: Request) -> User:
     user = get_active_user(db, user_id)
     if user is None:
         raise unauthorized()
+    request.state.user_id = user.id
     return user
 
 
 @router.post("/login", response_model=LoginResponse)
-def login(body: LoginRequest, db: AuthDatabase, response: Response) -> LoginResponse:
+def login(body: LoginRequest, db: AuthDatabase, response: Response, request: Request) -> LoginResponse:
     credentials = db.execute(
         "SELECT user_id, password_hash FROM users WHERE email = %s AND active",
         (body.email,),
@@ -80,6 +81,7 @@ def login(body: LoginRequest, db: AuthDatabase, response: Response) -> LoginResp
     if user is None:
         raise invalid_credentials
 
+    request.state.user_id = user.id
     response.headers["Cache-Control"] = "no-store"
     return LoginResponse(token=issue_access_token(user.id), user=user)
 

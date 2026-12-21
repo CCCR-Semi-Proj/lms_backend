@@ -82,6 +82,7 @@ def find_current_exam(db: AuthDatabase, learner: User, request: Request) -> Exam
     ).fetchone()
     if row is None:
         return None
+    request.state.exam_session_id = row["examSessionId"]
     if not row["enrolled"]:
         reject_unenrolled(db, learner, request, "course", row["courseId"])
     return ExamSession.model_validate(row)
