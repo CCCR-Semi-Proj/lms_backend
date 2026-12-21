@@ -1,7 +1,9 @@
 """튜터 LangGraph.
 
-    START → check_input → retrieve ─┬→ generate ──┐
-                                    └→ not_found ─┴→ check_output → END
+    START → check_input → rewrite → retrieve → rerank ─┬→ generate ──┐
+                                                       └→ not_found ─┴→ check_output → END
+
+rewrite와 rerank는 보조 모델이 설정돼 있을 때만 동작하고, 없으면 아무것도 하지 않고 지나간다(단계 수도 늘지 않는다).
 
 차단(HarnessBlocked)과 모델 오류(TutorModelError)는 노드에서 예외로 올라가고 service.run_tutor가 처리한다.
 """
@@ -20,14 +22,18 @@ def build_graph(deps: TutorDeps, hooks: HarnessHooks, ctx: HarnessContext):
     nodes = TutorNodes(deps, hooks, ctx)
     graph = StateGraph(TutorState)
     graph.add_node("check_input", nodes.check_input)
+    graph.add_node("rewrite", nodes.rewrite)
     graph.add_node("retrieve", nodes.retrieve)
+    graph.add_node("rerank", nodes.rerank)
     graph.add_node("generate", nodes.generate)
     graph.add_node("not_found", nodes.not_found)
     graph.add_node("check_output", nodes.check_output)
 
     graph.add_edge(START, "check_input")
-    graph.add_edge("check_input", "retrieve")
-    graph.add_conditional_edges("retrieve", nodes.route_after_retrieve, {"generate": "generate", "not_found": "not_found"})
+    graph.add_edge("check_input", "rewrite")
+    graph.add_edge("rewrite", "retrieve")
+    graph.add_edge("retrieve", "rerank")
+    graph.add_conditional_edges("rerank", nodes.route_after_retrieve, {"generate": "generate", "not_found": "not_found"})
     graph.add_edge("generate", "check_output")
     graph.add_edge("not_found", "check_output")
     graph.add_edge("check_output", END)

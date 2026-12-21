@@ -31,6 +31,7 @@ TOOLS = (SEARCH, EXTERNAL_DOCS, GRADE_FIX)
 
 def snapshot(**overrides):
     rules = {v.rule_id: v for v in INITIAL_RULE_VERSIONS}
+    rules[RuleId.LIM_TOKEN_01] = replace(rules[RuleId.LIM_TOKEN_01], threshold_value=4000)  # 한도 동작은 초기값과 무관하게 4000으로 확인한다
     for rule_id, changes in overrides.items():
         rules[RuleId(rule_id)] = replace(rules[RuleId(rule_id)], version=2, **changes)
     return RuleSnapshot(rules)

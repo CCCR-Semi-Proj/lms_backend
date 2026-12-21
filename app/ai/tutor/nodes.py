@@ -10,8 +10,10 @@ from collections.abc import Sequence
 
 from app.ai.tokens import count_tokens, truncate_tokens
 from app.ai.tutor.models import NOT_FOUND_MESSAGE, TutorDeps, TutorModelError
-from app.ai.tutor.ports import Chunk
-from app.ai.tutor.prompting import build_tutor_prompt
+from app.ai.tutor.ports import AuxLLM, AuxReply, Chunk
+from app.ai.tutor.prompting import (
+    build_rerank_prompt, build_rewrite_prompt, build_tutor_prompt, clean_rewrite, parse_ranking,
+)
 from app.ai.tutor.state import CitationDict, TutorState
 from app.safety.harness.context import Feature, HarnessContext
 from app.safety.harness.hooks import HarnessHooks, ToolPolicy
@@ -107,6 +109,31 @@ class TutorNodes:
         # 입력 검사는 첫 노드이고 before_step 앞이다(순서 규칙)
         return {"safe_message": self._hooks.check_input(state["message"])}
 
+    def _aux_call(self, model: AuxLLM, prompt: str, max_output_tokens: int) -> AuxReply:
+        """보조 모델 호출. 답변 호출과 같은 순서로 하네스 예약과 정산을 거친다."""
+        cfg = self._deps.config
+        permit = self._hooks.before_model(estimate_input_tokens(prompt, cfg.token_margin), max_output_tokens)
+        try:
+            reply = model.complete(prompt=prompt, max_output_tokens=max_output_tokens)
+        except BaseException as exc:
+            self._hooks.fail_model(permit)
+            if isinstance(exc, Exception):
+                raise TutorModelError("auxiliary model call failed") from exc
+            raise
+        self._hooks.after_model(permit, reply.input_tokens, reply.output_tokens)
+        return reply
+
+    def rewrite(self, state: TutorState) -> TutorState:
+        """질문을 검색용 문장으로 바꾼다. 구어체 질문이 교재 용어와 맞지 않아 놓치는 것을 줄인다."""
+        rewriter = self._deps.rewriter
+        if rewriter is None or not self._ctx.allowed_unit_ids:
+            return {}
+        self._hooks.before_step()
+        question = state["safe_message"]
+        reply = self._aux_call(rewriter, build_rewrite_prompt(question), self._deps.config.rewrite_max_output_tokens)
+        search_query = clean_rewrite(reply.text, question)
+        return {"search_query": search_query} if search_query else {}
+
     def retrieve(self, state: TutorState) -> TutorState:
         self._hooks.before_step()
         if not self._ctx.allowed_unit_ids:
@@ -115,15 +142,36 @@ class TutorNodes:
         args = self._hooks.before_tool(
             SEARCH_TOOL_NAME, {"query": state["safe_message"], "course_id": self._ctx.course_id}
         )
+        # 재작성한 문장이 있을 때만 넘긴다(extra_queries를 모르는 검색기도 그대로 쓸 수 있다)
+        extra = {"extra_queries": (state["search_query"],)} if state.get("search_query") else {}
         found = self._deps.retriever.search(
-            query=str(args["query"]), course_id=str(args["course_id"]), unit_ids=list(args["unit_ids"])
+            query=str(args["query"]), course_id=str(args["course_id"]), unit_ids=list(args["unit_ids"]), **extra,
         )
         cfg = self._deps.config
+        if self._deps.reranker is not None:
+            # 재정렬이 top_k개로 줄이므로 후보는 순서대로 모두 넘기고 토큰 예산은 재정렬 뒤에 적용한다
+            pool = list(found) if cfg.keyword_search else [c for c in found if c["score"] >= cfg.min_score]
+            return {"chunks": pool[: cfg.rerank_candidates]}
         if cfg.keyword_search:
             chunks = select_ranked_context(found, top_k=cfg.top_k, token_budget=cfg.context_token_budget)
         else:
             chunks = select_context(found, top_k=cfg.top_k, min_score=cfg.min_score, token_budget=cfg.context_token_budget)
         return {"chunks": chunks}
+
+    def rerank(self, state: TutorState) -> TutorState:
+        """검색 후보를 질문에 도움이 되는 순서로 다시 정렬한다. 도움이 되는 구절이 없다고 하면 근거 없음이다."""
+        reranker = self._deps.reranker
+        chunks = state.get("chunks") or []
+        if reranker is None or not chunks:
+            return {}
+        self._hooks.before_step()
+        cfg = self._deps.config
+        prompt = build_rerank_prompt(state["safe_message"], chunks, cfg.top_k)
+        reply = self._aux_call(reranker, prompt, cfg.rerank_max_output_tokens)
+        order = parse_ranking(reply.text, len(chunks))
+        # 응답을 읽을 수 없으면 검색 순서를 그대로 쓴다. 이미 쓴 토큰은 정산됐다
+        ranked = chunks if order is None else [chunks[i] for i in order]
+        return {"chunks": select_ranked_context(ranked, top_k=cfg.top_k, token_budget=cfg.context_token_budget)}
 
     def route_after_retrieve(self, state: TutorState) -> str:
         return "generate" if state.get("chunks") else "not_found"

@@ -55,8 +55,13 @@ class InMemoryIndex:
         self._matrix = None
         return len(drafts)
 
-    def search(self, *, query: str, course_id: str, unit_ids: Sequence[str]) -> list[Chunk]:
-        """과목과 단원 범위 안의 청크만 점수 순으로 돌려준다. 범위 밖 청크는 점수와 무관하게 제외한다."""
+    def search(
+        self, *, query: str, course_id: str, unit_ids: Sequence[str], extra_queries: Sequence[str] = (),
+    ) -> list[Chunk]:
+        """과목과 단원 범위 안의 청크만 점수 순으로 돌려준다. 범위 밖 청크는 점수와 무관하게 제외한다.
+
+        extra_queries가 있으면 청크마다 각 문장 중 가장 높은 점수를 쓴다.
+        """
         if not query.strip() or not self._rows:
             return []
         if self._matrix is None:
@@ -66,8 +71,8 @@ class InMemoryIndex:
         in_scope = np.array([r.draft.course_id == course_id and r.draft.unit_id in allowed for r in self._order])
         if not in_scope.any():
             return []
-        (query_vector,) = self._embedder.embed([query])
-        scores = cosine_scores(self._matrix[in_scope], query_vector)
+        query_vectors = self._embedder.embed([query, *extra_queries])
+        scores = np.max([cosine_scores(self._matrix[in_scope], vector) for vector in query_vectors], axis=0)
         candidates = [row for row, ok in zip(self._order, in_scope) if ok]
         scored = [(float(s), row.draft) for s, row in zip(scores, candidates) if s > self._min_score]
         # 점수가 같으면 문서와 청크 순서로 정해 결과가 항상 같게 한다

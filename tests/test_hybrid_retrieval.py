@@ -23,11 +23,12 @@ class FakeEmbedder:
     model_id = MODEL
     dimension = 3
 
-    def __init__(self, query_vector):
+    def __init__(self, query_vector, by_text=None):
         self.query_vector = query_vector
+        self.by_text = by_text or {}  # 문장별로 다른 벡터를 돌려줄 때
 
     def embed(self, texts):
-        return np.array([self.query_vector for _ in texts], dtype=float)
+        return np.array([self.by_text.get(t, self.query_vector) for t in texts], dtype=float)
 
 
 @pytest.fixture
@@ -65,8 +66,8 @@ def seed(db, chunks):
             (doc_id, version, n, body, str(vector), unit_id))
 
 
-def retriever(db, query_vector=(1, 0, 0), **kw):
-    return DocumentRetriever(db, FakeEmbedder(query_vector), (), **kw)
+def retriever(db, query_vector=(1, 0, 0), by_text=None, **kw):
+    return DocumentRetriever(db, FakeEmbedder(query_vector, by_text), (), **kw)
 
 
 def names(chunks):
@@ -159,3 +160,50 @@ def test_empty_keyword_query_falls_back_to_the_vector_ranking(schema_db):
     seed(db, [("a", "u1", 1, "completed", "서브넷", [1, 0, 0])])
     out = retriever(db, limit=5, keyword=True).search(query="?!", course_id="saa", unit_ids=["u1"])
     assert names(out) == [("a", 0)]
+
+
+def test_extra_query_adds_its_vector_and_keyword_rankings(schema_db):
+    db, _ = schema_db
+    seed(db, [
+        ("plain", "u1", 1, "completed", "다른 내용", [1, 0, 0]),
+        ("target", "u1", 1, "completed", "라우트 테이블이 경로를 정한다", [0, 1, 0]),
+    ])
+    r = retriever(db, (1, 0, 0), {"경로 결정": [0, 1, 0]}, limit=5, keyword=True)
+    without = r.search(query="길 찾기", course_id="saa", unit_ids=["u1"])
+    with_extra = r.search(query="길 찾기", course_id="saa", unit_ids=["u1"], extra_queries=["경로 결정"])
+    assert names(without) == [("plain", 0)]
+    assert set(names(with_extra)) == {("plain", 0), ("target", 0)}
+    target = next(c for c in with_extra if c["doc_id"] == "target")
+    assert target["score"] == pytest.approx(1.0)  # 청크 점수는 두 문장 중 높은 쪽
+
+
+def test_min_score_gate_uses_the_best_vector_score_over_all_queries(schema_db):
+    db, _ = schema_db
+    seed(db, [("a", "u1", 1, "completed", "서브넷 설명", [0, 1, 0])])
+    r = retriever(db, (1, 0, 0), {"서브넷": [0, 1, 0]}, limit=5, keyword=True, min_score=0.5)
+    assert r.search(query="무관한 말", course_id="saa", unit_ids=["u1"]) == []
+    assert names(r.search(query="무관한 말", course_id="saa", unit_ids=["u1"], extra_queries=["서브넷"])) == [("a", 0)]
+
+
+def test_extra_query_is_ignored_without_keyword_search(schema_db):
+    db, _ = schema_db
+    seed(db, [("a", "u1", 1, "completed", "서브넷", [1, 0, 0]), ("b", "u1", 1, "completed", "다른 것", [0, 1, 0])])
+    out = retriever(db, (1, 0, 0), {"x": [0, 1, 0]}, limit=5).search(
+        query="서브넷", course_id="saa", unit_ids=["u1"], extra_queries=["x"],
+    )
+    assert names(out) == [("a", 0)]
+
+
+def test_feature_migration_allows_rewrite_and_rerank_and_reverts(schema_db):
+    db, config = schema_db
+    db.execute("INSERT INTO model_configs VALUES (1, 100, 1)")
+    db.execute("INSERT INTO llm_models VALUES ('m', 'p', 0, 0)")
+    for feature in ("tutor", "tutor_rewrite", "tutor_rerank"):
+        db.execute("INSERT INTO feature_models VALUES (1, %s, 'm')", (feature,))
+    with pytest.raises(psycopg.errors.CheckViolation):
+        db.execute("INSERT INTO feature_models VALUES (1, 'unknown', 'm')")
+    command.downgrade(config, "0005_keyword_search")
+    assert [r["feature"] for r in db.execute("SELECT feature FROM feature_models").fetchall()] == ["tutor"]
+    with pytest.raises(psycopg.errors.CheckViolation):
+        db.execute("INSERT INTO feature_models VALUES (1, 'tutor_rerank', 'm')")
+    command.upgrade(config, "head")

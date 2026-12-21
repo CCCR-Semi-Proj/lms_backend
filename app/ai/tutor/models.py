@@ -4,7 +4,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Literal
 
-from app.ai.tutor.ports import LLM, Retriever
+from app.ai.tutor.ports import LLM, AuxLLM, Retriever
 from app.safety.harness.context import HarnessContext
 from app.safety.harness.hooks import HarnessEvent, HarnessHooks
 
@@ -17,7 +17,9 @@ Status = Literal["answered", "not_found", "blocked"]
 class TutorConfig:
     """튜터 동작 설정. 값은 시작값이며 평가(AI-04~06)로 조정한다.
 
-    LIM-TOKEN-01(요청당 4000토큰)을 넘지 않게 근거 분량과 출력 상한을 작게 잡았다.
+    LIM-TOKEN-01(요청당 토큰 상한) 안에 답변 호출, 질문 재작성, 근거 재정렬의 토큰이 모두 들어가야 한다.
+    재정렬은 후보 20개를 입력으로 받아 입력이 가장 크다(약 3,200토큰). 질문 재작성과 재정렬을 켜려면
+    상한을 8,000 이상으로 둔다.
     """
 
     top_k: int = 6
@@ -26,6 +28,12 @@ class TutorConfig:
     context_token_budget: int = 1000  # 모델에 주는 근거 본문의 총 토큰 수 상한
     max_output_tokens: int = 500
     token_margin: float = 0.15  # 호출 전 입력 토큰 추정에 더하는 비율
+    rewrite: bool = False  # 질문을 검색용 문장으로 바꿔 원래 질문과 함께 검색한다(모델이 설정돼 있을 때만 동작)
+    rerank: bool = False  # 검색 후보를 모델이 다시 정렬해 top_k개만 전달한다(모델이 설정돼 있을 때만 동작)
+    rerank_candidates: int = 20  # 재정렬에 넘기는 후보 수
+    rewrite_max_output_tokens: int = 120
+    rerank_max_output_tokens: int = 600  # 추론 모델은 추론 토큰이 포함되므로 너무 작으면 응답이 잘린다
+    rerank_effort: str | None = "low"  # 추론 모델의 추론 강도. None이면 지정하지 않는다
 
 
 @dataclass(frozen=True)
@@ -91,6 +99,8 @@ class TutorDeps:
     llm: LLM
     hooks_factory: Callable[[HarnessContext], HarnessHooks]
     config: TutorConfig = field(default_factory=TutorConfig)
+    rewriter: AuxLLM | None = None  # 없으면 질문 재작성을 건너뛴다
+    reranker: AuxLLM | None = None  # 없으면 근거 재정렬을 건너뛴다
 
 
 class TutorModelError(RuntimeError):

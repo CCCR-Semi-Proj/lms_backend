@@ -145,8 +145,21 @@ uv run --locked python -m app.backend.admin.content_worker --local-embeddings --
 | `LMS_CONTEXT_TOKEN_BUDGET` | 1000 |
 | `LMS_RETRIEVAL_MIN_SCORE` | `text-embedding-3-large`는 0.30, 그 밖은 0.0 |
 | `LMS_RETRIEVAL_KEYWORD` | `true` (`false`면 벡터 검색만) |
+| `LMS_QUERY_REWRITE` | `true` |
+| `LMS_RERANK` | `true` |
+| `LMS_RERANK_CANDIDATES` | 20 (`LMS_RETRIEVAL_TOP_K` 이상) |
+| `LMS_RERANK_EFFORT` | `low` (`none`, `minimal`, `low`, `medium`, `high`) |
 
 `LMS_RETRIEVAL_KEYWORD`가 켜져 있으면 벡터 검색과 키워드 검색(PostgreSQL `tsvector`, 한국어는 글자 2-gram)의 순위를 RRF로 합칩니다. 이때 `LMS_RETRIEVAL_MIN_SCORE`는 청크별이 아니라 질문 단위로 적용됩니다(가장 높은 벡터 점수가 기준보다 낮으면 근거 없음). 키워드 검색은 마이그레이션 `0005`가 만드는 `document_chunks.search_vec`(생성 컬럼)와 GIN 인덱스를 씁니다. 기존 문서도 마이그레이션으로 채워지므로 재처리는 필요 없습니다.
+
+#### 질문 재작성과 근거 재정렬
+
+두 단계는 LLM을 호출하므로 **관리자가 기능별 모델을 고른 경우에만** 동작합니다(고르지 않으면 건너뜁니다).
+
+1. 모델을 `llm_models`에 단가와 함께 등록합니다. 등록하는 API는 없어 SQL로 넣습니다. 예: `INSERT INTO llm_models (model_id, provider, input_per_1k_usd, output_per_1k_usd) VALUES ('gpt-4o-mini', 'openai', 0.00015, 0.0006)`
+2. 관리자 모델 설정(`PUT /admin/models/settings`)에서 `tutor_rewrite`(질문 재작성)와 `tutor_rerank`(근거 재정렬) 모델을 고릅니다. 평가(#83)에서는 재작성에 `gpt-4o-mini`, 재정렬에 `gpt-5.4-mini`(추론 강도 `low`)를 썼습니다.
+3. **요청당 토큰 상한(`LIM-TOKEN-01`)을 8,000 이상으로 올립니다.** 한 질문이 재작성(약 150), 재정렬(약 3,200), 답변(약 1,300)을 부르면 약 4,800토큰을 쓰고, 호출 전 예약분까지 더하면 6,000을 넘습니다. 초기값은 8,000으로 바뀌었지만 이미 배포된 DB의 규칙 값은 그대로이므로 관리자 규칙 설정에서 직접 바꿉니다.
+4. 학습자별 일일 토큰 상한(`perLearnerDailyTokenLimit`)도 질문당 사용량이 커진 것에 맞춰 정합니다. 보조 호출의 토큰도 `llm_usage`에 기능별로 남고 일일 사용량에 합산됩니다.
 
 ## 환경 분리
 

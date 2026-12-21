@@ -1,0 +1,240 @@
+"""질문 재작성과 근거 재정렬 노드 테스트. 가짜 검색기·모델과 진짜 하네스 훅을 쓴다. DB·네트워크가 필요 없다."""
+
+import json
+import re
+from dataclasses import replace
+from datetime import UTC, datetime
+
+import pytest
+
+from app.ai.tutor.fakes import FakeAux, FakeLLM, FakeRetriever
+from app.ai.tutor.litellm_aux import LiteLLMAuxModel
+from app.ai.tutor.models import TutorConfig, TutorDeps, TutorModelError, TutorRequest
+from app.ai.tutor.nodes import SEARCH_TOOL_POLICY
+from app.ai.tutor.ports import Chunk, make_chunk_id
+from app.ai.tutor.prompting import build_rerank_prompt, build_rewrite_prompt, clean_rewrite, parse_ranking
+from app.ai.tutor.service import run_tutor
+from app.safety.harness.context import build_context
+from app.safety.harness.hooks import DailyUsage, HarnessHooks
+from app.safety.harness.output_checks import SemanticVerdict
+from app.safety.harness.rules import INITIAL_RULE_VERSIONS, RuleId, RuleSnapshot
+
+
+def chunk(n: int, text: str) -> Chunk:
+    return {"chunk_id": make_chunk_id("doc", 1, n), "unit_id": "u1", "doc_id": "doc", "doc_version": 1, "chunk_no": n,
+            "title": "문서", "text": text, "score": 0.5}
+
+
+CORPUS = [
+    chunk(0, "라우트 테이블은 서브넷의 경로를 정한다"),
+    chunk(1, "NAT 게이트웨이는 사설 서브넷의 서버가 밖으로 나가게 한다"),
+    chunk(2, "보안 그룹은 인스턴스 단위 방화벽이다"),
+    chunk(3, "네트워크 ACL은 서브넷 단위 방화벽이다"),
+]
+
+
+def snapshot(token_limit=8000):
+    rules = {v.rule_id: v for v in INITIAL_RULE_VERSIONS}
+    rules[RuleId.LIM_TOKEN_01] = replace(rules[RuleId.LIM_TOKEN_01], version=2, threshold_value=token_limit)
+    return RuleSnapshot(rules)
+
+
+class RecordingHooks(HarnessHooks):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.calls: list[str] = []
+
+
+def _record(name):
+    def wrapper(self, *args, **kwargs):
+        self.calls.append(name)
+        return getattr(HarnessHooks, name)(self, *args, **kwargs)
+
+    return wrapper
+
+
+for _name in ("check_input", "before_step", "before_tool", "before_model", "after_model", "fail_model", "check_output"):
+    setattr(RecordingHooks, _name, _record(_name))
+
+
+def ctx():
+    return build_context(
+        user_id="u-1", course_id="saa", feature="tutor", requested_mode="study", request_id="req_1", trace_id="t-1",
+        completed_unit_ids={"u1"}, active_exam=None, current_unit_id="u1", thread_id="th-1",
+    )
+
+
+def make(*, rewriter=None, reranker=None, llm=None, token_limit=8000, config=None, retriever=None):
+    box = []
+    retriever = retriever or FakeRetriever(CORPUS)
+    llm = llm or FakeLLM()
+
+    def hooks_factory(context):
+        hooks = RecordingHooks(
+            context, snapshot(token_limit), daily_usage=DailyUsage(0, 100_000), tool_policies=(SEARCH_TOOL_POLICY,),
+            semantic_checker=lambda text: SemanticVerdict(True), clock=lambda: datetime(2026, 12, 21, tzinfo=UTC),
+        )
+        box.append(hooks)
+        return hooks
+
+    deps = TutorDeps(retriever, llm, hooks_factory, config or TutorConfig(top_k=2), rewriter=rewriter, reranker=reranker)
+    return deps, retriever, llm, box
+
+
+QUESTION = "서브넷 단위 방화벽이다 인스턴스 라우트"
+
+
+def ask(deps, message=QUESTION):
+    return run_tutor(TutorRequest(message, ctx()), deps)
+
+
+def by_number(prompt):
+    """재정렬 프롬프트의 구절 번호 → 청크 ID."""
+    ids = {c["text"]: c["chunk_id"] for c in CORPUS}
+    return {int(n): ids[text] for n, text in re.findall(r"^\[(\d+)\] (.+)$", prompt, re.M)}
+
+
+def ranking(*numbers):
+    return json.dumps({"ranked": list(numbers)})
+
+
+# ---------- 흐름 ----------
+
+
+def test_rewrite_and_rerank_run_in_order_and_use_the_hook_sequence():
+    rewriter, reranker = FakeAux("라우트 테이블 서브넷 경로"), FakeAux(ranking(2, 1))
+    deps, retriever, llm, box = make(rewriter=rewriter, reranker=reranker)
+    result = ask(deps)
+    assert result.status == "answered"
+    assert box[0].calls == [
+        "check_input", "before_step", "before_model", "after_model",  # 재작성
+        "before_step", "before_tool",  # 검색
+        "before_step", "before_model", "after_model",  # 재정렬
+        "before_step", "before_model", "after_model",  # 답변
+        "before_step", "check_output",
+    ]
+    assert retriever.calls[0]["extra_queries"] == ["라우트 테이블 서브넷 경로"]
+    numbered = by_number(reranker.calls[0]["prompt"])
+    assert llm.calls[0]["chunk_ids"] == [numbered[2], numbered[1]]  # 재정렬 순서, top_k=2
+    assert result.usage.llm_calls == 3
+    assert box[0].limits.steps == 5
+
+
+def test_rerank_prompt_lists_numbered_passages_and_the_question():
+    reranker = FakeAux(ranking(1))
+    deps, *_ = make(reranker=reranker)
+    ask(deps)
+    prompt = reranker.calls[0]["prompt"]
+    assert f"[질문]\n{QUESTION}" in prompt and "최대 2개" in prompt
+    assert sorted(by_number(prompt)) == list(range(1, len(by_number(prompt)) + 1)) and len(by_number(prompt)) >= 2
+    assert reranker.calls[0]["max_output_tokens"] == TutorConfig().rerank_max_output_tokens
+
+
+def test_without_auxiliary_models_the_flow_is_unchanged():
+    deps, _, _, box = make()
+    ask(deps)
+    assert box[0].calls == ["check_input", "before_step", "before_tool", "before_step", "before_model", "after_model", "before_step", "check_output"]
+    assert box[0].limits.steps == 3
+
+
+def test_a_rewrite_equal_to_the_question_adds_no_extra_query():
+    deps, retriever, *_ = make(rewriter=FakeAux(QUESTION))
+    ask(deps)
+    assert retriever.calls[0]["extra_queries"] == []
+
+
+def test_empty_ranking_means_no_helpful_passage_and_skips_the_answer_model():
+    deps, _, llm, _ = make(reranker=FakeAux(ranking()))
+    result = ask(deps)
+    assert result.status == "not_found" and llm.calls == []
+
+
+def test_unreadable_ranking_falls_back_to_the_search_order():
+    deps, _, llm, _ = make(reranker=FakeAux("목록을 드리겠습니다"))
+    result = ask(deps)
+    assert result.status == "answered"
+    assert len(llm.calls[0]["chunk_ids"]) == 2
+
+
+def test_out_of_range_and_duplicate_numbers_are_ignored():
+    reranker = FakeAux(ranking(9, 2, 2, 0, "x", True))
+    deps, _, llm, _ = make(reranker=reranker)
+    ask(deps)
+    assert llm.calls[0]["chunk_ids"] == [by_number(reranker.calls[0]["prompt"])[2]]
+
+
+def test_no_rerank_call_when_search_found_nothing():
+    reranker = FakeAux(ranking(1))
+    deps, *_ = make(reranker=reranker, retriever=FakeRetriever([]))
+    assert ask(deps).status == "not_found"
+    assert reranker.calls == []
+
+
+# ---------- 하네스 ----------
+
+
+def test_auxiliary_tokens_count_toward_the_request_limit():
+    reranker = FakeAux(ranking(1, 2), usage=(3500, 50))
+    deps, *_ = make(rewriter=FakeAux("검색 문장", usage=(150, 20)), reranker=reranker, token_limit=4000)
+    result = ask(deps)
+    assert result.status == "blocked" and result.block.rule_id == "LIM-TOKEN-01"
+    deps, *_ = make(rewriter=FakeAux("검색 문장", usage=(150, 20)), reranker=FakeAux(ranking(1, 2), usage=(3500, 50)), token_limit=8000)
+    assert ask(deps).status == "answered"
+
+
+def test_failed_auxiliary_call_settles_the_reservation_and_raises():
+    deps, *_ , box = make(reranker=FakeAux(error=TimeoutError()))
+    with pytest.raises(TutorModelError):
+        ask(deps)
+    assert "fail_model" in box[0].calls
+
+
+# ---------- 프롬프트 조립 ----------
+
+
+def test_prompt_builders_and_parsers():
+    assert build_rewrite_prompt(" 질문 ").endswith("\n\n말: 질문\n")
+    assert clean_rewrite("  \"라우트  테이블\"  ", "다른 질문") == "라우트 테이블"
+    assert clean_rewrite("질문", "질문") is None and clean_rewrite("", "질문") is None
+    assert len(clean_rewrite("가" * 1000, "질문")) == 300
+    assert parse_ranking(ranking(2, 1, 2), 3) == [1, 0]
+    assert parse_ranking(ranking(), 3) == []
+    for bad in ("", "목록", "{}", '{"ranked": "1"}', "[1]"):
+        assert parse_ranking(bad, 3) is None
+    assert "[3] 셋" in build_rerank_prompt("질문", [CORPUS[0] | {"text": "하나"}, CORPUS[1] | {"text": "둘"}, CORPUS[2] | {"text": "셋"}], 2)
+
+
+# ---------- LiteLLM 보조 모델 ----------
+
+
+class Capture:
+    def __init__(self, content='{"ranked": [1]}', usage=(10, 2)):
+        self.content, self.usage, self.kwargs = content, usage, None
+
+    def __call__(self, **kwargs):
+        self.kwargs = kwargs
+        message = type("M", (), {"content": self.content})()
+        usage = None if self.usage is None else type("U", (), {"prompt_tokens": self.usage[0], "completion_tokens": self.usage[1]})()
+        return type("R", (), {"choices": [type("C", (), {"message": message})()], "usage": usage})()
+
+
+def test_aux_model_sends_the_prompt_as_is_with_the_output_limit():
+    fn = Capture("검색 문장")
+    reply = LiteLLMAuxModel("m", completion_fn=fn).complete(prompt="입력", max_output_tokens=50)
+    assert (reply.text, reply.input_tokens, reply.output_tokens, reply.model) == ("검색 문장", 10, 2, "m")
+    assert fn.kwargs["messages"] == [{"role": "user", "content": "입력"}]
+    assert fn.kwargs["max_completion_tokens"] == 50 and fn.kwargs["temperature"] == 0
+    assert "response_format" not in fn.kwargs and "reasoning_effort" not in fn.kwargs
+    assert fn.kwargs["num_retries"] == 0 and fn.kwargs["drop_params"] is True
+
+
+def test_aux_model_uses_json_output_and_reasoning_effort_without_temperature():
+    fn = Capture()
+    LiteLLMAuxModel("m", reasoning_effort="low", json_output=True, completion_fn=fn).complete(prompt="p", max_output_tokens=600)
+    assert fn.kwargs["response_format"] == {"type": "json_object"}
+    assert fn.kwargs["reasoning_effort"] == "low" and "temperature" not in fn.kwargs
+
+
+def test_aux_model_keeps_unknown_usage_as_none():
+    reply = LiteLLMAuxModel("m", completion_fn=Capture(usage=None)).complete(prompt="p", max_output_tokens=5)
+    assert reply.input_tokens is None and reply.output_tokens is None
