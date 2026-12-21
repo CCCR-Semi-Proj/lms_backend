@@ -993,7 +993,7 @@ GET `/admin/vision/board` — 프론트는 `refreshSec`(5초)마다 부른다.
 | `ClientSeatState` | `present` `absent` `camera_error` | VISION_SESSIONS.client_state |
 | `BoardState` | `active` `away` `camera_error` `inference_error` `disconnected` | VISION_SESSIONS.board_state |
 | `SecurityIncident.type` / `status` | `prompt_injection` `pii_leak` `system_anomaly` / `open` `investigating` `resolved` | SECURITY_INCIDENTS |
-| `LlmFeature` | `tutor` `grader` `fp_judge` `quiz_gen` | FEATURE_MODELS.feature |
+| `LlmFeature` | `tutor` `tutor_rewrite` `tutor_rerank` `grader` `fp_judge` `quiz_gen` | FEATURE_MODELS.feature |
 | `WorkflowJobStatus` | `queued` `running` `succeeded` `retryable_failed` `needs_check` | WORKFLOW_JOBS.status |
 | `AuditLog.actorRole` | `learner` `instructor` `admin` `system` `agent` | AUDIT_LOGS.actor_role |
 

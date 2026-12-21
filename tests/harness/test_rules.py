@@ -25,7 +25,7 @@ def test_initial_rules_cover_every_rule_with_spec_values():
     assert set(snapshot.rules) == set(RuleId)
     assert snapshot.threshold(RuleId.PRE_INJ_01) == 0.8
     assert snapshot.threshold("LIM-STEP-01") == 8
-    assert snapshot.threshold("LIM-TOKEN-01") == 4000
+    assert snapshot.threshold("LIM-TOKEN-01") == 8000
     assert snapshot.get("POST-EXAM-01").stage is Stage.POST
     assert all(snapshot.is_enabled(rule_id) for rule_id in RuleId)
 

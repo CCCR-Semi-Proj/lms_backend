@@ -8,6 +8,10 @@
 | LMS_CONTEXT_TOKEN_BUDGET | 1000 | 다음 요청부터 |
 | LMS_RETRIEVAL_MIN_SCORE | 임베딩 모델에 따라 | 다음 요청부터 |
 | LMS_RETRIEVAL_KEYWORD | true | 다음 요청부터. false면 벡터 검색만 쓴다(키워드 검색을 끄는 되돌리기용) |
+| LMS_QUERY_REWRITE | true | 다음 요청부터. 질문을 검색용 문장으로 바꿔 함께 검색한다. 관리자가 `tutor_rewrite` 모델을 고르고 키워드 검색이 켜져 있을 때만 동작 |
+| LMS_RERANK | true | 다음 요청부터. 검색 후보를 모델이 다시 정렬한다. 관리자가 `tutor_rerank` 모델을 고를 때만 동작 |
+| LMS_RERANK_CANDIDATES | 20 | 다음 요청부터. 재정렬에 넘기는 후보 수(top_k 이상) |
+| LMS_RERANK_EFFORT | low | 다음 요청부터. 추론 모델의 추론 강도(none, minimal, low, medium, high) |
 
 청크 설정은 마크다운이 아닌 문서(PDF, 평문)에만 쓴다. 마크다운의 제목 단위 분할은 평가하지 않아 그대로 둔다.
 """
@@ -50,15 +54,34 @@ def _flag(name: str, default: bool) -> bool:
     raise SettingsError(f"{name} must be true or false")
 
 
+EFFORTS = {"none", "minimal", "low", "medium", "high"}
+
+
+def _effort(name: str, default: str) -> str:
+    raw = os.environ.get(name, "").strip().lower()
+    if not raw:
+        return default
+    if raw not in EFFORTS:
+        raise SettingsError(f"{name} must be one of {', '.join(sorted(EFFORTS))}")
+    return raw
+
+
 def load_tutor_config() -> TutorConfig:
     model = os.environ.get("LMS_EMBEDDING_MODEL", "").strip()
     defaults = TutorConfig()
-    return TutorConfig(
+    config = TutorConfig(
         top_k=_number("LMS_RETRIEVAL_TOP_K", defaults.top_k, int, minimum=1),
         context_token_budget=_number("LMS_CONTEXT_TOKEN_BUDGET", defaults.context_token_budget, int, minimum=1),
         min_score=_number("LMS_RETRIEVAL_MIN_SCORE", MIN_SCORE_BY_MODEL.get(model, 0.0), float, minimum=-1.0),
         keyword_search=_flag("LMS_RETRIEVAL_KEYWORD", True),
+        rewrite=_flag("LMS_QUERY_REWRITE", True),
+        rerank=_flag("LMS_RERANK", True),
+        rerank_candidates=_number("LMS_RERANK_CANDIDATES", defaults.rerank_candidates, int, minimum=1),
+        rerank_effort=_effort("LMS_RERANK_EFFORT", "low"),
     )
+    if config.rerank_candidates < config.top_k:
+        raise SettingsError("LMS_RERANK_CANDIDATES must be at least LMS_RETRIEVAL_TOP_K")
+    return config
 
 
 def load_chunking() -> ChunkingConfig:

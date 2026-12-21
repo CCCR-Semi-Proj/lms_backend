@@ -8,7 +8,9 @@ from pydantic import BaseModel, StringConstraints
 
 from app.ai.tutor.models import Status, TutorDeps, TutorModelError, TutorRequest, TutorResult
 from app.ai.tutor.nodes import SEARCH_TOOL_POLICY
-from app.ai.tutor.runtime import DocumentRetriever, MeteredTutorModel, TutorRuntime, get_tutor_runtime
+from app.ai.tutor.runtime import (
+    DocumentRetriever, MeteredAuxModel, MeteredTutorModel, TutorRuntime, configured_features, get_tutor_runtime,
+)
 from app.ai.tutor.service import run_tutor
 from app.backend.auth.accounts import AuthDatabase
 from app.backend.auth.router import unauthorized
@@ -225,12 +227,25 @@ def ask_tutor(
     daily_usage = load_daily_usage(db, learner.id, day_start=day_start, day_end=day_start + timedelta(days=1))
     names = (learner.name,)
     model = MeteredTutorModel(db, ctx, runtime)
+    cfg = runtime.config
+    # 관리자가 기능별 모델을 고른 경우에만 질문 재작성과 근거 재정렬을 쓴다(고르지 않으면 건너뛴다)
+    features = configured_features(db) if runtime.aux_for_model is not None and (cfg.rewrite or cfg.rerank) else set()
+    rewriter = (
+        MeteredAuxModel(db, ctx, runtime, "tutor_rewrite")
+        if cfg.rewrite and cfg.keyword_search and "tutor_rewrite" in features else None
+    )
+    reranker = (
+        MeteredAuxModel(db, ctx, runtime, "tutor_rerank", effort=cfg.rerank_effort, json_output=True)
+        if cfg.rerank and "tutor_rerank" in features else None
+    )
     deps = TutorDeps(
         retriever=DocumentRetriever(
-            db, runtime.embedder, names, limit=runtime.config.top_k, keyword=runtime.config.keyword_search,
-            min_score=runtime.config.min_score,
+            db, runtime.embedder, names, limit=cfg.rerank_candidates if reranker else cfg.top_k,
+            keyword=cfg.keyword_search, min_score=cfg.min_score,
         ),
         llm=model,
+        rewriter=rewriter,
+        reranker=reranker,
         config=runtime.config,
         hooks_factory=lambda context: HarnessHooks(
             context, snapshot, daily_usage=daily_usage, tool_policies=(SEARCH_TOOL_POLICY,),

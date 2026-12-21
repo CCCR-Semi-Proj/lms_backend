@@ -1,0 +1,50 @@
+"""LiteLLM으로 보조 모델(질문 재작성, 근거 재정렬)을 부른다.
+
+하네스와의 약속(ports.AuxLLM)은 답변 모델과 같다. 호출자가 센 prompt를 그대로 보내고, 답변 상한을 모델에 전달하고,
+실제 사용량을 돌려준다. 재시도는 하지 않는다.
+"""
+
+from collections.abc import Callable
+from typing import Any
+
+from app.ai.tutor.ports import AuxReply
+
+TIMEOUT_SECONDS = 30
+
+
+class LiteLLMAuxModel:
+    def __init__(
+        self, model: str, *, reasoning_effort: str | None = None, json_output: bool = False,
+        completion_fn: Callable[..., Any] | None = None,
+    ) -> None:
+        self.model = model
+        self.reasoning_effort = reasoning_effort
+        self.json_output = json_output
+        self._completion_fn = completion_fn
+
+    def complete(self, *, prompt: str, max_output_tokens: int) -> AuxReply:
+        completion = self._completion_fn
+        if completion is None:
+            import litellm  # 불러오는 데 시간이 걸려 쓸 때 가져온다
+
+            completion = litellm.completion
+        options: dict[str, Any] = {}
+        if self.json_output:
+            options["response_format"] = {"type": "json_object"}
+        if self.reasoning_effort:
+            options["reasoning_effort"] = self.reasoning_effort  # 추론 모델은 temperature를 받지 않는다
+        else:
+            options["temperature"] = 0
+        response = completion(
+            model=self.model,
+            messages=[{"role": "user", "content": prompt}],
+            max_completion_tokens=max_output_tokens,
+            drop_params=True,  # 모델이 받지 않는 인자는 뺀다
+            timeout=TIMEOUT_SECONDS,
+            num_retries=0,
+            max_retries=0,
+            **options,
+        )
+        usage = getattr(response, "usage", None)
+        text = response.choices[0].message.content or ""
+        return AuxReply(text, getattr(usage, "prompt_tokens", None), getattr(usage, "completion_tokens", None), self.model)

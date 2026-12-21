@@ -25,8 +25,11 @@ class _RecordingRetriever:
         self._inner = inner
         self.seen: dict[str, Chunk] = {}
 
-    def search(self, *, query: str, course_id: str, unit_ids: Sequence[str]) -> list[Chunk]:
-        found = self._inner.search(query=query, course_id=course_id, unit_ids=unit_ids)
+    def search(
+        self, *, query: str, course_id: str, unit_ids: Sequence[str], extra_queries: Sequence[str] = (),
+    ) -> list[Chunk]:
+        extra = {"extra_queries": extra_queries} if extra_queries else {}
+        found = self._inner.search(query=query, course_id=course_id, unit_ids=unit_ids, **extra)
         self.seen.update({c["chunk_id"]: c for c in found})
         return found
 

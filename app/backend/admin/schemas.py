@@ -79,7 +79,7 @@ class RolePermission(BaseModel):
     mcpTools: list[str]
 
 
-ModelFeature = Literal["tutor", "grader", "fp_judge", "quiz_gen"]
+ModelFeature = Literal["tutor", "tutor_rewrite", "tutor_rerank", "grader", "fp_judge", "quiz_gen"]
 
 
 class ModelAssignment(BaseModel):

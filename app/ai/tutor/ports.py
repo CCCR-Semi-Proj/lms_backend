@@ -32,7 +32,11 @@ class Retriever(Protocol):
     unit_ids는 하네스(before_tool)가 고정한 값이다. 구현은 이 범위 밖의 청크를 돌려주면 안 된다.
     """
 
-    def search(self, *, query: str, course_id: str, unit_ids: Sequence[str]) -> list[Chunk]: ...
+    def search(
+        self, *, query: str, course_id: str, unit_ids: Sequence[str], extra_queries: Sequence[str] = (),
+    ) -> list[Chunk]:
+        """extra_queries는 같은 질문을 다르게 쓴 검색 문장(질문 재작성)이다. 구현은 query와 함께 순위에 반영한다."""
+        ...
 
 
 @dataclass(frozen=True)
@@ -56,3 +60,19 @@ class LLM(Protocol):
     def generate(
         self, *, prompt: str, question: str, chunks: Sequence[Chunk], max_output_tokens: int,
     ) -> LLMReply: ...
+
+
+@dataclass(frozen=True)
+class AuxReply:
+    """보조 모델(질문 재작성, 근거 재정렬)의 응답. 사용량을 모르면 None이다."""
+
+    text: str
+    input_tokens: int | None
+    output_tokens: int | None
+    model: str | None = None
+
+
+class AuxLLM(Protocol):
+    """답변이 아닌 보조 작업에 쓰는 모델. prompt는 호출자가 조립해 토큰을 센 입력이고, 구현은 바꾸지 않고 보낸다."""
+
+    def complete(self, *, prompt: str, max_output_tokens: int) -> AuxReply: ...

@@ -17,7 +17,8 @@ from psycopg import sql
 from psycopg.rows import dict_row
 
 from app.ai.rag.embedding import HashingEmbedder
-from app.ai.tutor.fakes import FakeLLM
+from app.ai.tutor.fakes import FakeAux, FakeLLM
+from app.ai.tutor.models import TutorConfig
 from app.ai.tutor.runtime import TutorRuntime, get_tutor_runtime
 from app.backend.admin import content_worker, system_status
 from app.backend.auth import accounts, bootstrap_admin
@@ -194,6 +195,88 @@ def test_tutor_study_searches_authorized_versions_and_persists_public_turn(exam_
         "SELECT t.answer, u.output_tokens FROM tutor_turns t JOIN llm_usage u USING (trace_id) WHERE t.turn_id = %s",
         (blocked.json()["turnId"],),
     ).fetchone() == (None, 120)
+
+
+def aux_runtime(monkeypatch, *, rewriter, reranker, llm):
+    """질문 재작성·재정렬 모델을 켠 튜터. 관리자가 기능별 모델을 고른 경우에만 쓰인다."""
+    by_model = {"aux-rewrite": rewriter, "aux-rerank": reranker}
+    runtime = TutorRuntime(
+        config=TutorConfig(keyword_search=True, rewrite=True, rerank=True, rerank_candidates=5),
+        llm_for_model=lambda model_id: llm,
+        aux_for_model=lambda model_id, effort, json_output: by_model[model_id],
+        input_policy=lambda ctx, message: PolicyDecision(True),
+        semantic_checker=lambda text: SemanticVerdict(True),
+    )
+    monkeypatch.setitem(app.dependency_overrides, get_tutor_runtime, lambda: runtime)
+
+
+def seed_aux_models(db, *features):
+    ids = {"tutor_rewrite": "aux-rewrite", "tutor_rerank": "aux-rerank"}
+    with db.transaction():
+        for feature in features:
+            db.execute("INSERT INTO llm_models VALUES (%s, 'test', 0.5, 1)", (ids[feature],))
+            db.execute("INSERT INTO feature_models VALUES (1, %s, %s)", (feature, ids[feature]))
+
+
+def test_tutor_runs_rewrite_and_rerank_and_records_each_call(exam_course_pool, monkeypatch):
+    client, db, headers = exam_course_pool
+    llm, rewriter, reranker = FakeLLM(answer="Routing tables describe network routes."), FakeAux("routing table"), FakeAux('{"ranked": [2, 1]}', usage=(400, 30))
+    aux_runtime(monkeypatch, rewriter=rewriter, reranker=reranker, llm=llm)
+    seed_tutor_policy(db)
+    seed_aux_models(db, "tutor_rewrite", "tutor_rerank")
+    seed_tutor_documents(db)
+    payload = {"courseId": "saa", "mode": "study", "unitId": "unit-2", "message": "Routing table 수강생"}
+    response = client.post(TUTOR_ASK, headers=headers, json=payload)
+    assert response.status_code == 200, response.text
+    turn = response.json()
+    assert turn["status"] == "answered" and len(turn["citations"]) == 2
+    assert "수강생" not in rewriter.calls[0]["prompt"]  # 보조 모델에도 개인정보를 가린 질문만 간다
+    assert "Routing table" in reranker.calls[0]["prompt"] and "[2]" in reranker.calls[0]["prompt"]
+    rows = db.execute(
+        "SELECT feature, model_id, input_tokens, output_tokens, cost_usd FROM llm_usage ORDER BY created_at",
+    ).fetchall()
+    assert [r[0] for r in rows] == ["tutor_rewrite", "tutor_rerank", "tutor"]
+    assert rows[1][1:4] == ("aux-rerank", 400, 30) and float(rows[1][4]) == pytest.approx(0.23)
+    assert turn["usage"]["model"] == "fake-model"  # 응답의 사용량은 답변 호출만이다
+
+
+def test_tutor_skips_auxiliary_steps_that_the_admin_has_not_configured(exam_course_pool, monkeypatch):
+    client, db, headers = exam_course_pool
+    llm, rewriter, reranker = FakeLLM(), FakeAux("routing table"), FakeAux('{"ranked": [1]}')
+    aux_runtime(monkeypatch, rewriter=rewriter, reranker=reranker, llm=llm)
+    seed_tutor_policy(db)
+    seed_aux_models(db, "tutor_rewrite")
+    seed_tutor_documents(db)
+    payload = {"courseId": "saa", "mode": "study", "unitId": "unit-2", "message": "Routing table"}
+    assert client.post(TUTOR_ASK, headers=headers, json=payload).json()["status"] == "answered"
+    assert reranker.calls == [] and len(rewriter.calls) == 1
+    assert [r[0] for r in db.execute("SELECT feature FROM llm_usage ORDER BY created_at").fetchall()] == ["tutor_rewrite", "tutor"]
+
+
+def test_tutor_reports_not_found_when_rerank_finds_no_helpful_passage(exam_course_pool, monkeypatch):
+    client, db, headers = exam_course_pool
+    llm = FakeLLM()
+    aux_runtime(monkeypatch, rewriter=FakeAux(""), reranker=FakeAux('{"ranked": []}'), llm=llm)
+    seed_tutor_policy(db)
+    seed_aux_models(db, "tutor_rewrite", "tutor_rerank")
+    seed_tutor_documents(db)
+    payload = {"courseId": "saa", "mode": "study", "unitId": "unit-2", "message": "Routing table"}
+    turn = client.post(TUTOR_ASK, headers=headers, json=payload).json()
+    assert turn["status"] == "not_found" and llm.calls == [] and turn["citations"] == []
+    assert [r[0] for r in db.execute("SELECT feature FROM llm_usage ORDER BY created_at").fetchall()] == ["tutor_rewrite", "tutor_rerank"]
+
+
+def test_tutor_blocks_when_the_request_token_limit_is_too_small_for_rerank(exam_course_pool, monkeypatch):
+    client, db, headers = exam_course_pool
+    llm = FakeLLM()
+    aux_runtime(monkeypatch, rewriter=FakeAux("routing table"), reranker=FakeAux('{"ranked": [1]}'), llm=llm)
+    seed_tutor_policy(db)
+    seed_aux_models(db, "tutor_rewrite", "tutor_rerank")
+    seed_tutor_documents(db)
+    db.execute("UPDATE harness_rule_versions SET threshold_value = 300 WHERE rule_id = 'LIM-TOKEN-01'")
+    payload = {"courseId": "saa", "mode": "study", "unitId": "unit-2", "message": "Routing table"}
+    turn = client.post(TUTOR_ASK, headers=headers, json=payload).json()
+    assert turn["status"] == "blocked" and turn["block"]["ruleId"] == "LIM-TOKEN-01" and llm.calls == []
 
 
 def test_tutor_enforces_server_exam_mode_and_rejects_other_courses(started_exam, tutor_provider):
@@ -2080,6 +2163,19 @@ def test_model_settings_initializes_and_saves_only_valid_versions(model_settings
     assert [row[:4] for row in audit] == [("admin", "model.settings.update", "model_settings", "req_update_user")] * 2
     assert [(row[4]["configVersion"], row[5]["configVersion"]) for row in audit] == [(0, 1), (1, 2)]
     assert audit[1][5]["featureModels"] == {"tutor": "model-a", "grader": "model-b"}
+
+
+def test_model_settings_accepts_the_tutor_search_features(model_settings_admin):
+    client, db, admin, _ = model_settings_admin
+    url = "/api/v1/admin/models/settings"
+    saved = client.put(url, headers=admin, json={"perLearnerDailyTokenLimit": 100, "features": [
+        {"feature": "tutor", "model": "model-a"}, {"feature": "tutor_rewrite", "model": "model-a"},
+        {"feature": "tutor_rerank", "model": "model-b"},
+    ]})
+    assert saved.status_code == 200, saved.text
+    assert {f["feature"]: (f["label"], f["model"]) for f in saved.json()["features"]} == {
+        "tutor": ("AI 튜터", "model-a"), "tutor_rewrite": ("튜터 질문 재작성", "model-a"), "tutor_rerank": ("튜터 근거 재정렬", "model-b"),
+    }
 
 
 def test_model_settings_preserves_budget_and_today_spend_across_concurrent_changes(model_settings_admin):

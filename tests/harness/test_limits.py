@@ -10,6 +10,7 @@ from app.safety.harness.rules import INITIAL_RULE_VERSIONS, RuleId, RuleSnapshot
 def snapshot(**overrides):
     """overrides: {RuleId: {필드: 값}}. 바꾼 규칙은 버전 2로 만든다."""
     rules = {v.rule_id: v for v in INITIAL_RULE_VERSIONS}
+    rules[RuleId.LIM_TOKEN_01] = replace(rules[RuleId.LIM_TOKEN_01], threshold_value=4000)  # 한도 동작은 초기값과 무관하게 4000으로 확인한다
     for rule_id, changes in overrides.items():
         rules[RuleId(rule_id)] = replace(rules[RuleId(rule_id)], version=2, **changes)
     return RuleSnapshot(rules)

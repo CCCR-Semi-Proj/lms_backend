@@ -8,7 +8,8 @@ from app.ai.tutor import runtime
 from app.backend.admin import content_worker
 
 NAMES = ["LMS_EMBEDDING_MODEL", "LMS_CHUNK_MAX_CHARS", "LMS_CHUNK_OVERLAP_CHARS", "LMS_RETRIEVAL_TOP_K",
-         "LMS_CONTEXT_TOKEN_BUDGET", "LMS_RETRIEVAL_MIN_SCORE", "LMS_RETRIEVAL_KEYWORD"]
+         "LMS_CONTEXT_TOKEN_BUDGET", "LMS_RETRIEVAL_MIN_SCORE", "LMS_RETRIEVAL_KEYWORD",
+         "LMS_QUERY_REWRITE", "LMS_RERANK", "LMS_RERANK_CANDIDATES", "LMS_RERANK_EFFORT"]
 
 
 @pytest.fixture(autouse=True)
@@ -104,5 +105,24 @@ def test_keyword_search_is_on_by_default_and_can_be_turned_off(monkeypatch):
 
 def test_keyword_flag_rejects_other_values(monkeypatch):
     monkeypatch.setenv("LMS_RETRIEVAL_KEYWORD", "maybe")
+    with pytest.raises(settings.SettingsError):
+        settings.load_tutor_config()
+
+
+def test_rewrite_and_rerank_defaults_and_overrides(monkeypatch):
+    config = settings.load_tutor_config()
+    assert (config.rewrite, config.rerank, config.rerank_candidates, config.rerank_effort) == (True, True, 20, "low")
+    monkeypatch.setenv("LMS_QUERY_REWRITE", "false")
+    monkeypatch.setenv("LMS_RERANK_CANDIDATES", "10")
+    monkeypatch.setenv("LMS_RERANK_EFFORT", "none")
+    config = settings.load_tutor_config()
+    assert (config.rewrite, config.rerank_candidates, config.rerank_effort) == (False, 10, "none")
+
+
+@pytest.mark.parametrize("name, value", [
+    ("LMS_RERANK_EFFORT", "extreme"), ("LMS_RERANK_CANDIDATES", "3"), ("LMS_RERANK", "maybe"),
+])
+def test_bad_rerank_settings_are_rejected(monkeypatch, name, value):
+    monkeypatch.setenv(name, value)
     with pytest.raises(settings.SettingsError):
         settings.load_tutor_config()

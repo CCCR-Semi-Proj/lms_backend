@@ -8,6 +8,8 @@ from app.backend.errors import ApiError
 
 FEATURE_LABELS: dict[ModelFeature, str] = {
     "tutor": "AI 튜터",
+    "tutor_rewrite": "튜터 질문 재작성",
+    "tutor_rerank": "튜터 근거 재정렬",
     "grader": "서술형 채점·재평가",
     "fp_judge": "오탐 판정",
     "quiz_gen": "문항 출제",
