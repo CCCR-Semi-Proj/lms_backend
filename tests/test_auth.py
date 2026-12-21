@@ -22,6 +22,7 @@ from app.ai.rag.embedding import HashingEmbedder
 from app.ai.tutor.fakes import FakeAux, FakeLLM
 from app.ai.tutor.models import TutorConfig
 from app.ai.tutor.runtime import TutorRuntime, get_tutor_runtime
+from app.backend import seed_demo
 from app.backend.admin import content_storage, content_worker, router as admin_router, system_status
 from app.backend.auth import accounts, bootstrap_admin
 from app.backend.auth.security import JWT_ALGORITHM, issue_access_token, password_hash
@@ -488,6 +489,90 @@ def test_bootstrap_creates_admin_without_replacing_existing_account(auth, monkey
     user = response.json()["user"]
     assert user == {"id": "u-admin-1", "name": "관리자", "email": email, "role": "admin", "courseIds": []}
     assert client.get(ME, headers=bearer(response.json()["token"])).json() == user
+
+
+_DEMO_ROLES = {
+    "demo-admin": "admin",
+    "demo-instructor": "instructor",
+    "demo-learner-1": "learner",
+    "demo-learner-2": "learner",
+    "demo-learner-3": "learner",
+}
+
+
+@pytest.fixture
+def demo_seed_passwords(monkeypatch):
+    passwords = {user_id: token_urlsafe(18) for user_id in _DEMO_ROLES}
+    monkeypatch.setenv("LMS_DEMO_PASSWORDS", json.dumps(passwords))
+    monkeypatch.setattr(sys, "argv", ["seed_demo"])
+    return passwords
+
+
+def test_demo_seed_cli_is_repeatable_and_supports_login_and_quiz(auth, demo_seed_passwords, monkeypatch):
+    client, db, _ = auth
+    seed_demo.main()
+    accounts_sql = "SELECT user_id, password_hash FROM users WHERE user_id LIKE 'demo-%' ORDER BY user_id"
+    progress_sql = "SELECT * FROM section_completions ORDER BY user_id, section_id"
+    original_accounts = db.execute(accounts_sql).fetchall()
+    original_progress = db.execute(progress_sql).fetchall()
+    assert len(original_accounts) == 5 and len(original_progress) == 3
+
+    monkeypatch.setenv("LMS_DEMO_PASSWORDS", json.dumps({user_id: token_urlsafe(18) for user_id in _DEMO_ROLES}))
+    seed_demo.main()
+    assert db.execute(accounts_sql).fetchall() == original_accounts
+    assert db.execute(progress_sql).fetchall() == original_progress
+    assert db.execute("SELECT count(*) FROM courses WHERE course_id = 'demo-aws-basics'").fetchone() == (1,)
+    assert db.execute("SELECT count(*) FROM units WHERE course_id = 'demo-aws-basics'").fetchone() == (2,)
+    assert db.execute("SELECT count(*) FROM sections WHERE section_id LIKE 'demo-%'").fetchone() == (4,)
+    assert db.execute("SELECT count(*) FROM questions WHERE question_id LIKE 'demo-%'").fetchone() == (4,)
+    assert db.execute("SELECT count(*) FROM course_memberships WHERE course_id = 'demo-aws-basics'").fetchone() == (4,)
+
+    tokens = {}
+    for user_id, role in _DEMO_ROLES.items():
+        response = client.post(LOGIN, json={"email": f"{user_id}@lms.test", "password": demo_seed_passwords[user_id]})
+        assert response.status_code == 200
+        data = response.json()
+        assert (data["user"]["id"], data["user"]["role"]) == (user_id, role)
+        assert data["user"]["courseIds"] == ([] if role == "admin" else ["demo-aws-basics"])
+        tokens[user_id] = bearer(data["token"])
+
+    headers = tokens["demo-learner-1"]
+    courses = client.get("/api/v1/courses", headers=headers)
+    assert courses.json() == [{"id": "demo-aws-basics", "title": "AWS 기초 데모"}]
+    unit_url = "/api/v1/units/demo-aws-s3"
+    unit = client.get(unit_url, headers=headers).json()
+    assert unit["completed"] is True and len(unit["sections"]) == 2
+    assert client.post(f"{unit_url}/quiz-sessions", headers=tokens["demo-learner-2"]).status_code == 409
+    quiz = client.post(f"{unit_url}/quiz-sessions", headers=headers)
+    assert quiz.status_code == 200, quiz.text
+    session = quiz.json()
+    assert len(session["items"]) == 3
+    submitted = client.post(f"/api/v1/quiz-sessions/{session['id']}/submit", headers=headers, json={
+        "answers": [
+            {"questionId": "demo-aws-s3-mcq-1", "chosenChoice": 0},
+            {"questionId": "demo-aws-s3-essay-1", "answer": "이전 버전은 보존됩니다."},
+        ],
+    })
+    assert submitted.status_code == 200, submitted.text
+    assert submitted.json()["result"]["essay"] == {"total": 1, "score": 2, "maxScore": 2}
+
+
+def test_demo_seed_cli_rolls_back_on_existing_email_conflict(auth, demo_seed_passwords, capsys):
+    _, db, _ = auth
+    db.execute("UPDATE users SET email = 'demo-learner-3@lms.test' WHERE user_id = 'learner'")
+    with pytest.raises(SystemExit) as conflict:
+        seed_demo.main()
+    assert conflict.value.code == 1
+    assert "conflicts with demo account demo-learner-3" in capsys.readouterr().err
+    assert db.execute("SELECT user_id, email FROM users").fetchall() == [("learner", "demo-learner-3@lms.test")]
+    assert db.execute("SELECT course_id FROM courses").fetchall() == [("saa",)]
+
+
+@pytest.mark.parametrize("secret", ["invalid JSON", "[]", "{}"])
+def test_demo_seed_requires_a_complete_password_secret(monkeypatch, secret):
+    monkeypatch.setenv("LMS_DEMO_PASSWORDS", secret)
+    with pytest.raises(seed_demo.DemoSeedError, match="five demo account IDs"):
+        seed_demo.read_passwords()
 
 
 def test_learning_lists_only_enrolled_courses_and_checks_current_role(auth):
