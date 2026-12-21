@@ -83,6 +83,29 @@ MVP 기능의 DB 연결에는 `PGOPTIONS="-c search_path=lms_mvp,public"`을 지
 
 액세스 토큰 만료 시간은 기본 120분이며 `JWT_ACCESS_TOKEN_TTL_MINUTES`에서 설정할 수 있습니다. 만료로 `401 UNAUTHORIZED`가 반환되면 프론트는 저장된 토큰을 지우고 로그인 화면으로 이동합니다.
 
+## AWS 데모 계정과 학습 데이터 등록
+
+데모 RDS에 연결할 수 있는 실행 환경에서 API와 같은 `PGHOST`, `PGPORT`, `PGDATABASE`, `PGUSER`, `PGPASSWORD`를 설정합니다. 시드 프로세스에는 계정별로 다른 비밀번호를 담은 JSON 비밀값을 `LMS_DEMO_PASSWORDS`로 주입합니다. 아래 값은 비밀값의 형식을 보여 주는 자리표시자입니다.
+
+```json
+{
+  "demo-admin": "<관리자 비밀번호>",
+  "demo-instructor": "<강사 비밀번호>",
+  "demo-learner-1": "<수강생 1 비밀번호>",
+  "demo-learner-2": "<수강생 2 비밀번호>",
+  "demo-learner-3": "<수강생 3 비밀번호>"
+}
+```
+
+```powershell
+uv run --locked alembic -x schema=lms_mvp upgrade head
+uv run --locked python -m app.backend.seed_demo
+```
+
+로그인 이메일은 JSON 키에 `@lms.test`를 붙인 값입니다. 예를 들어 `demo-learner-1@lms.test`로 로그인하면 **AWS 기초 데모** 과목의 S3 단원에서 바로 퀴즈를 시작할 수 있습니다. 수강생 2는 S3 단원을 일부 완료한 상태이고 수강생 3은 처음부터 시작합니다. 강사는 데모 과목에 배정됩니다.
+
+시드 명령은 한 트랜잭션에서 누락된 데모 데이터를 추가합니다. 재실행해도 기존 계정의 비밀번호와 진도 기록을 유지합니다. 다른 계정과 데모 계정의 ID 또는 이메일이 충돌하면 전체 실행을 되돌립니다.
+
 ## 수강 과목과 단원 조회
 
 수강생으로 로그인한 뒤 `Authorization: Bearer <token>` 헤더를 넣어 호출합니다.
