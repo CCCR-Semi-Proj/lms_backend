@@ -67,6 +67,11 @@ def update_user(
     (before,) = read_admin_users(db, user_id)
     role = body.get("role", before.role)
     active = body.get("active", before.active)
+    if admin_id == user_id and (role != "admin" or not active):
+        raise ApiError(
+            403, "SELF_ADMIN_LOCKOUT", "자신의 관리자 권한을 낮추거나 계정을 비활성화할 수 없습니다.",
+        )
+
     course_ids = sorted(set(body.get("courseIds", before.courseIds)))
     if course_ids != before.courseIds:
         replace_user_courses(db, user_id, course_ids)

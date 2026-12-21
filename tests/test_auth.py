@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
 from secrets import token_urlsafe
+from threading import Barrier
 from unittest.mock import Mock
 from uuid import uuid4
 
@@ -2072,6 +2073,61 @@ def test_admin_user_management_validates_changes_and_updates_existing_access(man
         ("admin", "user.update", "user", "learner", "req_update_user", old, new)
         for old, new in ((original, moved), (moved, inactive), (inactive, reactivated))
     ]
+
+
+def test_admin_cannot_remove_own_admin_access(managed_users):
+    client, db, admin, _ = managed_users
+    url = "/api/v1/admin/users/admin"
+    for body in ({"role": "instructor"}, {"role": "learner"}, {"active": False}):
+        response = client.patch(url, headers=admin, json={**body, "courseIds": ["bbb"]})
+        assert response.status_code == 403
+        assert response.json()["code"] == "SELF_ADMIN_LOCKOUT"
+        assert response.json()["request_id"] == admin["X-Request-Id"]
+
+    assert db.execute("SELECT role, active FROM users WHERE user_id = 'admin'").fetchone() == ("admin", True)
+    assert db.execute("SELECT course_id FROM course_memberships WHERE user_id = 'admin'").fetchall() == []
+    assert db.execute("SELECT action FROM audit_logs").fetchall() == []
+
+    response = client.patch(url, headers=admin, json={"role": "admin", "active": True, "courseIds": ["bbb"]})
+    assert response.status_code == 200
+    assert response.json()["courseIds"] == ["bbb"]
+
+
+def test_concurrent_admin_demotions_leave_an_active_admin(managed_users, monkeypatch):
+    client, db, admin, learner = managed_users
+    db.execute("UPDATE users SET role = 'admin' WHERE user_id = 'learner'")
+    tokens = {"admin": admin, "learner": learner}
+    real_update = admin_router.update_user
+    ready = Barrier(2)
+
+    def synchronized_update(*args):
+        # Both requests must pass route authorization before either locks the accounts.
+        ready.wait(timeout=10)
+        return real_update(*args)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(admin_router, "update_user", synchronized_update)
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            pending = {
+                actor: workers.submit(
+                    client.patch, f"/api/v1/admin/users/{target}", headers=tokens[actor], json={"role": "instructor"},
+                )
+                for actor, target in (("admin", "learner"), ("learner", "admin"))
+            }
+            responses = {actor: call.result() for actor, call in pending.items()}
+
+    assert sorted(response.status_code for response in responses.values()) == [200, 403]
+    remaining = next(actor for actor, response in responses.items() if response.status_code == 200)
+    demoted = next(actor for actor, response in responses.items() if response.status_code == 403)
+    assert responses[demoted].json()["code"] == "FORBIDDEN_ROLE"
+    assert db.execute("SELECT user_id FROM users WHERE active AND role = 'admin'").fetchall() == [(remaining,)]
+    assert db.execute("SELECT actor_user_id, target_id, action FROM audit_logs").fetchall() == [
+        (remaining, demoted, "user.update")
+    ]
+
+    restored = client.patch(f"/api/v1/admin/users/{demoted}", headers=tokens[remaining], json={"role": "admin"})
+    assert restored.status_code == 200
+    assert client.get("/api/v1/admin/users", headers=tokens[demoted]).status_code == 200
 
 
 def test_concurrent_admin_user_edits_preserve_both_changes(managed_users):
