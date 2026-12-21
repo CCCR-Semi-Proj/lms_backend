@@ -1,0 +1,11 @@
+# embedder 이미지: S3 → SQS → Lambda 임베딩 함수(컨테이너 이미지 Lambda).
+FROM public.ecr.aws/lambda/python:3.11.2026.12.18.06
+RUN pip install --no-cache-dir uv==0.13.17
+COPY pyproject.toml uv.lock /tmp/build/
+RUN cd /tmp/build \
+ && uv export --locked --no-dev --no-emit-project --no-hashes --format requirements-txt -o requirements.txt \
+ && uv pip install --system --no-cache -r requirements.txt \
+ && rm -rf /tmp/build
+COPY app ${LAMBDA_TASK_ROOT}/app
+# 핸들러는 AI 담당이 만든다. 모듈 경로가 바뀌면 이 줄만 고친다.
+CMD ["app.ai.rag.lambda_handler.handler"]

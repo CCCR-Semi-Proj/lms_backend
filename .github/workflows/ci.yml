@@ -1,0 +1,45 @@
+name: ci
+
+on:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      db:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_USER: lms
+          POSTGRES_PASSWORD: lms-ci        # CI 전용 일회용 DB
+          POSTGRES_DB: lms
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U lms -d lms"
+          --health-interval 2s --health-timeout 3s --health-retries 30
+    env:
+      # 테스트는 호스트가 127.0.0.1이고 DB 이름이 lms일 때만 돈다(tests/test_api.py 등)
+      PGHOST: 127.0.0.1
+      PGPORT: "5432"
+      PGDATABASE: lms
+      PGUSER: lms
+      PGPASSWORD: lms-ci
+      UV_PYTHON: "3.11"
+    steps:
+      - uses: actions/checkout@v7
+      - run: pipx install uv==0.13.17
+      - run: uv sync --locked
+      - run: uv run --locked pytest -q
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: docker build -t lms-api:ci .
+      - name: embedder 이미지(핸들러가 있을 때만)
+        run: |
+          if [ -f app/ai/rag/lambda_handler.py ]; then
+            docker build --provenance=false -f Dockerfile.embedder -t lms-embedder:ci .
+          else
+            echo "app/ai/rag/lambda_handler.py 없음: 건너뜀"
+          fi
