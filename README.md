@@ -17,7 +17,8 @@ Python 3.11 이상, uv, Docker Compose가 필요합니다.
 | ④ 한재윤 | `app/backend/auth/`, `learning/`, `assessment/`, `hitl/`, `admin/` | 인증·학습·평가·시험, 신고 접수·승인, 사용자·콘텐츠 관리(3·4·6~10장) |
 
 각 담당자는 자신의 `router.py`에서 기능별 라우터를 등록합니다. `app/main.py`가 세 라우터에
-`/api/v1`을 붙이므로 하위 라우터에는 이 접두사를 넣지 않습니다. DB 연결은 `app/database.py`를 공유합니다.
+프론트엔드 기본값과 같은 `/api`를 붙이므로 하위 라우터에는 이 접두사를 넣지 않습니다.
+기존 `/api/v1` 호출도 지원합니다. DB 연결은 `app/database.py`를 공유합니다.
 
 - 튜터는 백엔드가 확인한 수강 범위에서 검색하고 하네스 검사 결과를 반영합니다. 차단 시 신고에 쓸 `block.eventId`를 전달합니다.
 - 백엔드는 강사 권한과 중복 결정을 확인합니다. 튜터와 하네스는 각각 재평가와 오탐 판정을 담당하고 같은 `thread_id`로 작업을 이어갑니다.
@@ -42,8 +43,8 @@ uv run uvicorn app.main:app --reload --no-access-log
 DB 중지 명령은 `docker compose stop db`입니다. 데이터는 Docker 볼륨에 유지됩니다.
 테스트는 로컬 lms DB에서 테스트별 임시 스키마를 사용하고 종료 시 해당 스키마를 삭제합니다.
 
-[Swagger UI](http://127.0.0.1:8000/docs)에서 POST /api/v1/courses에
-`{"title":"파이썬 기초"}`를 보내고 GET /api/v1/examples/courses 또는 GET /api/v1/courses/{course_id}로 조회합니다.
+[Swagger UI](http://127.0.0.1:8000/docs)에서 POST /api/courses에
+`{"title":"파이썬 기초"}`를 보내고 GET /api/examples/courses 또는 GET /api/courses/{course_id}로 조회합니다.
 `GET /healthz`와 기존 `GET /health`는 API 프로세스 상태를 확인합니다.
 `GET /readyz`는 PostgreSQL에서 `SELECT 1`을 실행하며 실패하면 `503`을 반환합니다.
 API는 `X-Request-Id`를 응답 헤더로 반환하고 각 요청의 상태 코드와 추적 식별자를 stdout에 한 줄 JSON으로 기록합니다.
@@ -79,7 +80,7 @@ MVP 기능의 DB 연결에는 `PGOPTIONS="-c search_path=lms_mvp,public"`을 지
    uv run --locked python -m app.backend.auth.bootstrap_admin --email admin@lms.test --name 'LMS 관리자'
    ```
 
-3. `POST /api/v1/auth/login`에 `{ "email": "admin@lms.test", "password": "관리자 비밀번호" }`를 보내고, 응답의 `token`을 `Authorization: Bearer <token>` 헤더에 넣어 `GET /api/v1/auth/me`를 호출합니다.
+3. `POST /api/auth/login`에 `{ "email": "admin@lms.test", "password": "관리자 비밀번호" }`를 보내고, 응답의 `token`을 `Authorization: Bearer <token>` 헤더에 넣어 `GET /api/auth/me`를 호출합니다.
 
 액세스 토큰 만료 시간은 기본 120분이며 `JWT_ACCESS_TOKEN_TTL_MINUTES`에서 설정할 수 있습니다. 만료로 `401 UNAUTHORIZED`가 반환되면 프론트는 저장된 토큰을 지우고 로그인 화면으로 이동합니다.
 
@@ -110,9 +111,9 @@ uv run --locked python -m app.backend.seed_demo
 
 수강생으로 로그인한 뒤 `Authorization: Bearer <token>` 헤더를 넣어 호출합니다.
 
-- `GET /api/v1/courses`는 내 수강 과목 목록을 반환합니다.
-- `GET /api/v1/courses/{courseId}/units`는 단원 목록과 내가 완료한 섹션을 반환합니다. 미수강 과목은 `403 NOT_ENROLLED`를 반환합니다.
-- `GET /api/v1/units/{unitId}`는 단원 요약과 각 섹션의 마크다운 본문을 반환합니다.
+- `GET /api/courses`는 내 수강 과목 목록을 반환합니다.
+- `GET /api/courses/{courseId}/units`는 단원 목록과 내가 완료한 섹션을 반환합니다. 미수강 과목은 `403 NOT_ENROLLED`를 반환합니다.
+- `GET /api/units/{unitId}`는 단원 요약과 각 섹션의 마크다운 본문을 반환합니다.
 
 ## 이의신청 재평가 작업자
 
@@ -139,7 +140,7 @@ uv run --locked python -m app.safety.vision.worker
 
 1. S3 버킷의 버전 관리를 활성화하고 API 환경의 `LMS_CONTENT_BUCKET`에 버킷 이름을 지정합니다. AWS SDK가 사용할 리전과 IAM 역할을 배포 환경에 설정합니다.
 2. API 역할에는 해당 버킷의 `s3:GetBucketVersioning`과 `raw/*` 객체의 `s3:PutObject`, `s3:DeleteObjectVersion`이 필요합니다. 작업자 역할에는 같은 객체의 `s3:GetObjectVersion`을 부여합니다. DB가 참조하는 S3 버전은 버킷 수명 주기 정책에서 보존합니다.
-3. Alembic 마이그레이션을 적용한 뒤 새 API와 작업자를 배포합니다. `POST /api/v1/admin/contents`에 `fileName`, `unitId`, 선택적 `title`, Markdown `body`를 보냅니다. API는 원본을 `raw/<unitId>/<docId>.md`에 올리고 PostgreSQL에 `pending` 버전 메타데이터를 저장합니다. 학습 화면의 본문은 `sections:import`에서 등록합니다.
+3. Alembic 마이그레이션을 적용한 뒤 새 API와 작업자를 배포합니다. `POST /api/admin/contents`에 `fileName`, `unitId`, 선택적 `title`, Markdown `body`를 보냅니다. API는 원본을 `raw/<unitId>/<docId>.md`에 올리고 PostgreSQL에 `pending` 버전 메타데이터를 저장합니다. 학습 화면의 본문은 `sections:import`에서 등록합니다.
 
 ```powershell
 uv run --locked alembic -x schema=lms_mvp upgrade head

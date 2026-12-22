@@ -9,6 +9,20 @@ from app.database import initialize
 from app.main import app
 
 
+def test_frontend_api_prefix_and_legacy_alias():
+    with TestClient(app, follow_redirects=False) as client:
+        paths = client.get("/openapi.json").json()["paths"]
+        assert "post" in paths["/api/auth/login"]
+        assert "post" in paths["/api/tutor/ask"]
+        assert "post" in paths["/api/vision/events"]
+        assert not any(path.startswith("/api/v1/") for path in paths)
+
+        for prefix in ("/api", "/api/v1"):
+            response = client.get(f"{prefix}/auth/me")
+            assert response.status_code == 401
+            assert response.json()["code"] == "UNAUTHORIZED"
+
+
 @pytest.fixture
 def client(monkeypatch):
     name = "test_" + uuid4().hex
