@@ -153,7 +153,7 @@ ID는 문자열이며 프론트는 형식을 해석하지 않는다.
 | GET | `/admin/users` | 관리자 | 계정 목록 | USERS, COURSE_MEMBERSHIPS |
 | GET | `/admin/courses` | 관리자 | 전체 과목 목록 | COURSES |
 | POST | `/admin/users` | 관리자 | 수강생·강사 계정 생성 | USERS, COURSE_MEMBERSHIPS, AUDIT_LOGS |
-| PATCH | `/admin/users/{id}` | 관리자 | 역할·활성·과목 변경 | USERS, COURSE_MEMBERSHIPS |
+| PATCH | `/admin/users/{id}` | 관리자 | 활성·과목 변경 | USERS, COURSE_MEMBERSHIPS |
 | GET | `/admin/permissions` | 관리자 | 역할별 API·MCP 권한표 | (코드) |
 | GET | `/admin/units` | 관리자 | 단원 목록 | UNITS, DOCUMENTS |
 | POST | `/admin/units` | 관리자 | 단원 생성 | UNITS |
@@ -799,14 +799,14 @@ AI가 유지를 제안해도 강사는 `correct`와 임의 점수를 보낼 수 
 | --- | --- | --- | --- |
 | GET `/admin/users` | 전체 계정 목록과 역할·수강·담당 과목·활성 상태. | — | `AdminUser[]` `{ id, name, email, role, courseIds, active, lastLoginAt? }` |
 | POST `/admin/users` | 수강생·강사를 생성하고 과목을 배정한다. 비밀번호는 해시로 저장하고 응답·감사 로그에서 제외한다. | `{ name, email, password, role, courseIds? }`. 역할은 `learner` 또는 `instructor` | 201 `AdminUser`. 이메일 중복은 409 `EMAIL_ALREADY_EXISTS`, 없는 과목은 400 `INVALID_COURSE` |
-| PATCH `/admin/users/{id}` | 계정의 역할, 활성 여부, 수강·담당 과목을 바꾼다. | `{ role?, active?, courseIds? }` | `AdminUser`. `courseIds`를 주면 COURSE_MEMBERSHIPS를 그 목록으로 바꾼다. 감사 `user.update` |
+| PATCH `/admin/users/{id}` | 계정의 활성 여부와 수강·담당 과목을 바꾼다. | `{ active?, courseIds? }` | `AdminUser`. `courseIds`를 주면 COURSE_MEMBERSHIPS를 그 목록으로 바꾼다. 감사 `user.update` |
 | GET `/admin/permissions` | 역할별로 쓸 수 있는 API·MCP 도구 표(화면 표시용). | — | `{ role, apis[], mcpTools[] }[]` |
 
 v1은 계정을 DB 초기화로 넣고, 계정 생성 API는 두지 않는다.
 
 계정 수정에서 생략한 필드는 유지한다. `courseIds: []`는 과목 배정을 모두 해제한다. 존재하지 않는 과목이 포함되면 `400 INVALID_COURSE`를 반환하고 수정 내용을 저장하지 않는다.
 
-관리자가 자신의 역할을 강사·수강생으로 변경하거나 자신의 계정을 비활성화하려 하면 `403 SELF_ADMIN_LOCKOUT`을 반환한다. 다른 활성 관리자는 대상 관리자의 역할과 활성 상태를 변경할 수 있다.
+계정 역할은 생성할 때 지정하며, 이후 변경 요청은 `400 INVALID_USER`로 거부한다. 관리자가 자신의 계정을 비활성화하려 하면 `403 SELF_ADMIN_LOCKOUT`을 반환한다.
 
 권한표의 `apis`는 등록된 인증 API를 `메서드 /경로` 형식으로 보여 준다. 본인·수강·담당 과목 검사는 실제 API가 수행한다. `mcpTools`는 역할에 직접 공개된 도구를 표시하며 현재는 빈 배열을 반환한다. AWS 공식 문서 검색은 튜터 API 내부에서 호출된다.
 
