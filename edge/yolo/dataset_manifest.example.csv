@@ -1,0 +1,5 @@
+image_path,photographer_id,session_id,label,lighting,condition,consent,split
+photos/p1_s1_001.jpg,p1,p1-s1,seated,bright,정면 착석,yes,calibration
+photos/p1_s1_002.jpg,p1,p1-s1,empty,bright,빈 의자,yes,calibration
+photos/p1_s2_001.jpg,p1,p1-s2,seated,backlight,창문 역광 필기 자세,yes,evaluation
+photos/p1_s2_002.jpg,p1,p1-s2,empty,backlight,좌석 밖 옆자리에 사람,yes,evaluation
