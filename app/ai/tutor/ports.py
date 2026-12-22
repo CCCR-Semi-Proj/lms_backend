@@ -6,7 +6,7 @@ AI-01에서는 fakes.py의 가짜를 끼운다. 진짜 검색(pgvector)과 모�
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Protocol, TypedDict
+from typing import NotRequired, Protocol, TypedDict
 
 
 class Chunk(TypedDict):
@@ -20,6 +20,7 @@ class Chunk(TypedDict):
     title: str  # 문서 버전 제목
     text: str
     score: float
+    source_url: NotRequired[str]
 
 
 def make_chunk_id(doc_id: str, doc_version: int, chunk_no: int) -> str:

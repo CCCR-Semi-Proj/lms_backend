@@ -34,5 +34,5 @@ def read_role_permissions(paths: dict) -> list[RolePermission]:
             for role in roles_for_operation(path, operation.get("tags", [])):
                 apis[role].add(f"{method.upper()} {path}")
 
-    # No role-scoped MCP tools are registered in this runtime yet.
+    # This table lists tools exposed directly to a role. Tutor tools run inside its API.
     return [RolePermission(role=role, apis=sorted(apis[role]), mcpTools=[]) for role in ROLES]

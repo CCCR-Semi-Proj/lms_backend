@@ -2,6 +2,7 @@ import json
 import sys
 from argparse import Namespace
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
 from secrets import token_urlsafe
@@ -21,6 +22,7 @@ from psycopg import sql
 from psycopg.rows import dict_row
 
 from app.ai.rag.embedding import HashingEmbedder
+from app.ai.tutor.aws_documentation import AwsDocumentation, Topic
 from app.ai.tutor.fakes import FakeAux, FakeLLM
 from app.ai.tutor.models import TutorConfig
 from app.ai.tutor.runtime import TutorRuntime, get_tutor_runtime
@@ -147,6 +149,38 @@ def tutor_provider(monkeypatch):
     )
     monkeypatch.setitem(app.dependency_overrides, get_tutor_runtime, lambda: runtime)
     return model, exam_checks
+
+
+def test_tutor_publishes_and_persists_an_aws_documentation_citation(exam_course_pool, tutor_provider, monkeypatch):
+    client, db, headers = exam_course_pool
+    seed_tutor_policy(db)
+    seed_tutor_documents(db)
+    url = "https://docs.aws.amazon.com/vpc/latest/userguide/VPC_Route_Tables.html"
+    docs = AwsDocumentation({"saa": [Topic("unit-2", "VPC", url.removeprefix("https://docs.aws.amazon.com"))]})
+
+    async def read_page(topics, names, chunks):
+        assert [(topic.term, topic.unit_id) for topic in topics] == [("VPC", "unit-2")]
+        chunks.append({
+            "chunk_id": "aws-vpc:1:0", "unit_id": "unit-2", "doc_id": "aws-vpc", "doc_version": 1,
+            "chunk_no": 0, "title": "Route tables", "text": "A route table contains rules called routes.",
+            "score": 0.0, "source_url": url,
+        })
+
+    monkeypatch.setattr(docs, "_retrieve", read_page)
+    runtime = app.dependency_overrides[get_tutor_runtime]()
+    monkeypatch.setitem(app.dependency_overrides, get_tutor_runtime, lambda: replace(runtime, aws_documentation=docs))
+    response = client.post(
+        TUTOR_ASK, headers=headers,
+        json={"courseId": "saa", "mode": "study", "unitId": "unit-2", "message": "VPC Routing table"},
+    )
+    assert response.status_code == 200, response.text
+    turn = response.json()
+    assert turn["status"] == "answered"
+    assert any(c["docId"] == "doc-current" and "sourceUrl" not in c for c in turn["citations"])
+    assert [c["sourceUrl"] for c in turn["citations"] if "sourceUrl" in c] == [url]
+    assert db.execute("SELECT citations FROM tutor_turns WHERE turn_id = %s", (turn["turnId"],)).fetchone()[0] == turn[
+        "citations"
+    ]
 
 
 def test_tutor_study_searches_authorized_versions_and_persists_public_turn(exam_course_pool, tutor_provider):

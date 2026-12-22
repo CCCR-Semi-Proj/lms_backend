@@ -4,8 +4,9 @@ from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, Request
 from psycopg.types.json import Jsonb
-from pydantic import BaseModel, StringConstraints
+from pydantic import BaseModel, Field, StringConstraints
 
+from app.ai.tutor.aws_documentation import AWS_DOCUMENTATION_POLICY
 from app.ai.tutor.models import Status, TutorDeps, TutorModelError, TutorRequest, TutorResult
 from app.ai.tutor.nodes import SEARCH_TOOL_POLICY
 from app.ai.tutor.runtime import (
@@ -52,6 +53,7 @@ class TutorCitation(BaseModel):
     title: str
     excerpt: str
     score: float
+    sourceUrl: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class TutorBlock(BaseModel):
@@ -153,6 +155,7 @@ def _public_citations(
         TutorCitation(
             unitId=c.unit_id, unitTitle=mask_secrets(mask_pii(unit_titles[c.unit_id], names).text)[0],
             docId=c.doc_id, docVersion=c.doc_version, title=c.title, excerpt=c.excerpt, score=c.score,
+            sourceUrl=c.source_url,
         )
         for c in result.citations
     ]
@@ -249,9 +252,11 @@ def ask_tutor(
         llm=model,
         rewriter=rewriter,
         reranker=reranker,
+        aws_documentation=runtime.aws_documentation,
+        registered_names=names,
         config=runtime.config,
         hooks_factory=lambda context: HarnessHooks(
-            context, snapshot, daily_usage=daily_usage, tool_policies=(SEARCH_TOOL_POLICY,),
+            context, snapshot, daily_usage=daily_usage, tool_policies=(SEARCH_TOOL_POLICY, AWS_DOCUMENTATION_POLICY),
             registered_names=names, input_policy=runtime.input_policy, semantic_checker=runtime.semantic_checker,
             exam_semantic_checker=runtime.exam_semantic_checker, exam_question=question,
         ),

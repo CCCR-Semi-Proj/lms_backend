@@ -9,6 +9,7 @@ import math
 from collections.abc import Sequence
 
 from app.ai.tokens import count_tokens, truncate_tokens
+from app.ai.tutor.aws_documentation import AWS_DOCUMENTATION_POLICY
 from app.ai.tutor.models import NOT_FOUND_MESSAGE, TutorDeps, TutorModelError
 from app.ai.tutor.ports import AuxLLM, AuxReply, Chunk
 from app.ai.tutor.prompting import (
@@ -87,7 +88,7 @@ def verify_citations(cited_ids: Sequence[str], provided: Sequence[Chunk]) -> lis
 
 
 def _citation(chunk: Chunk) -> CitationDict:
-    return {
+    citation: CitationDict = {
         "chunk_id": chunk["chunk_id"],
         "unit_id": chunk["unit_id"],
         "doc_id": chunk["doc_id"],
@@ -97,6 +98,9 @@ def _citation(chunk: Chunk) -> CitationDict:
         "excerpt": chunk["text"][:_EXCERPT_CHARS],  # 모델이 쓴 글이 아니라 검색된 원문
         "score": chunk["score"],
     }
+    if "source_url" in chunk:
+        citation["source_url"] = chunk["source_url"]
+    return citation
 
 
 class TutorNodes:
@@ -172,6 +176,34 @@ class TutorNodes:
         # 응답을 읽을 수 없으면 검색 순서를 그대로 쓴다. 이미 쓴 토큰은 정산됐다
         ranked = chunks if order is None else [chunks[i] for i in order]
         return {"chunks": select_ranked_context(ranked, top_k=cfg.top_k, token_budget=cfg.context_token_budget)}
+
+    def retrieve_aws(self, state: TutorState) -> TutorState:
+        docs = self._deps.aws_documentation
+        if docs is None or not self._ctx.allowed_unit_ids:
+            return {}
+        cfg = self._deps.config
+        local = state.get("chunks", [])
+        slots = cfg.top_k - bool(local)
+        if slots < 1 or cfg.context_token_budget <= bool(local):
+            return {}
+        units = sorted(self._ctx.allowed_unit_ids)
+        if not docs.topics_for(state["safe_message"], self._ctx.course_id, units):
+            return {}
+        self._hooks.before_step()
+        checked = self._hooks.before_tool(AWS_DOCUMENTATION_POLICY.name, {})
+        topics = docs.topics_for(state["safe_message"], checked["course_id"], checked["unit_ids"])
+        external = docs.search(topics[:slots], self._deps.registered_names)
+        if not external:
+            return {}
+
+        # Reserve room for each official page while retaining the best local evidence.
+        aws_budget = cfg.context_token_budget // 2 if local else cfg.context_token_budget
+        external = external[:aws_budget]
+        per_page = aws_budget // len(external)
+        external = [{**chunk, "text": truncate_tokens(chunk["text"], per_page)} for chunk in external]
+        remaining = cfg.context_token_budget - sum(count_tokens(chunk["text"]) for chunk in external)
+        local = select_ranked_context(local, top_k=cfg.top_k - len(external), token_budget=remaining)
+        return {"chunks": [*local, *external]}
 
     def route_after_retrieve(self, state: TutorState) -> str:
         return "generate" if state.get("chunks") else "not_found"

@@ -4,8 +4,12 @@ from dataclasses import replace
 from datetime import UTC, datetime
 
 import pytest
+from mcp.types import CallToolResult
 
 from app.ai.tokens import count_tokens
+from app.ai.tutor.aws_documentation import (
+    AWS_DOCUMENTATION_POLICY, AwsDocumentation, Topic, _pick_page, load_aws_documentation,
+)
 from app.ai.tutor.fakes import FakeLLM, FakeRetriever
 from app.ai.tutor.models import NOT_FOUND_MESSAGE, TutorConfig, TutorDeps, TutorModelError, TutorRequest
 from app.ai.tutor.nodes import SEARCH_TOOL_POLICY, estimate_input_tokens, select_context, verify_citations
@@ -87,7 +91,8 @@ def make_deps(*, chunks=CORPUS, llm=None, snap=None, config=None, exam=False, ho
     def hooks_factory(ctx):
         extra = {"exam_question": FACTS, "exam_semantic_checker": EXAM_SAFE} if exam else {}
         hooks = RecordingHooks(
-            ctx, snap or snapshot(), daily_usage=DailyUsage(1_000, 50_000), tool_policies=(SEARCH_TOOL_POLICY,),
+            ctx, snap or snapshot(), daily_usage=DailyUsage(1_000, 50_000),
+            tool_policies=(SEARCH_TOOL_POLICY, AWS_DOCUMENTATION_POLICY),
             semantic_checker=SAFE, clock=lambda: datetime(2026, 12, 18, tzinfo=UTC), **extra,
         )
         if hooks_box is not None:
@@ -113,6 +118,92 @@ def test_question_in_materials_is_answered_with_citations():
     assert result.citations[0].excerpt.startswith("S3는 객체 스토리지")
     assert (result.usage.input_tokens, result.usage.output_tokens, result.usage.llm_calls) == (300, 120, 1)
     assert len(llm.calls) == 1 and result.block is None and result.event is None
+
+
+def test_aws_docs_share_context_budget_with_saved_materials(monkeypatch):
+    deps, _, llm = make_deps(config=TutorConfig(context_token_budget=80))
+    docs = AwsDocumentation({"saa": [
+        Topic("saa-u1", "S3", "/AmazonS3/latest/userguide/Welcome.html"),
+        Topic("saa-u2", "SQS", "/AWSSimpleQueueService/latest/SQSDeveloperGuide/welcome.html"),
+        Topic("saa-u3", "RDS", "/AmazonRDS/latest/UserGuide/Welcome.html"),
+    ]})
+    calls = []
+
+    def fake_search(topics, names):
+        calls.append([topic.term for topic in topics])
+        return [
+            {**chunk(topic.term, topic.unit_id, "Reference text. " * 100),
+             "source_url": "https://docs.aws.amazon.com" + topic.path}
+            for topic in topics
+        ]
+
+    monkeypatch.setattr(docs, "search", fake_search)
+    deps = replace(deps, aws_documentation=docs)
+    result = ask("S3 SQS RDS 차이", deps)
+
+    assert result.status == "answered"
+    assert calls == [["S3", "SQS"]]
+    assert [citation.doc_id for citation in result.citations] == ["doc-s3", "S3", "SQS"]
+    assert result.citations[1].source_url == "https://docs.aws.amazon.com/AmazonS3/latest/userguide/Welcome.html"
+    assert llm.calls[0]["context_tokens"] <= 80
+
+    calls.clear()
+    exam_deps, _, _ = make_deps(exam=True)
+    ask("S3 SQS 차이", replace(exam_deps, aws_documentation=docs), exam_ctx())
+    assert calls == [["S3"]]
+
+
+def test_aws_docs_timeout_keeps_saved_materials(monkeypatch):
+    deps, _, _ = make_deps()
+    docs = AwsDocumentation({"saa": [Topic("saa-u1", "S3", "/AmazonS3/latest/userguide/Welcome.html")]})
+
+    async def timeout(*args):
+        raise TimeoutError
+
+    monkeypatch.setattr(docs, "_retrieve", timeout)
+    result = ask("S3 객체 스토리지", replace(deps, aws_documentation=docs))
+    assert result.status == "answered"
+    assert [citation.doc_id for citation in result.citations] == ["doc-s3"]
+
+
+def test_aws_docs_scope_file_takes_precedence_over_inline_config(monkeypatch, tmp_path):
+    path = tmp_path / "aws-docs-scope.json"
+    path.write_text('{"saa":{"messaging":{"SNS":"/sns/latest/dg/welcome.html"}}}', encoding="utf-8")
+    monkeypatch.setenv("LMS_AWS_DOCS_SCOPE_FILE", str(path))
+    monkeypatch.setenv("LMS_AWS_DOCS_SCOPE", '{"saa":{"messaging":{"SQS":"/sqs/latest/guide/welcome.html"}}}')
+
+    docs = load_aws_documentation()
+    assert docs.topics_for("SNS and SQS", "saa", ["messaging"]) == [
+        Topic("messaging", "SNS", "/sns/latest/dg/welcome.html"),
+    ]
+
+    monkeypatch.delenv("LMS_AWS_DOCS_SCOPE_FILE")
+    assert load_aws_documentation().topics_for("SQS", "saa", ["messaging"]) == [
+        Topic("messaging", "SQS", "/sqs/latest/guide/welcome.html"),
+    ]
+
+
+def test_unreadable_aws_docs_scope_file_identifies_the_setting(monkeypatch, tmp_path):
+    monkeypatch.setenv("LMS_AWS_DOCS_SCOPE_FILE", str(tmp_path / "missing.json"))
+    with pytest.raises(ValueError, match="LMS_AWS_DOCS_SCOPE_FILE"):
+        load_aws_documentation()
+
+
+def test_aws_search_only_selects_pages_in_the_configured_guide():
+    topic = Topic("saa-u1", "S3", "/AmazonS3/latest/userguide/Welcome.html")
+    fallback = "https://docs.aws.amazon.com" + topic.path
+    scoped = "https://docs.aws.amazon.com/AmazonS3/latest/userguide/UsingBucket.html"
+    unrelated = [
+        {"url": "https://docs.aws.amazon.com.evil.test" + topic.path, "title": "Wrong host"},
+        {"url": "https://docs.aws.amazon.com/AmazonS3/latest/API/Welcome.html", "title": "Wrong guide"},
+        {"url": fallback + "?redirect=elsewhere", "title": "Query string"},
+    ]
+    assert _pick_page(CallToolResult(content=[], structured_content={"search_results": unrelated}), topic) == (
+        fallback, "AWS S3",
+    )
+    assert _pick_page(CallToolResult(content=[], structured_content={"search_results": [
+        *unrelated, {"url": scoped, "title": "Buckets"},
+    ]}), topic) == (scoped, "Buckets")
 
 
 def test_hooks_are_called_in_the_required_order():
