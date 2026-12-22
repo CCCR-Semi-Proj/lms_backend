@@ -142,6 +142,7 @@ ID는 문자열이며 프론트는 형식을 해석하지 않는다.
 | POST | `/block-reports` 🔑 | 수강생 | 차단 신고 | BLOCK_REPORTS |
 | GET | `/block-reports` | 수강생 | 내 신고 | BLOCK_REPORTS, TUTOR_TURNS |
 | POST | `/exams/sessions` | 수강생 | 모의시험 시작 | EXAM_SESSIONS, EXAM_SESSION_QUESTIONS, VISION_SESSIONS |
+| GET | `/exams/sessions` | 수강생 | 끝난 모의시험 목록 | EXAM_SESSIONS, EXAM_ANSWERS |
 | GET | `/exams/sessions/current` | 수강생 | 진행 중 시험 | EXAM_SESSIONS |
 | POST | `/exams/sessions/{examSessionId}/submit` | 수강생 | 시험 제출 | EXAM_ANSWERS |
 | GET | `/exams/sessions/{examSessionId}/result` | 수강생 | 시험 결과 | EXAM_ANSWERS, QUESTIONS, BLOCK_REPORTS |
@@ -664,6 +665,26 @@ LMS_AWS_DOCS_SCOPE_FILE=./config/aws-docs-scope.json
 - 문항: 과목의 **활성 객관식**에서 무작위로 최대 10개(EXAM_SESSION_QUESTIONS). 10개보다 적으면 있는 만큼 출제하며, 문항이 없으면 `404 NO_QUESTION`을 반환한다. 응답의 시험 문항에는 시험용 ID·순서·`prompt`·`choices`가 들어간다.
 - `title`·`rules`는 시작 시점 값을 저장한다.
 - 시험 시간은 20분이다. VISION_SESSIONS 행을 함께 만들고 `opened_at`을 기록한다. heartbeat는 클라이언트의 첫 이벤트부터 기록한다.
+- **시간 종료**: 화면은 `endsAt`에 그때까지의 답안을 자동 제출한다. 서버는 `endsAt` + 30초(제출 유예)까지 제출이 없으면 세션을 `expired`로 닫고 VISION_SESSIONS `closed_at = ends_at`을 기록한다(상태판에서 빠진다). 시험 조회·시작·제출·결과·목록, 튜터 질문, 비전 수신 요청과 비전 작업자의 주기 점검에서 처리한다. 닫힌 시험은 튜터 시험 모드와 학습 이력 MCP의 시험 중 제한에서 제외된다.
+
+### GET `/exams/sessions` — 수강생
+
+**용도**: 내 끝난 모의시험 목록(지난 시험 다시 보기). 문항별 결과는 `GET /exams/sessions/{examSessionId}/result`로 본다.
+
+쿼리: `courseId`(선택) — 이 과목의 시험만.
+
+```json
+[{
+  "examSessionId": "exs-…", "courseId": "aws-saa-c03", "title": "AWS SAA-C03 모의시험",
+  "status": "submitted",            // submitted: 제출(시간 종료 자동 제출 포함) · expired: 제출 없이 시간 종료
+  "startedAt": "…", "endsAt": "…",
+  "submittedAt": "…",               // expired면 null
+  "score": 7, "total": 10
+}]
+```
+
+- `submitted`·`expired` 시험만 최신 시작순으로 반환한다. 진행 중 시험은 `GET /exams/sessions/current`로 본다.
+- 결과 API와 같게 지금 수강 중인 과목의 시험만 포함한다.
 
 ### GET `/exams/sessions/current` — 수강생
 
@@ -680,15 +701,16 @@ LMS_AWS_DOCS_SCOPE_FILE=./config/aws-docs-scope.json
 ```
 
 200: `ExamResult`. 세션을 `submitted`로 바꾸고 `submitted_at`, VISION_SESSIONS `closed_at`을 기록한다. 오탐 답변의 재생성·공개는 후속 작업자가 처리하며, 결과 API에는 해당 시험의 이미 공개된 답변만 포함한다.
-오류: `404 NOT_FOUND`, `403 NOT_ENROLLED`, `409 ALREADY_SUBMITTED`, `409 EXAM_NOT_ACTIVE`, `400 INVALID_EXAM_QUESTION`, `400 INVALID_CHOICE`
+`endsAt` + 30초가 지나 서버가 닫은 시험은 `409 EXAM_EXPIRED`를 반환한다. 이때 화면은 결과 API로 결과를 받아 보여 준다.
+오류: `404 NOT_FOUND`, `403 NOT_ENROLLED`, `409 ALREADY_SUBMITTED`, `409 EXAM_EXPIRED`, `409 EXAM_NOT_ACTIVE`, `400 INVALID_EXAM_QUESTION`, `400 INVALID_CHOICE`
 
 ### GET `/exams/sessions/{examSessionId}/result` — 수강생
 
-**용도**: 제출한 시험의 결과(문항별 정답·해설, 공개된 튜터 답변)를 다시 본다.
+**용도**: 끝난 시험(`submitted`·`expired`)의 결과(문항별 정답·해설, 공개된 튜터 답변)를 다시 본다. `expired`는 제출된 답안이 없어 모든 문항이 미응답이다.
 
 ```json
 {
-  "examSessionId": "exs-…", "score": 7, "total": 10,
+  "examSessionId": "exs-…", "status": "submitted", "score": 7, "total": 10,
   "items": [{
     "examQuestionId": "eq-01", "questionId": "c-u3-05",
     "prompt": "…", "choices": ["…"],
