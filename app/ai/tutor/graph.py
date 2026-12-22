@@ -1,7 +1,7 @@
 """튜터 LangGraph.
 
-    START → check_input → rewrite → retrieve → rerank ─┬→ generate ──┐
-                                                       └→ not_found ─┴→ check_output → END
+    START → check_input → rewrite → retrieve → rerank → retrieve_aws
+      → generate or not_found → check_output → END
 
 rewrite와 rerank는 보조 모델이 설정돼 있을 때만 동작하고, 없으면 아무것도 하지 않고 지나간다(단계 수도 늘지 않는다).
 
@@ -25,6 +25,7 @@ def build_graph(deps: TutorDeps, hooks: HarnessHooks, ctx: HarnessContext):
     graph.add_node("rewrite", nodes.rewrite)
     graph.add_node("retrieve", nodes.retrieve)
     graph.add_node("rerank", nodes.rerank)
+    graph.add_node("retrieve_aws", nodes.retrieve_aws)
     graph.add_node("generate", nodes.generate)
     graph.add_node("not_found", nodes.not_found)
     graph.add_node("check_output", nodes.check_output)
@@ -33,7 +34,8 @@ def build_graph(deps: TutorDeps, hooks: HarnessHooks, ctx: HarnessContext):
     graph.add_edge("check_input", "rewrite")
     graph.add_edge("rewrite", "retrieve")
     graph.add_edge("retrieve", "rerank")
-    graph.add_conditional_edges("rerank", nodes.route_after_retrieve, {"generate": "generate", "not_found": "not_found"})
+    graph.add_edge("rerank", "retrieve_aws")
+    graph.add_conditional_edges("retrieve_aws", nodes.route_after_retrieve, {"generate": "generate", "not_found": "not_found"})
     graph.add_edge("generate", "check_output")
     graph.add_edge("not_found", "check_output")
     graph.add_edge("check_output", END)

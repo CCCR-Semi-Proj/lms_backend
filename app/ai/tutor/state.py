@@ -1,6 +1,6 @@
 """그래프 상태. 체크포인터에 저장될 수 있으므로 단순한 값(dict, str, list)만 담는다."""
 
-from typing import TypedDict
+from typing import NotRequired, TypedDict
 
 from app.ai.tutor.ports import Chunk
 
@@ -14,6 +14,7 @@ class CitationDict(TypedDict):
     title: str
     excerpt: str
     score: float
+    source_url: NotRequired[str]
 
 
 class TutorState(TypedDict, total=False):

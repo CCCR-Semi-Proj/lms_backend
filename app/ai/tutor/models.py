@@ -2,11 +2,14 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from app.ai.tutor.ports import LLM, AuxLLM, Retriever
 from app.safety.harness.context import HarnessContext
 from app.safety.harness.hooks import HarnessEvent, HarnessHooks
+
+if TYPE_CHECKING:
+    from app.ai.tutor.aws_documentation import AwsDocumentation
 
 NOT_FOUND_MESSAGE = "자료에서 찾지 못했습니다."
 
@@ -56,6 +59,7 @@ class Citation:
     title: str
     excerpt: str
     score: float
+    source_url: str | None = None
 
 
 @dataclass(frozen=True)
@@ -101,6 +105,8 @@ class TutorDeps:
     config: TutorConfig = field(default_factory=TutorConfig)
     rewriter: AuxLLM | None = None  # 없으면 질문 재작성을 건너뛴다
     reranker: AuxLLM | None = None  # 없으면 근거 재정렬을 건너뛴다
+    aws_documentation: "AwsDocumentation | None" = None
+    registered_names: tuple[str, ...] = ()
 
 
 class TutorModelError(RuntimeError):

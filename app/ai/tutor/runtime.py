@@ -10,6 +10,7 @@ from psycopg import Connection, sql
 from app.ai.rag.embedding import Embedder, HashingEmbedder
 from app.ai.rag.factory import EmbeddingConfigError, create_embedder
 from app.ai.settings import SettingsError, load_tutor_config
+from app.ai.tutor.aws_documentation import AwsDocumentation, load_aws_documentation
 from app.ai.tutor.litellm_aux import LiteLLMAuxModel
 from app.ai.tutor.litellm_llm import LiteLLMTutorModel
 from app.ai.tutor.models import TutorConfig, TutorModelError
@@ -31,6 +32,7 @@ class TutorRuntime:
     input_policy: InputPolicy | None = None
     semantic_checker: SemanticChecker | None = None
     exam_semantic_checker: ExamSemanticChecker | None = None
+    aws_documentation: AwsDocumentation | None = None
 
 
 def get_tutor_runtime() -> TutorRuntime:
@@ -46,7 +48,16 @@ def get_tutor_runtime() -> TutorRuntime:
         aux_for_model=lambda model, effort, json_output: LiteLLMAuxModel(
             model, reasoning_effort=effort, json_output=json_output,
         ),
+        aws_documentation=_configured_aws_documentation(),
     )
+
+
+def _configured_aws_documentation() -> AwsDocumentation | None:
+    try:
+        return load_aws_documentation()
+    except ValueError as exc:
+        logging.getLogger(__name__).error("%s", exc)
+        return None
 
 
 # 벡터와 키워드 검색이 각각 후보 몇 개까지 순위를 매기는지, 순위 결합(RRF)의 상수

@@ -342,6 +342,19 @@ ID는 문자열이며 프론트는 형식을 해석하지 않는다.
 - 시험 여부는 요청 `mode`가 아니라 서버의 EXAM_SESSIONS 상태로 판단한다. 진행 중인 시험이 있으면 exam 정책을 적용한다.
 - 검색 범위: study = 완료 단원 + 서버가 확인한 `unitId`, exam = 완료 단원만. 외부 MCP 검색에도 같은 범위와 시험 정책을 적용한다.
 - 관문 순서: 인증·권한·시험 상태 확인 → PRE-PII-01(마스킹) → PRE-INJ-01 → 시험·보안 관련 입력 검사 → LIM-USER-01 → LangGraph 실행(RAG·MCP·LLM 호출, LIM-STEP-01·LIM-TOKEN-01) → POST-EXAM-01(exam) → POST-SEC-02 → POST-SAFE-01 → 응답. 출력 검사 전 답변은 사용자에게 노출하지 않는다.
+
+#### AWS 공식 문서 설정
+
+API 컨테이너의 `LMS_AWS_DOCS_SCOPE`에 과목 ID, 단원 ID, AWS 서비스 검색어, 공식 문서 시작 페이지 경로를 등록한다. AWS MCP가 제공하는 도구는 `search_documentation`과 `read_documentation`을 사용한다. 아래 값에서 `saa`와 `messaging-unit`은 실제 과목·단원 ID로 바꾼다.
+
+```dotenv
+LMS_AWS_DOCS_SCOPE='{"saa":{"messaging-unit":{"SQS":"/AWSSimpleQueueService/latest/SQSDeveloperGuide/welcome.html","SNS":"/sns/latest/dg/welcome.html"}}}'
+```
+
+- 저장 자료를 먼저 검색한다. 마스킹된 질문에서 허용 단원에 등록된 서비스 이름을 찾으면 등록된 이름으로 AWS 문서를 조회한다. AWS에는 서비스 검색어와 문서 URL만 전달한다.
+- 검색 결과와 읽은 최종 문서 모두 `https://docs.aws.amazon.com`의 등록된 안내서 디렉터리 안에 있어야 한다. 검색 결과에 해당 안내서가 없으면 등록한 시작 페이지를 읽는다.
+- AWS MCP 조회가 실패하면 확보된 근거로 답변하고, 근거가 없으면 `not_found`를 반환한다. 설정이 비어 있으면 기존 저장 자료 검색을 사용한다.
+- AWS 공식 문서가 답변에 인용되면 발췌와 검증된 공식 URL이 `citations[].sourceUrl`로 반환되고 튜터 기록에 저장된다. `docId`는 외부 문서 URL에서 생성한 식별자다.
 - 같은 하네스를 튜터 외 LLM 기능에도 적용하고 기능별 정책은 구분한다. 시험 중에는 다른 LLM 기능으로도 정답을 우회할 수 없다.
 - 인젝션 차단은 SECURITY_INCIDENTS도 만든다(`event_id` 연결).
 - 인용은 답변과 함께 출력 검사를 통과한 경우에만 반환한다.
@@ -789,7 +802,7 @@ v1은 계정을 DB 초기화로 넣고, 계정 생성 API는 두지 않는다.
 
 관리자가 자신의 역할을 강사·수강생으로 변경하거나 자신의 계정을 비활성화하려 하면 `403 SELF_ADMIN_LOCKOUT`을 반환한다. 다른 활성 관리자는 대상 관리자의 역할과 활성 상태를 변경할 수 있다.
 
-권한표의 `apis`는 등록된 인증 API를 `메서드 /경로` 형식으로 보여 준다. 본인·수강·담당 과목 검사는 실제 API가 수행한다. 현재 런타임에 연결된 MCP 도구가 없어 `mcpTools`는 빈 배열을 반환한다.
+권한표의 `apis`는 등록된 인증 API를 `메서드 /경로` 형식으로 보여 준다. 본인·수강·담당 과목 검사는 실제 API가 수행한다. `mcpTools`는 역할에 직접 공개된 도구를 표시하며 현재는 빈 배열을 반환한다. AWS 공식 문서 검색은 튜터 API 내부에서 호출된다.
 
 ### 10.2 콘텐츠 (UNITS, DOCUMENTS, DOCUMENT_VERSIONS, DOCUMENT_CHUNKS)
 
