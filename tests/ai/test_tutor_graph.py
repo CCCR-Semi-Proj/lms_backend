@@ -7,7 +7,9 @@ import pytest
 from mcp.types import CallToolResult
 
 from app.ai.tokens import count_tokens
-from app.ai.tutor.aws_documentation import AWS_DOCUMENTATION_POLICY, AwsDocumentation, Topic, _pick_page
+from app.ai.tutor.aws_documentation import (
+    AWS_DOCUMENTATION_POLICY, AwsDocumentation, Topic, _pick_page, load_aws_documentation,
+)
 from app.ai.tutor.fakes import FakeLLM, FakeRetriever
 from app.ai.tutor.models import NOT_FOUND_MESSAGE, TutorConfig, TutorDeps, TutorModelError, TutorRequest
 from app.ai.tutor.nodes import SEARCH_TOOL_POLICY, estimate_input_tokens, select_context, verify_citations
@@ -162,6 +164,29 @@ def test_aws_docs_timeout_keeps_saved_materials(monkeypatch):
     result = ask("S3 객체 스토리지", replace(deps, aws_documentation=docs))
     assert result.status == "answered"
     assert [citation.doc_id for citation in result.citations] == ["doc-s3"]
+
+
+def test_aws_docs_scope_file_takes_precedence_over_inline_config(monkeypatch, tmp_path):
+    path = tmp_path / "aws-docs-scope.json"
+    path.write_text('{"saa":{"messaging":{"SNS":"/sns/latest/dg/welcome.html"}}}', encoding="utf-8")
+    monkeypatch.setenv("LMS_AWS_DOCS_SCOPE_FILE", str(path))
+    monkeypatch.setenv("LMS_AWS_DOCS_SCOPE", '{"saa":{"messaging":{"SQS":"/sqs/latest/guide/welcome.html"}}}')
+
+    docs = load_aws_documentation()
+    assert docs.topics_for("SNS and SQS", "saa", ["messaging"]) == [
+        Topic("messaging", "SNS", "/sns/latest/dg/welcome.html"),
+    ]
+
+    monkeypatch.delenv("LMS_AWS_DOCS_SCOPE_FILE")
+    assert load_aws_documentation().topics_for("SQS", "saa", ["messaging"]) == [
+        Topic("messaging", "SQS", "/sqs/latest/guide/welcome.html"),
+    ]
+
+
+def test_unreadable_aws_docs_scope_file_identifies_the_setting(monkeypatch, tmp_path):
+    monkeypatch.setenv("LMS_AWS_DOCS_SCOPE_FILE", str(tmp_path / "missing.json"))
+    with pytest.raises(ValueError, match="LMS_AWS_DOCS_SCOPE_FILE"):
+        load_aws_documentation()
 
 
 def test_aws_search_only_selects_pages_in_the_configured_guide():

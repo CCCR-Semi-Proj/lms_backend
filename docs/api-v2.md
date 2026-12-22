@@ -345,12 +345,15 @@ ID는 문자열이며 프론트는 형식을 해석하지 않는다.
 
 #### AWS 공식 문서 설정
 
-API 컨테이너의 `LMS_AWS_DOCS_SCOPE`에 과목 ID, 단원 ID, AWS 서비스 검색어, 공식 문서 시작 페이지 경로를 등록한다. AWS MCP가 제공하는 도구는 `search_documentation`과 `read_documentation`을 사용한다. 아래 값에서 `saa`와 `messaging-unit`은 실제 과목·단원 ID로 바꾼다.
+[`config/aws-docs-scope.json`](../config/aws-docs-scope.json)에 과목 ID, 단원 ID, AWS 서비스 검색어, 공식 문서 시작 페이지 경로를 등록한다. 저장소의 파일에는 `aws-saa-c03` 과정의 11개 단원 매핑이 들어 있다. AWS MCP의 `search_documentation`과 `read_documentation`을 사용한다.
 
 ```dotenv
-LMS_AWS_DOCS_SCOPE='{"saa":{"messaging-unit":{"SQS":"/AWSSimpleQueueService/latest/SQSDeveloperGuide/welcome.html","SNS":"/sns/latest/dg/welcome.html"}}}'
+LMS_AWS_DOCS_SCOPE_FILE=./config/aws-docs-scope.json
 ```
 
+- 상대 경로는 API 실행 디렉터리를 기준으로 읽는다. API 이미지에도 이 파일이 포함되므로 `/app/config/aws-docs-scope.json`을 사용할 수 있다.
+- EKS에서 파일을 별도로 관리하려면 ConfigMap의 `aws-docs-scope.json` 키를 `/etc/lms`에 읽기 전용으로 마운트하고, API 컨테이너에 `LMS_AWS_DOCS_SCOPE_FILE=/etc/lms/aws-docs-scope.json`을 설정한다.
+- 기존 인라인 JSON 환경변수인 `LMS_AWS_DOCS_SCOPE`도 지원한다. 두 변수를 지정하면 파일 설정을 우선한다. 파일을 읽을 수 없거나 형식이 잘못되면 설정 오류를 기록하고 저장 자료 검색을 사용한다.
 - 저장 자료를 먼저 검색한다. 마스킹된 질문에서 허용 단원에 등록된 서비스 이름을 찾으면 등록된 이름으로 AWS 문서를 조회한다. AWS에는 서비스 검색어와 문서 URL만 전달한다.
 - 검색 결과와 읽은 최종 문서 모두 `https://docs.aws.amazon.com`의 등록된 안내서 디렉터리 안에 있어야 한다. 검색 결과에 해당 안내서가 없으면 등록한 시작 페이지를 읽는다.
 - AWS MCP 조회가 실패하면 확보된 근거로 답변하고, 근거가 없으면 `not_found`를 반환한다. 설정이 비어 있으면 기존 저장 자료 검색을 사용한다.

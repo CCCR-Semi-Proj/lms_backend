@@ -1,0 +1,120 @@
+{
+  "aws-saa-c03": {
+    "unit-saa-02": {
+      "VPC Peering": "/vpc/latest/peering/what-is-vpc-peering.html",
+      "Transit Gateway": "/vpc/latest/tgw/what-is-transit-gateway.html",
+      "PrivateLink": "/vpc/latest/privatelink/what-is-privatelink.html",
+      "Site-to-Site VPN": "/vpn/latest/s2svpn/VPC_VPN.html",
+      "Direct Connect": "/directconnect/latest/UserGuide/Welcome.html",
+      "Route 53": "/Route53/latest/DeveloperGuide/Welcome.html",
+      "CloudFront": "/AmazonCloudFront/latest/DeveloperGuide/Introduction.html",
+      "Global Accelerator": "/global-accelerator/latest/dg/what-is-global-accelerator.html",
+      "VPN": "/vpn/latest/s2svpn/VPC_VPN.html"
+    },
+    "unit-saa-03": {
+      "IAM": "/IAM/latest/UserGuide/introduction.html",
+      "SCP": "/organizations/latest/userguide/orgs_manage_policies_scps.html",
+      "KMS": "/kms/latest/developerguide/overview.html",
+      "Secrets Manager": "/secretsmanager/latest/userguide/intro.html",
+      "ACM": "/acm/latest/userguide/acm-overview.html",
+      "WAF": "/waf/latest/developerguide/what-is-aws-waf.html",
+      "Shield": "/waf/latest/developerguide/shield-chapter.html",
+      "GuardDuty": "/guardduty/latest/ug/what-is-guardduty.html",
+      "Inspector": "/inspector/latest/user/what-is-inspector.html",
+      "Macie": "/macie/latest/user/what-is-macie.html"
+    },
+    "unit-saa-04": {
+      "EC2": "/AWSEC2/latest/UserGuide/concepts.html",
+      "Auto Scaling": "/autoscaling/ec2/userguide/what-is-amazon-ec2-auto-scaling.html",
+      "ALB": "/elasticloadbalancing/latest/application/introduction.html",
+      "NLB": "/elasticloadbalancing/latest/network/introduction.html",
+      "GWLB": "/elasticloadbalancing/latest/gateway/introduction.html",
+      "Lambda": "/lambda/latest/dg/welcome.html",
+      "ECS": "/AmazonECS/latest/developerguide/Welcome.html",
+      "EKS": "/eks/latest/userguide/what-is-eks.html",
+      "Fargate": "/AmazonECS/latest/developerguide/AWS_Fargate.html",
+      "API Gateway": "/apigateway/latest/developerguide/welcome.html"
+    },
+    "unit-saa-05": {
+      "S3": "/AmazonS3/latest/userguide/Welcome.html",
+      "EBS": "/ebs/latest/userguide/what-is-ebs.html",
+      "EFS": "/efs/latest/ug/whatisefs.html",
+      "FSx": "/fsx/latest/WindowsGuide/what-is.html"
+    },
+    "unit-saa-06": {
+      "RDS": "/AmazonRDS/latest/UserGuide/Welcome.html",
+      "Aurora": "/AmazonRDS/latest/AuroraUserGuide/CHAP_AuroraOverview.html",
+      "DynamoDB": "/amazondynamodb/latest/developerguide/Introduction.html",
+      "ElastiCache": "/AmazonElastiCache/latest/dg/WhatIs.html",
+      "DAX": "/amazondynamodb/latest/developerguide/DAX.html",
+      "Multi-AZ": "/AmazonRDS/latest/UserGuide/Concepts.MultiAZ.html",
+      "Read Replica": "/AmazonRDS/latest/UserGuide/USER_ReadRepl.html"
+    },
+    "unit-saa-07": {
+      "SQS": "/AWSSimpleQueueService/latest/SQSDeveloperGuide/welcome.html",
+      "SNS": "/sns/latest/dg/welcome.html",
+      "EventBridge": "/eventbridge/latest/userguide/eb-what-is.html",
+      "Step Functions": "/step-functions/latest/dg/welcome.html",
+      "Kinesis Data Streams": "/streams/latest/dev/introduction.html",
+      "Firehose": "/firehose/latest/dev/what-is-this-service.html"
+    },
+    "unit-saa-08": {
+      "Disaster Recovery": "/whitepapers/latest/disaster-recovery-workloads-on-aws/disaster-recovery-options-in-the-cloud.html",
+      "RTO": "/wellarchitected/latest/framework/rel13-bp01.html",
+      "RPO": "/wellarchitected/latest/framework/rel13-bp01.html",
+      "AWS Backup": "/aws-backup/latest/devguide/whatisbackup.html",
+      "Vault Lock": "/aws-backup/latest/devguide/vault-lock.html",
+      "DR": "/whitepapers/latest/disaster-recovery-workloads-on-aws/disaster-recovery-options-in-the-cloud.html"
+    },
+    "unit-saa-09": {
+      "CloudWatch": "/AmazonCloudWatch/latest/monitoring/WhatIsCloudWatch.html",
+      "CloudTrail": "/awscloudtrail/latest/userguide/cloudtrail-user-guide.html",
+      "AWS Config": "/config/latest/developerguide/WhatIsConfig.html",
+      "VPC Flow Logs": "/vpc/latest/userguide/flow-logs.html",
+      "X-Ray": "/xray/latest/devguide/aws-xray.html",
+      "CloudFormation": "/AWSCloudFormation/latest/UserGuide/Welcome.html",
+      "Systems Manager": "/systems-manager/latest/userguide/what-is-systems-manager.html",
+      "Organizations": "/organizations/latest/userguide/orgs_introduction.html",
+      "Control Tower": "/controltower/latest/userguide/what-is-control-tower.html"
+    },
+    "unit-saa-10": {
+      "On-Demand": "/AWSEC2/latest/UserGuide/ec2-on-demand-instances.html",
+      "Savings Plans": "/savingsplans/latest/userguide/what-is-savings-plans.html",
+      "Reserved Instances": "/AWSEC2/latest/UserGuide/ec2-reserved-instances.html",
+      "Spot": "/AWSEC2/latest/UserGuide/using-spot-instances.html",
+      "Cost Explorer": "/cost-management/latest/userguide/ce-what-is.html",
+      "AWS Budgets": "/cost-management/latest/userguide/budgets-managing-costs.html",
+      "Pricing Calculator": "/pricing-calculator/latest/userguide/what-is-pricing-calculator.html",
+      "CUR": "/cur/latest/userguide/what-is-cur.html",
+      "Compute Optimizer": "/compute-optimizer/latest/ug/what-is-compute-optimizer.html",
+      "RI": "/AWSEC2/latest/UserGuide/ec2-reserved-instances.html",
+      "Budgets": "/cost-management/latest/userguide/budgets-managing-costs.html",
+      "Dedicated Host": "/AWSEC2/latest/UserGuide/dedicated-hosts-overview.html",
+      "Dedicated Hosts": "/AWSEC2/latest/UserGuide/dedicated-hosts-overview.html"
+    },
+    "unit-saa-11": {
+      "DataSync": "/datasync/latest/userguide/what-is-datasync.html",
+      "DMS": "/dms/latest/userguide/Welcome.html",
+      "MGN": "/mgn/latest/ug/what-is-mgn.html",
+      "Transfer Family": "/transfer/latest/userguide/what-is-aws-transfer-family.html",
+      "Storage Gateway": "/storagegateway/latest/vgw/WhatIsStorageGateway.html",
+      "Athena": "/athena/latest/ug/what-is.html",
+      "Glue": "/glue/latest/dg/what-is-glue.html",
+      "Lake Formation": "/lake-formation/latest/dg/what-is-lake-formation.html",
+      "Redshift": "/redshift/latest/mgmt/welcome.html",
+      "EMR": "/emr/latest/ManagementGuide/emr-what-is-emr.html",
+      "OpenSearch": "/opensearch-service/latest/developerguide/what-is.html",
+      "Snow Family": "/snowball/latest/developer-guide/whatisedge.html",
+      "Snowball": "/snowball/latest/developer-guide/whatisedge.html"
+    },
+    "unit-saa-01": {
+      "Security Group": "/vpc/latest/userguide/vpc-security-groups.html",
+      "Security Groups": "/vpc/latest/userguide/vpc-security-groups.html",
+      "SG": "/vpc/latest/userguide/vpc-security-groups.html",
+      "NACL": "/vpc/latest/userguide/vpc-network-acls.html",
+      "NAT Gateway": "/vpc/latest/userguide/vpc-nat-gateway.html",
+      "VPC Endpoint": "/vpc/latest/privatelink/concepts.html",
+      "VPC": "/vpc/latest/userguide/what-is-amazon-vpc.html"
+    }
+  }
+}

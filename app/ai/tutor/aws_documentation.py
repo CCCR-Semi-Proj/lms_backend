@@ -8,6 +8,7 @@ import re
 import sys
 from dataclasses import dataclass
 from hashlib import sha256
+from pathlib import Path
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
@@ -51,9 +52,17 @@ class Topic:
 
 
 def load_aws_documentation() -> "AwsDocumentation | None":
-    raw = os.environ.get("LMS_AWS_DOCS_SCOPE", "").strip()
-    if not raw:
-        return None
+    filename = os.environ.get("LMS_AWS_DOCS_SCOPE_FILE", "").strip()
+    source = "LMS_AWS_DOCS_SCOPE_FILE" if filename else "LMS_AWS_DOCS_SCOPE"
+    if filename:
+        try:
+            raw = Path(filename).read_text(encoding="utf-8-sig")
+        except (OSError, UnicodeError, ValueError):
+            raise ValueError("LMS_AWS_DOCS_SCOPE_FILE must point to a readable UTF-8 JSON file") from None
+    else:
+        raw = os.environ.get("LMS_AWS_DOCS_SCOPE", "").strip()
+        if not raw:
+            return None
     try:
         scope = json.loads(raw)
         if not isinstance(scope, dict):
@@ -71,7 +80,7 @@ def load_aws_documentation() -> "AwsDocumentation | None":
                         raise ValueError
                     topics.append(Topic(unit_id, term, path))
     except ValueError:
-        raise ValueError("LMS_AWS_DOCS_SCOPE must map course IDs to unit IDs to AWS topics and document paths") from None
+        raise ValueError(f"{source} must map course IDs to unit IDs to AWS topics and document paths") from None
     return AwsDocumentation(courses)
 
 
