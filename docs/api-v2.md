@@ -929,7 +929,8 @@ GET `/admin/audit-logs` (최근 200건, 최신순)
 
 응답 형태는 이전과 같다(`EvalDashboard`, `TraceSummary[]`, `TraceDetail`). 비율은 0~1, 분모가 0이면 `null`.
 
-- 평가 결과는 `LMS_EVAL_RESULTS_FILE`이 가리키는 UTF-8 JSON 파일에서 읽는다. 파일에는 `generatedAt`, `modelComparisons`(행의 필수 필드 `modelId`, `benchmark`), 선택 필드 `harness`(`sampleCount` 필수)가 있다. 이의신청 정정률은 완료 건을 기준으로, AI·강사 일치율은 양쪽 점수가 있는 완료 건을 기준으로 계산한다.
+- 평가 결과는 `LMS_EVAL_RESULTS_FILE`이 가리키는 UTF-8 JSON 파일에서 읽는다. 파일의 `generatedAt`은 응답의 `runAt`에 대응한다. `rows`에는 `model`, `provider`, `promptVersion`, `questions`, `accuracy`, `citationMatch`, `avgLatencyMs`, `p95LatencyMs`, `avgInputTokens`, `avgOutputTokens`, `costPer100Usd`, `blockRate`가 들어간다. 기존 `modelComparisons` 행은 응답의 `evaluation`에서 계속 조회할 수 있다.
+- 선택 필드 `harness`의 `sampleCount`는 응답의 `harness.totalEvents`에 대응한다. `accuracy`, `undecidedRate`, `falsePositiveRate`, `missRate`, `missedViolations`는 파일에 있을 때 반환한다. 평가 파일이 없으면 `runAt`은 `null`, `rows`는 빈 배열이다. `appeals.processed`와 `correctionRate`는 완료 건을 기준으로, `aiInstructorAgreement`는 양쪽 점수가 있는 완료 건을 기준으로 계산한다.
 - 트레이스는 최근 7일의 DB 이벤트를 `request_id`와 `trace_id`로 묶는다. 상세 조회에 `?trace_id=…`를 주면 같은 요청 ID로 기록된 트레이스를 구별한다. Grafana 링크는 서버 설정 `LMS_GRAFANA_TRACE_URL_TEMPLATE`의 `{trace_id}`에 조회된 트레이스 ID를 넣어 반환한다.
 
 ### 10.7 시스템 상태 (DB 밖)
@@ -938,8 +939,8 @@ GET `/admin/system/status` — 배포 버전·이미지 태그(커밋 해시)·�
 
 **용도**: 배포 버전과 서비스별 파드 배치(노드·AZ), 모니터링 바로가기.
 
-- `LMS_KUBERNETES_POD_SELECTOR`로 조회 대상을 지정한다. API는 마운트된 서비스 계정으로 해당 네임스페이스의 파드와 노드의 가용 영역 라벨을 읽는다. 서비스 계정에는 해당 네임스페이스의 파드 목록과 클러스터 노드 목록 조회 권한이 필요하다. [파드의 Kubernetes API 접근](https://kubernetes.io/docs/tasks/run-application/access-api-from-pod/) [노드 가용 영역 라벨](https://kubernetes.io/docs/reference/labels-annotations-taints/#topologykubernetesiozone)
-- `LMS_DEPLOYMENT_VERSION`과 `LMS_GRAFANA_URL`은 각각 배포 버전과 모니터링 바로가기에 쓰인다. 파드 선택자나 평가 결과 경로가 비어 있으면 해당 출처의 상태는 `unconfigured`다. 설정된 출처에서 데이터를 읽을 수 없으면 HTTP 503을 반환한다.
+- `LMS_KUBERNETES_POD_SELECTOR`로 조회 대상을 지정한다. 서비스 계정에는 해당 네임스페이스의 파드 목록과 클러스터 노드 목록 조회 권한이 필요하다. Deployment 목록을 조회할 수 있으면 `replicas`에 준비된 수와 목표 수를 반환한다. Deployment 조회 권한이 없으면 준비된 파드를 세고 목표 수는 `null`로 반환한다. 파드의 가용 영역과 상태는 `az`, `status`에 표시한다. [파드의 Kubernetes API 접근](https://kubernetes.io/docs/tasks/run-application/access-api-from-pod/) [Deployment 필드](https://kubernetes.io/docs/reference/kubernetes-api/apps/deployment-v1/)
+- `LMS_DEPLOYMENT_VERSION`, `LMS_IMAGE_TAG`, `LMS_GIT_COMMIT`, `LMS_DEPLOYED_AT`은 각각 `version`, `imageTag`, `gitCommit`, `deployedAt`에 쓰인다. 배포 시각은 시간대가 있는 ISO 8601 형식으로 지정한다. `links`는 `{label, url}` 배열이며 `LMS_GRAFANA_URL`에 값이 있으면 Grafana 항목을 담는다. 파드 선택자가 비어 있으면 `clusterStatus`는 `unconfigured`이고 `services`는 빈 배열이다.
 
 ### 10.8 비전 관제 (VISION_SESSIONS, VISION_BOARD_EVENTS)
 

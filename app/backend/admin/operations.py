@@ -4,31 +4,59 @@ from pathlib import Path
 from typing import Annotated, Literal
 from urllib.parse import quote, urlsplit
 
-from pydantic import AwareDatetime, BaseModel, Field
+from pydantic import AwareDatetime, BaseModel, Field, computed_field
 
 from app.backend.auth.accounts import AuthDatabase
 from app.backend.errors import ApiError
 
 Ratio = Annotated[float, Field(ge=0, le=1)]
+Measurement = Annotated[float, Field(ge=0, allow_inf_nan=False)]
+Count = Annotated[int, Field(ge=0)]
 
 
 class ModelComparison(BaseModel):
     modelId: str
     benchmark: str
     accuracy: Ratio | None = None
-    latencyMs: Annotated[float, Field(ge=0, allow_inf_nan=False)] | None = None
-    costUsd: Annotated[float, Field(ge=0, allow_inf_nan=False)] | None = None
+    latencyMs: Measurement | None = None
+    costUsd: Measurement | None = None
 
 
-class HarnessEvaluation(BaseModel):
-    sampleCount: Annotated[int, Field(ge=0)]
+class ModelEvalRow(BaseModel):
+    model: str
+    provider: Literal["bedrock", "openai"]
+    promptVersion: str
+    questions: Count
+    accuracy: Ratio
+    citationMatch: Ratio
+    avgLatencyMs: Measurement
+    p95LatencyMs: Measurement
+    avgInputTokens: Measurement
+    avgOutputTokens: Measurement
+    costPer100Usd: Measurement
+    blockRate: Ratio
+
+
+class HarnessMetrics(BaseModel):
     accuracy: Ratio | None = None
+    undecidedRate: Ratio | None = None
     falsePositiveRate: Ratio | None = None
+    missRate: Ratio | None = None
+    missedViolations: Count | None = None
+
+
+class HarnessEvaluation(HarnessMetrics):
+    sampleCount: Count
+
+
+class HarnessEvalSummary(HarnessMetrics):
+    totalEvents: Count = 0
 
 
 class EvaluationResults(BaseModel):
     generatedAt: AwareDatetime
-    modelComparisons: list[ModelComparison]
+    modelComparisons: list[ModelComparison] = Field(default_factory=list)
+    rows: list[ModelEvalRow] = Field(default_factory=list)
     harness: HarnessEvaluation | None = None
 
 
@@ -39,10 +67,23 @@ class AppealMetrics(BaseModel):
     comparedCount: int
     agreementRate: Ratio | None
 
+    @computed_field
+    @property
+    def processed(self) -> int:
+        return self.processedCount
+
+    @computed_field
+    @property
+    def aiInstructorAgreement(self) -> float | None:
+        return self.agreementRate
+
 
 class EvalDashboard(BaseModel):
     evaluationStatus: Literal["available", "unconfigured"]
     evaluation: EvaluationResults | None
+    runAt: AwareDatetime | None
+    rows: list[ModelEvalRow]
+    harness: HarnessEvalSummary
     appeals: AppealMetrics
 
 
@@ -69,9 +110,15 @@ def read_eval_dashboard(db: AuthDatabase) -> EvalDashboard:
         """
     ).fetchone()
     processed, corrected, compared = row["processedCount"], row["correctedCount"], row["comparedCount"]
+    harness = evaluation.harness if evaluation is not None else None
     return EvalDashboard(
         evaluationStatus="available" if evaluation is not None else "unconfigured",
         evaluation=evaluation,
+        runAt=evaluation.generatedAt if evaluation is not None else None,
+        rows=evaluation.rows if evaluation is not None else [],
+        harness=HarnessEvalSummary(
+            totalEvents=harness.sampleCount, **harness.model_dump(exclude={"sampleCount"}),
+        ) if harness is not None else HarnessEvalSummary(),
         appeals=AppealMetrics(
             processedCount=processed, correctedCount=corrected, comparedCount=compared,
             correctionRate=corrected / processed if processed else None,

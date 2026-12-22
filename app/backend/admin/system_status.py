@@ -4,10 +4,11 @@ from ipaddress import ip_address
 from os import getenv
 from pathlib import Path
 from typing import Literal
+from urllib.error import HTTPError
 from urllib.parse import quote, urlencode
 from urllib.request import HTTPSHandler, HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
-from pydantic import BaseModel, Field, TypeAdapter
+from pydantic import AwareDatetime, BaseModel, Field, TypeAdapter, computed_field
 
 from app.backend.admin.operations import monitoring_url
 from app.backend.auth.accounts import AuthDatabase
@@ -28,23 +29,56 @@ class PodPlacement(BaseModel):
     phase: str | None
     containers: list[ContainerImage]
 
+    @computed_field
+    @property
+    def az(self) -> str | None:
+        return self.availabilityZone
+
+    @computed_field
+    @property
+    def status(self) -> str | None:
+        return self.phase
+
+
+class ReplicaCounts(BaseModel):
+    ready: int
+    desired: int | None = None
+
 
 class ServicePlacement(BaseModel):
     name: str
+    replicas: ReplicaCounts
     pods: list[PodPlacement]
+
+
+class MonitoringLink(BaseModel):
+    label: str
+    url: str
 
 
 class SystemStatus(BaseModel):
     deploymentVersion: str | None
+    imageTag: str | None
+    gitCommit: str | None
+    deployedAt: AwareDatetime | None
     configVersion: int | None
     clusterStatus: Literal["available", "unconfigured"]
     services: list[ServicePlacement]
-    links: dict[str, str]
+    links: list[MonitoringLink]
+
+    @computed_field
+    @property
+    def version(self) -> str | None:
+        return self.deploymentVersion
 
 
 class _Metadata(BaseModel):
     name: str
     labels: dict[str, str] = Field(default_factory=dict)
+
+    @property
+    def service_name(self) -> str:
+        return self.labels.get("app.kubernetes.io/name") or self.labels.get("app") or self.name
 
 
 class _PodSpec(BaseModel):
@@ -52,8 +86,14 @@ class _PodSpec(BaseModel):
     containers: list[ContainerImage]
 
 
+class _PodCondition(BaseModel):
+    type: str
+    status: str
+
+
 class _PodState(BaseModel):
     phase: str | None = None
+    conditions: list[_PodCondition] = Field(default_factory=list)
 
 
 class _Pod(BaseModel):
@@ -64,6 +104,20 @@ class _Pod(BaseModel):
 
 class _Node(BaseModel):
     metadata: _Metadata
+
+
+class _DeploymentSpec(BaseModel):
+    replicas: int = 1
+
+
+class _DeploymentStatus(BaseModel):
+    readyReplicas: int = 0
+
+
+class _Deployment(BaseModel):
+    metadata: _Metadata
+    spec: _DeploymentSpec
+    status: _DeploymentStatus = Field(default_factory=_DeploymentStatus)
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -94,33 +148,60 @@ def _read_cluster(selector: str) -> list[ServicePlacement]:
             raise ValueError("Kubernetes response exceeds size limit")
         return json.loads(payload)["items"]
 
-    pods = TypeAdapter(list[_Pod]).validate_python(list_items(
-        f"/api/v1/namespaces/{quote(namespace, safe='')}/pods",
-        "?" + urlencode({"labelSelector": selector}),
-    ))
+    namespace_path = quote(namespace, safe="")
+    query = "?" + urlencode({"labelSelector": selector})
+    pods = TypeAdapter(list[_Pod]).validate_python(list_items(f"/api/v1/namespaces/{namespace_path}/pods", query))
     nodes = TypeAdapter(list[_Node]).validate_python(list_items("/api/v1/nodes")) if pods else []
+    try:
+        deployments = TypeAdapter(list[_Deployment]).validate_python(list_items(
+            f"/apis/apps/v1/namespaces/{namespace_path}/deployments", query,
+        ))
+    except HTTPError as exc:
+        if exc.code != 403:
+            raise
+        deployments = []
+
     zones = {node.metadata.name: node.metadata.labels.get("topology.kubernetes.io/zone") for node in nodes}
     services: dict[str, list[PodPlacement]] = {}
+    ready_pods: dict[str, int] = {}
     for pod in sorted(pods, key=lambda item: item.metadata.name):
-        labels = pod.metadata.labels
-        service = labels.get("app.kubernetes.io/name") or labels.get("app") or pod.metadata.name
+        service = pod.metadata.service_name
         services.setdefault(service, []).append(PodPlacement(
             name=pod.metadata.name, node=pod.spec.nodeName, availabilityZone=zones.get(pod.spec.nodeName),
             phase=pod.status.phase, containers=pod.spec.containers,
         ))
-    return [ServicePlacement(name=name, pods=pods) for name, pods in sorted(services.items())]
+        ready_pods[service] = ready_pods.get(service, 0) + any(
+            condition.type == "Ready" and condition.status == "True" for condition in pod.status.conditions
+        )
+
+    replicas: dict[str, ReplicaCounts] = {}
+    for deployment in deployments:
+        name = deployment.metadata.service_name
+        counts = replicas.setdefault(name, ReplicaCounts(ready=0, desired=0))
+        counts.ready += deployment.status.readyReplicas
+        counts.desired = (counts.desired or 0) + deployment.spec.replicas
+    return [
+        ServicePlacement(
+            name=name, pods=services.get(name, []),
+            replicas=replicas.get(name) or ReplicaCounts(ready=ready_pods[name]),
+        )
+        for name in sorted(services.keys() | replicas.keys())
+    ]
 
 
 def read_system_status(db: AuthDatabase) -> SystemStatus:
     selector = getenv("LMS_KUBERNETES_POD_SELECTOR", "").strip()
     try:
         services = _read_cluster(selector) if selector else []
+        deployed_at = TypeAdapter(AwareDatetime | None).validate_python(getenv("LMS_DEPLOYED_AT") or None)
     except (OSError, ValueError, KeyError, TypeError):
         raise ApiError(503, "CLUSTER_STATUS_UNAVAILABLE", "쿠버네티스 상태를 읽을 수 없습니다.") from None
     version = db.execute("SELECT max(config_version) AS version FROM model_configs").fetchone()["version"]
     grafana = monitoring_url(getenv("LMS_GRAFANA_URL"))
     return SystemStatus(
-        deploymentVersion=getenv("LMS_DEPLOYMENT_VERSION"), configVersion=version,
+        deploymentVersion=getenv("LMS_DEPLOYMENT_VERSION") or None, configVersion=version,
+        imageTag=getenv("LMS_IMAGE_TAG") or None, gitCommit=getenv("LMS_GIT_COMMIT") or None,
+        deployedAt=deployed_at,
         clusterStatus="available" if selector else "unconfigured", services=services,
-        links={"grafana": grafana} if grafana is not None else {},
+        links=[MonitoringLink(label="Grafana", url=grafana)] if grafana is not None else [],
     )
