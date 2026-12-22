@@ -177,7 +177,16 @@ load_appeal → retrieve_material → reevaluate → await_instructor(interrupt)
 - 정정 도구는 점수를 인자로 받지 않고, 강사가 승인 API로 기록한 결정만 그 강사의 토큰으로 반영합니다.
 - `LMS_MCP_URL`(예: `http://mcp:8080/mcp`)이 있으면 배포된 MCP 서버에 접속하고, 없으면 같은 서버를 작업자 프로세스 안에서 띄워 부릅니다. 토큰 서명 키는 서버와 같아야 합니다.
 
-차단 신고 결정은 아직 그래프 없이 작업자가 DB에 반영합니다.
+차단 신고도 같은 작업자가 그래프(`app/ai/fp_judge/graph.py`)로 처리합니다.
+
+```
+load_report → classify → await_instructor(interrupt) → record_decision
+```
+
+- 신고를 접수하면 `ai_reviewing` 상태가 되고, 작업자가 `위반 / 오탐 / 보류`와 근거를 기록한 뒤 `pending_instructor`로 바꿉니다. 작업자가 꺼져 있으면 강사가 결정할 수 없습니다.
+- 모델은 관리자가 `fp_judge` 기능에 고른 모델입니다. 고르지 않았거나 3번 실패하면 `보류`로 넘깁니다.
+- 보안 조사가 필요해 보이면 감사 로그에 `security.suspected`를 남깁니다.
+- 시험 모드 신고의 AI 분류는 수강생에게 보이지 않습니다.
 
 ## 모의시험 자리 확인 작업자
 

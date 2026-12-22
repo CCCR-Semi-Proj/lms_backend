@@ -152,7 +152,7 @@ def file_block_report(
 ) -> BlockReport | JSONResponse:
     result = idempotent_response(
         db, learner.id, "POST /block-reports", idempotency_key, request_hash, 200,
-        lambda: create_block_report(db, learner, body),
+        lambda: create_block_report(db, learner, body, get_request_id(request)),
     )
     log_approval_context(request, result)
     return result
