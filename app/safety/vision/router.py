@@ -1,5 +1,6 @@
 from fastapi import APIRouter, Request
 
+from app.backend.assessment.expiry import expire_overdue_exams
 from app.backend.auth.accounts import AuthDatabase
 from app.backend.errors import ApiError, ApiErrorBody, ApiRoute
 from app.backend.learning.router import Learner, reject_unenrolled
@@ -19,6 +20,7 @@ def closed_session() -> ApiError:
 
 @router.post("/events", response_model=VisionEventReceipt)
 def receive_vision_event(body: VisionMessage, learner: Learner, db: AuthDatabase, request: Request) -> VisionEventReceipt:
+    expire_overdue_exams(db, learner.id)
     exam = db.execute(
         """
         SELECT course_id, status FROM exam_sessions
@@ -28,6 +30,7 @@ def receive_vision_event(body: VisionMessage, learner: Learner, db: AuthDatabase
         (body.exam_session_id, learner.id),
     ).fetchone()
     if exam is None or exam["status"] != "in_progress":
+        db.commit()  # 방금 시간이 끝나 닫았을 수 있다. 오류 응답은 트랜잭션을 되돌리므로 먼저 저장한다
         raise closed_session()
     request.state.exam_session_id = body.exam_session_id
     membership = db.execute(

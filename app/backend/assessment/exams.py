@@ -6,12 +6,14 @@ from fastapi import APIRouter, Path, Request
 from pydantic import BaseModel, StrictBool, StringConstraints
 
 from app.backend.assessment.exam_results import (
+    ENDED_STATUSES,
     ExamResult,
     SubmitExam,
     read_exam_result,
     require_owned_exam,
     save_exam_submission,
 )
+from app.backend.assessment.expiry import EXAM_DURATION, expire_overdue_exams
 from app.backend.auth.accounts import AuthDatabase, User
 from app.backend.auth.router import unauthorized
 from app.backend.errors import ApiError, ApiErrorBody, ApiRoute
@@ -59,6 +61,8 @@ class ExamSession(BaseModel):
 
 
 def find_current_exam(db: AuthDatabase, learner: User, request: Request) -> ExamSession | None:
+    # 시간이 끝난 시험은 진행 중으로 돌려주지 않는다. 닫은 기록은 요청이 끝날 때 함께 저장된다
+    expire_overdue_exams(db, learner.id)
     row = db.execute(
         """
         SELECT e.exam_session_id AS "examSessionId", e.course_id AS "courseId", e.user_id AS "userId",
@@ -140,10 +144,10 @@ def start_exam(body: StartExam, learner: Learner, db: AuthDatabase, request: Req
         """
         WITH timing AS (SELECT clock_timestamp() AS started_at)
         INSERT INTO exam_sessions (exam_session_id, user_id, course_id, title, rules, status, started_at, ends_at)
-        SELECT %s, %s, %s, %s, %s, 'in_progress', started_at, started_at + interval '20 minutes' FROM timing
+        SELECT %s, %s, %s, %s, %s, 'in_progress', started_at, started_at + %s FROM timing
         RETURNING started_at
         """,
-        (exam_id, learner.id, body.courseId, f"{course['title']} 모의시험", EXAM_RULES),
+        (exam_id, learner.id, body.courseId, f"{course['title']} 모의시험", EXAM_RULES, EXAM_DURATION),
     ).fetchone()
     db.execute(
         """
@@ -178,9 +182,13 @@ def submit_exam(
     db: AuthDatabase,
     request: Request,
 ) -> ExamResult:
+    expire_overdue_exams(db, learner.id)
     exam = require_owned_exam(db, learner, request, exam_id, for_submission=True)
     if exam["status"] == "submitted":
         raise ApiError(409, "ALREADY_SUBMITTED", "이미 제출한 시험입니다.")
+    if exam["status"] == "expired":
+        db.commit()  # 방금 닫았을 수 있다. 오류 응답은 트랜잭션을 되돌리므로 먼저 저장한다
+        raise ApiError(409, "EXAM_EXPIRED", "시험 시간이 끝나 답안을 제출할 수 없습니다.")
     if exam["status"] != "in_progress":
         raise ApiError(409, "EXAM_NOT_ACTIVE", "진행 중인 시험만 제출할 수 있습니다.")
 
@@ -202,9 +210,10 @@ def get_exam_result(
     db: AuthDatabase,
     request: Request,
 ) -> ExamResult:
+    expire_overdue_exams(db, learner.id)
     exam = require_owned_exam(db, learner, request, exam_id)
     if exam["status"] == "in_progress":
         raise ApiError(409, "EXAM_IN_PROGRESS", "시험을 제출한 뒤 결과를 볼 수 있습니다.")
-    if exam["status"] != "submitted":
-        raise ApiError(409, "EXAM_NOT_ACTIVE", "제출된 시험의 결과만 조회할 수 있습니다.")
+    if exam["status"] not in ENDED_STATUSES:
+        raise ApiError(409, "EXAM_NOT_ACTIVE", "끝난 시험의 결과만 조회할 수 있습니다.")
     return read_exam_result(db, exam_id, learner.id)

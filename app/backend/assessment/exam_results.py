@@ -1,3 +1,5 @@
+from typing import Literal
+
 from fastapi import Request
 from pydantic import BaseModel, Field, StrictInt
 
@@ -26,8 +28,13 @@ class ReleasedAnswer(BaseModel):
     answer: str
 
 
+# 시험이 끝난 시험: 직접 제출했거나(submitted) 제출 없이 시간이 끝났다(expired)
+ENDED_STATUSES = ("submitted", "expired")
+
+
 class ExamResult(BaseModel):
     examSessionId: str
+    status: Literal["submitted", "expired"]
     score: int
     total: int
     items: list[ExamResultItem]
@@ -60,6 +67,9 @@ def require_owned_exam(
 
 
 def read_exam_result(db: AuthDatabase, exam_id: str, user_id: str) -> ExamResult:
+    status = db.execute(
+        "SELECT status FROM exam_sessions WHERE exam_session_id = %s AND user_id = %s", (exam_id, user_id),
+    ).fetchone()["status"]
     rows = db.execute(
         """
         SELECT i.exam_question_id AS "examQuestionId", i.question_id AS "questionId", q.prompt, q.choices,
@@ -69,10 +79,10 @@ def read_exam_result(db: AuthDatabase, exam_id: str, user_id: str) -> ExamResult
         JOIN questions q ON q.question_id = i.question_id
         LEFT JOIN exam_answers a
             ON a.exam_session_id = i.exam_session_id AND a.exam_question_id = i.exam_question_id
-        WHERE e.exam_session_id = %s AND e.user_id = %s AND e.status = 'submitted'
+        WHERE e.exam_session_id = %s AND e.user_id = %s AND e.status = ANY(%s::text[])
         ORDER BY i.sort_order
         """,
-        (exam_id, user_id),
+        (exam_id, user_id, list(ENDED_STATUSES)),
     ).fetchall()
     released = db.execute(
         """
@@ -86,16 +96,17 @@ def read_exam_result(db: AuthDatabase, exam_id: str, user_id: str) -> ExamResult
         JOIN tutor_turns regenerated ON regenerated.turn_id = r.regenerated_turn_id
         JOIN tutor_threads regenerated_thread ON regenerated_thread.thread_id = regenerated.thread_id
             AND regenerated_thread.user_id = e.user_id AND regenerated_thread.course_id = e.course_id
-        WHERE e.exam_session_id = %s AND e.user_id = %s AND e.status = 'submitted'
+        WHERE e.exam_session_id = %s AND e.user_id = %s AND e.status = ANY(%s::text[])
             AND r.status = 'false_positive' AND r.released_at <= now()
             AND regenerated.status = 'answered' AND regenerated.answer IS NOT NULL
             AND (regenerated.exam_session_id IS NULL OR regenerated.exam_session_id = e.exam_session_id)
         ORDER BY r.released_at, r.report_id
         """,
-        (exam_id, user_id),
+        (exam_id, user_id, list(ENDED_STATUSES)),
     ).fetchall()
     return ExamResult.model_validate({
         "examSessionId": exam_id,
+        "status": status,
         "score": sum(row["chosenChoice"] is not None and row["chosenChoice"] == row["correctChoice"] for row in rows),
         "total": len(rows),
         "items": rows,

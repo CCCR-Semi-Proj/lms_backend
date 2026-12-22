@@ -16,12 +16,17 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
+from app.backend.assessment.expiry import SUBMIT_GRACE
 from app.backend.auth.accounts import use_auth_schema
 from app.backend.auth.security import read_access_token
 from app.backend.hitl.resume import ResumeDataError, resume_appeal
 from app.backend.learning.router import read_unit_summaries
 
 CourseId = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200, pattern=r"^[^\x00]+$")]
+# 시간이 끝난 시험은 서버가 곧 닫으므로(app.backend.assessment.expiry) 진행 중으로 보지 않는다
+IN_PROGRESS_EXAM = (
+    "SELECT 1 FROM exam_sessions WHERE user_id = %s AND status = 'in_progress' AND ends_at + %s > clock_timestamp()"
+)
 
 
 class CompletedUnit(BaseModel):
@@ -140,7 +145,7 @@ def create_server() -> MCPServer:
         if membership is None:
             raise ToolError("FORBIDDEN_COURSE: 수강 중인 과목만 조회할 수 있습니다.")
         if check_exam and db.execute(
-            "SELECT 1 FROM exam_sessions WHERE user_id = %s AND status = 'in_progress'", (user_id,),
+            IN_PROGRESS_EXAM, (user_id, SUBMIT_GRACE),
         ).fetchone():
             raise ToolError("EXAM_IN_PROGRESS: 시험 중에는 답안 기록을 조회할 수 없습니다.")
         return user_id
@@ -233,7 +238,7 @@ def create_server() -> MCPServer:
                 if role not in ("learner", "instructor"):
                     raise ToolError("FORBIDDEN_ROLE: 수강생 또는 강사만 사용할 수 있습니다.")
                 if role == "learner" and db.execute(
-                    "SELECT 1 FROM exam_sessions WHERE user_id = %s AND status = 'in_progress'", (user_id,),
+                    IN_PROGRESS_EXAM, (user_id, SUBMIT_GRACE),
                 ).fetchone():
                     raise ToolError("EXAM_IN_PROGRESS: 시험 중에는 답안 기록을 조회할 수 없습니다.")
                 row = db.execute(
