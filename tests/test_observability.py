@@ -92,3 +92,13 @@ def test_authenticated_user_is_logged_only_for_the_current_request(monkeypatch):
     authenticated, anonymous = map(json.loads, stream.getvalue().splitlines())
     assert authenticated["user_id"] == "learner"
     assert anonymous["user_id"] is None
+
+
+def test_metrics_counts_requests_by_route_template():
+    with TestClient(app) as client:
+        client.get("/healthz")
+        response = client.get("/metrics")
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/plain")
+    assert 'http_requests_total{method="GET",route="/healthz",status="200"}' in response.text
+    assert "http_request_duration_seconds_bucket" in response.text

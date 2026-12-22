@@ -7,6 +7,7 @@ from time import perf_counter
 
 from fastapi import Request
 from fastapi.responses import PlainTextResponse
+from prometheus_client import Counter, Histogram
 from starlette.datastructures import MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
@@ -15,6 +16,10 @@ from app.backend.errors import get_request_id
 _FIELDS = ("request_id", "user_id", "thread_id", "trace_id", "approval_id", "exam_session_id")
 _request_state: ContextVar[dict | None] = ContextVar("request_log_state", default=None)
 _log = logging.getLogger(__name__)
+
+# Prometheus 지표(GET /metrics). route는 경로 템플릿만 써서 라벨 수가 늘지 않게 한다.
+HTTP_REQUESTS = Counter("http_requests_total", "HTTP requests", ("method", "route", "status"))
+HTTP_DURATION = Histogram("http_request_duration_seconds", "HTTP request duration", ("method", "route"))
 
 
 class JsonFormatter(logging.Formatter):
@@ -69,14 +74,18 @@ class RequestLoggingMiddleware:
             await self.app(scope, receive, send_with_request_id)
         finally:
             try:
+                route = getattr(scope.get("route"), "path", None)
+                elapsed = perf_counter() - started
+                HTTP_REQUESTS.labels(scope["method"], route or "unmatched", str(status)).inc()
+                HTTP_DURATION.labels(scope["method"], route or "unmatched").observe(elapsed)
                 _log.log(
                     logging.ERROR if status >= 500 else logging.INFO,
                     "HTTP request",
                     extra={
                         "method": scope["method"],
-                        "route": getattr(scope.get("route"), "path", None),
+                        "route": route,
                         "status_code": status,
-                        "duration_ms": round((perf_counter() - started) * 1000, 2),
+                        "duration_ms": round(elapsed * 1000, 2),
                     },
                 )
             finally:
