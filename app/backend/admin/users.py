@@ -91,9 +91,8 @@ def update_user(
         raise ApiError(404, "NOT_FOUND", "사용자를 찾을 수 없습니다.")
 
     (before,) = read_admin_users(db, user_id)
-    role = body.get("role", before.role)
     active = body.get("active", before.active)
-    if admin_id == user_id and (role != "admin" or not active):
+    if admin_id == user_id and not active:
         raise ApiError(
             403, "SELF_ADMIN_LOCKOUT", "자신의 관리자 권한을 낮추거나 계정을 비활성화할 수 없습니다.",
         )
@@ -101,6 +100,6 @@ def update_user(
     course_ids = sorted(set(body.get("courseIds", before.courseIds)))
     if course_ids != before.courseIds:
         replace_user_courses(db, user_id, course_ids)
-    if (role, active) != (before.role, before.active):
-        db.execute("UPDATE users SET role = %s, active = %s WHERE user_id = %s", (role, active, user_id))
-    return before, before.model_copy(update={"role": role, "active": active, "courseIds": course_ids})
+    if active != before.active:
+        db.execute("UPDATE users SET active = %s WHERE user_id = %s", (active, user_id))
+    return before, before.model_copy(update={"active": active, "courseIds": course_ids})
