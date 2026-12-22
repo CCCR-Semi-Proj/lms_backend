@@ -151,6 +151,7 @@ ID는 문자열이며 프론트는 형식을 해석하지 않는다.
 | POST | `/hitl/appeals/{id}/decision` 🔑 | 강사 | 이의신청 결정 (202) | APPEALS, WORKFLOW_JOBS |
 | POST | `/hitl/block-reports/{id}/decision` 🔑 | 강사 | 신고 결정 (202) | BLOCK_REPORTS, WORKFLOW_JOBS |
 | GET | `/admin/users` | 관리자 | 계정 목록 | USERS, COURSE_MEMBERSHIPS |
+| GET | `/admin/courses` | 관리자 | 전체 과목 목록 | COURSES |
 | POST | `/admin/users` | 관리자 | 수강생·강사 계정 생성 | USERS, COURSE_MEMBERSHIPS, AUDIT_LOGS |
 | PATCH | `/admin/users/{id}` | 관리자 | 역할·활성·과목 변경 | USERS, COURSE_MEMBERSHIPS |
 | GET | `/admin/permissions` | 관리자 | 역할별 API·MCP 권한표 | (코드) |

@@ -2135,6 +2135,16 @@ def test_admin_creates_user_with_courses_and_login(managed_users, role):
     assert payload["password"] not in str(audit)
 
 
+def test_admin_can_list_all_courses_including_empty_courses(managed_users):
+    client, db, admin, learner = managed_users
+    db.execute("INSERT INTO courses (course_id, title) VALUES ('empty-course', 'Empty Course')")
+    assert client.get("/api/admin/courses").status_code == 401
+    assert client.get("/api/admin/courses", headers=learner).status_code == 403
+    response = client.get("/api/admin/courses", headers=admin)
+    assert response.status_code == 200
+    assert {"id": "empty-course", "title": "Empty Course"} in response.json()
+
+
 def test_admin_user_management_validates_changes_and_updates_existing_access(managed_users):
     client, db, admin, learner = managed_users
     users_url = "/api/v1/admin/users"
