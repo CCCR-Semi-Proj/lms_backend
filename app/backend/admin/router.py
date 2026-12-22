@@ -43,6 +43,7 @@ from app.backend.admin.users import create_user, read_admin_users, update_user
 from app.backend.auth.accounts import AuthDatabase, User
 from app.backend.auth.router import get_current_user
 from app.backend.errors import ApiError, ApiErrorBody, ApiRoute, get_request_id
+from app.backend.learning.schemas import Course
 from app.safety.vision.board import read_vision_board
 from app.safety.vision.schemas import VisionBoard
 
@@ -118,6 +119,11 @@ def audit_change(
 @router.get("/users", response_model=list[AdminUser], response_model_exclude_none=True)
 def list_users(admin: Admin, db: AuthDatabase) -> list[AdminUser]:
     return read_admin_users(db)
+
+
+@router.get("/courses", response_model=list[Course])
+def list_admin_courses(admin: Admin, db: AuthDatabase):
+    return db.execute("SELECT course_id AS id, title FROM courses ORDER BY title, course_id").fetchall()
 
 
 @router.post("/users", status_code=201, response_model=AdminUser, response_model_exclude_none=True,
