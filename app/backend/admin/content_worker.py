@@ -1,6 +1,7 @@
 import argparse
 import json
 import logging
+from io import BytesIO
 from time import sleep
 
 import numpy as np
@@ -12,7 +13,7 @@ from app.ai.rag.chunking import ChunkingConfig, DocMeta, chunk_document, format_
 from app.ai.rag.embedding import Embedder, HashingEmbedder
 from app.ai.rag.factory import EmbeddingConfigError, create_embedder
 from app.ai.settings import SettingsError, load_chunking
-from app.backend.admin.content_storage import read_markdown
+from app.backend.admin.content_storage import read_file, read_markdown
 from app.backend.auth.accounts import AuthDatabase, use_auth_schema
 from app.observability import configure_app_logging
 
@@ -61,8 +62,15 @@ def process_content_job(
     )
     try:
         if job["s3_version_id"] is not None:
-            source_text = read_markdown(job["s3_bucket"], job["s3_key"], job["s3_version_id"])
-            doc_format = "markdown"
+            if job["s3_key"].lower().endswith(".pdf"):
+                from pypdf import PdfReader
+
+                raw = read_file(job["s3_bucket"], job["s3_key"], job["s3_version_id"])
+                source_text = [page.extract_text() or "" for page in PdfReader(BytesIO(raw)).pages]
+                doc_format = "pdf"
+            else:
+                source_text = read_markdown(job["s3_bucket"], job["s3_key"], job["s3_version_id"])
+                doc_format = "markdown"
         else:
             source_text = job["source_text"]
             doc_format = format_of(job["file_name"])

@@ -3373,7 +3373,7 @@ def content_s3(monkeypatch):
 
     def put_object(*, Bucket, Key, Body, ContentType):
         assert Bucket == "lms-content-test"
-        assert ContentType == "text/markdown; charset=utf-8"
+        assert ContentType in {"text/markdown; charset=utf-8", "application/pdf"}
         version_id = uuid4().hex
         objects[Bucket, Key, version_id] = Body
         return {"VersionId": version_id}
@@ -3405,6 +3405,32 @@ def content_processing_admin(managed_users, content_s3):
 def run_content_job(embedder):
     with psycopg.connect(autocommit=True, row_factory=dict_row, connect_timeout=5) as db:
         return content_worker.process_next_content(db, embedder)
+
+
+def test_multipart_pdf_registration_and_processing(content_processing_admin, content_s3, monkeypatch):
+    import pypdf
+
+    client, db, admin, _ = content_processing_admin
+    s3, objects = content_s3
+    pdf = b"%PDF-1.4\nexample"
+    url = "/api/v1/admin/contents"
+    response = client.post(url, headers=admin, data={"unitId": "network", "title": "PDF guide"},
+                           files={"file": ("guide.pdf", pdf, "application/pdf")})
+    assert response.status_code == 200, response.text
+    doc = response.json()
+    assert doc["s3Key"].endswith(".pdf")
+    assert s3.put_object.call_args.kwargs["ContentType"] == "application/pdf"
+    assert pdf in objects.values()
+    page = Mock()
+    page.extract_text.return_value = "PDF routing tables"
+    monkeypatch.setattr(pypdf, "PdfReader", lambda stream: Mock(pages=[page]))
+    assert run_content_job(HashingEmbedder())
+    row = db.execute("SELECT body, source FROM document_chunks WHERE doc_id = %s", (doc["docId"],)).fetchone()
+    assert "PDF routing tables" in row[0]
+    assert row[1]["page_start"] == 1
+    invalid = client.post(url, headers=admin, data={"unitId": "network"},
+                          files={"file": ("bad.pdf", b"invalid", "application/pdf")})
+    assert invalid.status_code == 400
 
 
 def test_admin_document_registration_and_worker_persist_only_versioned_chunks(

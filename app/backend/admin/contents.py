@@ -2,7 +2,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from secrets import token_hex
 
-from app.backend.admin.content_storage import stage_markdown
+from app.backend.admin.content_storage import stage_file, stage_markdown
 from app.backend.admin.schemas import ContentDocument, RegisterContent
 from app.backend.auth.accounts import AuthDatabase
 from app.backend.errors import ApiError
@@ -31,10 +31,10 @@ def read_contents(
 
 
 @contextmanager
-def register_document(db: AuthDatabase, body: RegisterContent) -> Iterator[ContentDocument]:
+def register_document(db: AuthDatabase, body: RegisterContent, pdf: bytes | None = None) -> Iterator[ContentDocument]:
     if not body.fileName:
         raise ApiError(400, "EMPTY_FILE", "파일명을 입력하세요.")
-    if not body.body.strip():
+    if pdf is None and not body.body.strip():
         raise ApiError(400, "EMPTY_FILE", "문서 본문이 비어 있습니다.")
 
     # Lock the unit so two first registrations of the same file cannot create separate documents.
@@ -55,8 +55,9 @@ def register_document(db: AuthDatabase, body: RegisterContent) -> Iterator[Conte
         "SELECT coalesce(max(version), 0) + 1 AS version FROM document_versions WHERE doc_id = %s",
         (doc_id,),
     ).fetchone()["version"]
-    key = f"raw/{body.unitId}/{doc_id}.md"
-    with stage_markdown(key, body.body) as (bucket, version_id):
+    key = f"raw/{body.unitId}/{doc_id}.{'pdf' if pdf is not None else 'md'}"
+    staged = stage_file(key, pdf, "application/pdf") if pdf is not None else stage_markdown(key, body.body)
+    with staged as (bucket, version_id):
         if not matches:
             db.execute(
                 "INSERT INTO documents (doc_id, unit_id, file_name) VALUES (%s, %s, %s)",

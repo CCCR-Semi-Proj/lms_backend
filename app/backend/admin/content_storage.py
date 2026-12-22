@@ -25,6 +25,12 @@ def s3_client():
 
 @contextmanager
 def stage_markdown(key: str, body: str) -> Iterator[tuple[str, str]]:
+    with stage_file(key, body.encode("utf-8"), "text/markdown; charset=utf-8") as result:
+        yield result
+
+
+@contextmanager
+def stage_file(key: str, body: bytes, content_type: str) -> Iterator[tuple[str, str]]:
     bucket = os.getenv("LMS_CONTENT_BUCKET", "").strip()
     if not bucket:
         raise ContentStorageError("LMS_CONTENT_BUCKET is missing")
@@ -33,7 +39,7 @@ def stage_markdown(key: str, body: str) -> Iterator[tuple[str, str]]:
         if client.get_bucket_versioning(Bucket=bucket).get("Status") != "Enabled":
             raise ContentStorageError("Content bucket versioning must be enabled")
         result = client.put_object(
-            Bucket=bucket, Key=key, Body=body.encode("utf-8"), ContentType="text/markdown; charset=utf-8",
+            Bucket=bucket, Key=key, Body=body, ContentType=content_type,
         )
     except _STORAGE_ERRORS as exc:
         raise ContentStorageError("S3 upload failed") from exc
@@ -52,6 +58,10 @@ def stage_markdown(key: str, body: str) -> Iterator[tuple[str, str]]:
 
 
 def read_markdown(bucket: str, key: str, version_id: str) -> str:
+    return read_file(bucket, key, version_id).decode("utf-8")
+
+
+def read_file(bucket: str, key: str, version_id: str) -> bytes:
     result = s3_client().get_object(Bucket=bucket, Key=key, VersionId=version_id)
     with closing(result["Body"]) as body:
-        return body.read().decode("utf-8")
+        return body.read()
