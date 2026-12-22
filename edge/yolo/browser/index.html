@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <title>YOLOX-Nano WASM 확인</title>
+  <style>
+    body { font: 14px system-ui, sans-serif; margin: 24px; max-width: 1000px; }
+    button, select { margin-right: 8px; }
+    fieldset { margin: 12px 0; border: 1px solid #ccc; }
+    fieldset label { display: inline-block; margin: 4px 12px 4px 0; }
+    input[type=number] { width: 5em; }
+    .stage { position: relative; width: 640px; max-width: 100%; margin: 12px 0; background: #222; }
+    .stage video, .stage canvas { display: block; width: 100%; }
+    .stage canvas { position: absolute; inset: 0; height: 100%; }
+    #status { font-weight: 600; margin: 8px 0; white-space: pre-line; }
+    #status[data-changed=yes] { color: #b00020; }
+    #exp-status { white-space: pre-line; margin: 8px 0; color: #333; }
+    #settings-note { white-space: pre-line; color: #444; margin: 6px 0 0; }
+    #settings-error { color: #b00020; }
+    .cmp { display: grid; grid-template-columns: repeat(5, 1fr); gap: 8px; margin: 8px 0; }
+    .cmp-cell { border: 2px solid #999; border-radius: 6px; padding: 8px; text-align: center; }
+    .cmp-cell b { display: block; font-size: 13px; }
+    .cmp-cell span { display: block; font-size: 34px; font-weight: 700; margin: 4px 0; }
+    .cmp-cell.present { border-color: #40a02b; background: #eaf6e6; }
+    .cmp-cell.absent { border-color: #d20f39; background: #fbe8ec; }
+    .cmp-cell.unknown, .cmp-cell.err, .cmp-cell.unavailable { border-color: #df8e1d; background: #fdf3e2; }
+    .cmp-cell.uncertain { border-color: #7287fd; background: #eef0fe; }
+    .cmp-cell.absent_pending { border-color: #e64553; background: #fff6f0; }
+    .cmp-cell small { display: block; }
+    .cmp-cell em { display: block; color: #b00020; font-style: normal; font-size: 12px; }
+    #cmp-detail table { border-collapse: collapse; margin: 6px 0; font-size: 13px; }
+    #cmp-detail td, #cmp-detail th { border: 1px solid #ccc; padding: 2px 6px; text-align: left; }
+    #cmp-detail div { margin: 4px 0; }
+    #e-policies table { border-collapse: collapse; margin: 6px 0; font-size: 14px; }
+    #e-policies td, #e-policies th { border: 1px solid #ccc; padding: 3px 8px; text-align: left; }
+    #e-policies tr.present td:nth-child(2) { color: #40a02b; } #e-policies tr.absent td:nth-child(2) { color: #d20f39; }
+    #e-policies tr.absent_pending td:nth-child(2) { color: #e64553; } #e-policies tr.uncertain td:nth-child(2) { color: #7287fd; }
+    #log-summary { max-height: 40vh; }
+    #log-msg { color: #b00020; }
+    pre { background: #f4f4f4; padding: 12px; overflow: auto; max-height: 50vh; }
+  </style>
+</head>
+<body>
+  <h1>YOLOX-Nano ONNX Runtime Web(WASM) 확인</h1>
+  <p>로컬 확인용 페이지입니다. 카메라 영상과 이미지는 저장하거나 서버로 보내지 않습니다.
+     파랑 = 좌석 ROI, 초록 = 좌석 안 사람, 빨강 = 좌석 밖 사람 (confidence / ROI 겹침 비율 또는 중심점 위치).
+     정식 이미지 평가는 <a href="./evaluate.html">evaluate.html</a>에서 합니다.</p>
+  <p>
+    <button id="compare">Python 결과와 비교</button>
+    <select id="model" aria-label="모델">
+      <option value="fp32">FP32</option>
+      <option value="int8_firstpass">INT8 1차 (전체 INT8)</option>
+      <option value="int8_step4_candidate">INT8 STEP4 후보 (혼합 정밀도)</option>
+      <option value="int8_webcam5_tmp">INT8 임시 (웹캠 사진 5장 보정)</option>
+      <option value="int8_tmp">INT8 임시 (dog.jpg 1장 보정)</option>
+    </select>
+    <button id="start">웹캠 시작</button>
+    <button id="stop">웹캠 정지</button>
+  </p>
+  <fieldset>
+    <legend>판정 설정 (이 페이지에만 적용, config.json은 바뀌지 않음)</legend>
+    <label>사람 검출 confidence &gt; <input id="conf" type="number" min="0" max="0.99" step="0.05"></label>
+    <label>좌우 여백 빠른 설정
+      <select id="margin"><option value="">선택</option><option value="0.15">15%</option><option value="0.2">20%</option><option value="0.25">25%</option></select>
+    </label><br>
+    <label>ROI x1 <input id="rx1" type="number" min="0" max="1" step="0.01"></label>
+    <label>y1 <input id="ry1" type="number" min="0" max="1" step="0.01"></label>
+    <label>x2 <input id="rx2" type="number" min="0" max="1" step="0.01"></label>
+    <label>y2 <input id="ry2" type="number" min="0" max="1" step="0.01"></label><br>
+    <label>판정 방식
+      <select id="method"><option value="overlap">겹침 비율</option><option value="center">박스 중심점</option></select>
+    </label>
+    <label>최소 겹침 비율 <input id="overlap" type="number" min="0.05" max="1" step="0.05"></label>
+    <label>안정화(최근 N프레임 다수결)
+      <select id="window"><option value="1">끔 (1)</option><option value="3" selected>3</option><option value="5">5</option></select>
+    </label>
+    <button id="restore" type="button">초기 설정 복원</button>
+    <div id="settings-error"></div>
+    <div id="settings-note"></div>
+  </fieldset>
+  <fieldset>
+    <legend>실험·검증 모드 (STEP 5·6·7 · 기본 꺼짐 · 운영 설정 아님)</legend>
+    <label><input id="exp-on" type="checkbox"> 실험·검증 모드 켜기 (A/B/C/D/E 판정 비교 · 초기 보정)</label>
+    <label><input id="exp-detail" type="checkbox" checked> 모든 사람 박스·사용 박스 표시</label>
+    <label>영상 전처리 <select id="exp-policy"><option value="none" selected>원본 (기본)</option><option value="adaptive">STEP 5 실험: dim·역광만 CLAHE</option><option value="clahe_all">STEP 5 실험: 항상 CLAHE</option></select></label>
+    <label>조명 재분석 주기(프레임) <input id="exp-every" type="number" min="1" max="120" value="10"></label>
+    <label>보정 판정 최소 상대 면적 <input id="exp-ratio" type="number" min="0.1" max="1" step="0.05" value="0.5"></label>
+    <button id="exp-calibrate" type="button">초기 좌석 보정 시작 (바르게 앉은 상태)</button>
+    <progress id="calib-progress" max="100" value="0"></progress> <span id="calib-progress-text">보정 전</span>
+    <div><small>보정: 2초 노출 안정화 대기 후 10프레임 수집. 사람 1명이 안정적으로 보이지 않으면 실패합니다(실패 시 고정 면적으로 자동 전환하지 않음 · C는 '판정 불가').
+      주황 점선 = 사용자 ROI. 카메라 없이 확인하려면 주소에 ?source=synthetic (사람 없는 가상 영상 · 사람 테스트 대체 아님).</small></div>
+    <div style="margin-top:8px"><b>D 자세 범위 보정 (STEP 7)</b> — 정상 착석은 필수, 나머지 자세는 선택(체크한 자세만 순서대로 수집):
+      <span id="profile-poses"></span><br>
+      <button id="profile-start" type="button">D 자세 범위 보정 시작</button>
+      <button id="profile-skip" type="button" disabled>이 자세 건너뛰기</button>
+      <progress id="profile-progress" max="100" value="0"></progress> <span id="profile-progress-text">보정 전</span>
+      <div><small>자세마다 3초 준비(삐 소리) 후 수집합니다: 정상 착석 10프레임(약 5초), 추가 자세 6프레임(약 3초).
+        아무 자세도 체크하지 않으면 단일 자세 보정(넓은 기본 허용폭)입니다. 보정 대상은 가장 큰 사람 박스이며, 비슷한 크기의 사람이 함께 보이면 임의로 고르지 않고 실패합니다.
+        보라 점선 = D 중심 구역(박스 중심점이 이 안), 얇은 보라 점선 = D 좌석 영역(참고). 보정 기준은 자동으로 갱신하지 않습니다.</small></div>
+    </div>
+    <div style="margin-top:8px"><b>E 자세별 프로필 보정 (STEP 8)</b> —
+      <label>방식 <select id="e-mode"><option value="single" selected>E-Single (정상 착석만)</option><option value="multi">E-Multi (자세별)</option></select></label>
+      <span id="e-poses"></span>
+      <label>이석 확정 시간 <select id="e-confirm"><option value="1">1초</option><option value="2">2초</option><option value="3" selected>3초</option><option value="5">5초</option></select></label><br>
+      <button id="e-start" type="button">E 보정 시작</button>
+      <button id="e-skip" type="button" disabled>이 자세 건너뛰기</button>
+      <button id="e-retry" type="button" disabled>누락 자세만 다시 수집</button>
+      <progress id="e-progress" max="100" value="0"></progress> <span id="e-progress-text">보정 전</span>
+      <div id="e-poses-result"></div>
+      <div><small>E-Multi는 체크한 자세(기본: 전부)를 순서대로 수집하며, 자세마다 수집 직후 반영·실패와 이유를 바로 보여 줍니다. 실패·건너뛴 자세는 '누락'으로 남고 다시 수집할 수 있습니다.
+        E 판정: 박스마다 독립 평가 → 착석 근거(자세 프로필 일치·좌석 안 큰 박스·비율 유지 축소)가 있으면 착석, 이석 근거만 있으면 자리 비움 후보, 근거가 부족하면 '판정 유보'(자리 비움 아님).
+        자리 비움은 이석 후보가 선택한 시간 동안 이어져야 확정되며, 카메라·추론 오류 시간은 세지 않습니다. 하늘색 실선 = E 정상 착석 중심 범위(참고). 보정 기준은 자동으로 갱신하지 않습니다.</small></div>
+    </div>
+    <label>카메라 <select id="cam-device"><option value="">기본 카메라</option></select></label>
+    <label>해상도 <select id="cam-res"><option value="640x480" selected>640×480</option><option value="1280x720">1280×720</option><option value="320x240">320×240</option></select></label>
+    <label><input id="cam-reconnect" type="checkbox" checked> 카메라 오류 시 자동 재연결(3초 간격)</label>
+    <button id="cam-fail" type="button">카메라 오류 흉내</button>
+  </fieldset>
+  <fieldset>
+    <legend>STEP 6~9 테스트 로그 (영상 없음 · 명시적으로 허용했을 때만 기록)</legend>
+    <label><input id="log-allow" type="checkbox"> 테스트 로그 기록 허용 (숫자·상태·박스 좌표 비율만, 사진·영상·텐서·얼굴 특징·신원 정보 없음)</label><br>
+    <label>테스트 조건 <select id="log-cond"></select></label>
+    <button id="log-start" type="button">테스트 시작</button>
+    <button id="log-stop" type="button">테스트 종료</button><br>
+    <label>표시 대기(초) <input id="mark-delay" type="number" min="0" max="30" value="5"></label>
+    <button id="mark-leave" type="button">이탈 시점 표시</button>
+    <button id="mark-return" type="button">복귀 시점 표시</button>
+    <small>카운트다운 삐 소리 후 높은 삐 소리에 맞춰 움직이면 그 시각이 기록되어 판정 변경 지연을 계산합니다.</small><br>
+    <button id="log-csv" type="button">CSV 내보내기</button>
+    <button id="log-json" type="button">JSON 내보내기 (요약 포함)</button>
+    <div id="log-live"></div>
+    <div id="log-msg"></div>
+    <small>로그는 이 탭 메모리에만 있고 서버로 보내지 않습니다. 내보내기를 누르면 이 컴퓨터의 다운로드 폴더에 저장됩니다. 탭을 닫으면 사라집니다.</small>
+    <pre id="log-summary"></pre>
+  </fieldset>
+  <div id="status">대기</div>
+  <div id="exp-panel" hidden>
+    <div id="cmp" class="cmp"></div>
+    <div id="e-policies"></div>
+    <div id="cmp-feats"></div>
+    <div id="cmp-detail"></div>
+    <div id="exp-status"></div>
+    <div class="stage"><canvas id="processed" style="position:static;height:auto"></canvas></div>
+    <small>위: 추론에 들어간 영상(전처리 후). 화면에만 그리며 저장하지 않습니다.</small>
+  </div>
+  <div class="stage">
+    <video id="video" muted playsinline></video>
+    <canvas id="overlay"></canvas>
+  </div>
+  <pre id="result"></pre>
+  <script type="module" src="./main.js"></script>
+</body>
+</html>
