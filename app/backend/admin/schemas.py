@@ -98,8 +98,10 @@ class ModelAssignment(BaseModel):
     model: RequiredText
 
 
-class FeatureModel(ModelAssignment):
+class FeatureModel(BaseModel):
+    feature: ModelFeature
     label: str
+    model: RequiredText | None
 
 
 class AvailableModel(BaseModel):
