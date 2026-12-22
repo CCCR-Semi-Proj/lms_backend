@@ -141,7 +141,7 @@ def read_block_reports(
                 AND (regenerated.exam_session_id IS NULL OR regenerated.exam_session_id = original.exam_session_id)
                 AND (original.exam_session_id IS NULL OR EXISTS (
                     SELECT 1 FROM exam_sessions s WHERE s.exam_session_id = original.exam_session_id
-                        AND s.user_id = t.user_id AND s.course_id = t.course_id AND s.status = 'submitted'
+                        AND s.user_id = t.user_id AND s.course_id = t.course_id AND s.status IN ('submitted', 'expired')
                 ))
         ) released ON true
         WHERE CASE WHEN %s THEN EXISTS (

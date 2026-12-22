@@ -43,6 +43,7 @@ from app.ai.appeal import mcp_client
 from app.ai.appeal.graph import AppealRuntime
 from app.ai.fp_judge.graph import ReportRuntime
 from app.ai.tutor.ports import AuxReply
+from app.backend.assessment.expiry import EXAM_DURATION, SUBMIT_GRACE
 from app.backend.hitl import review_worker
 from app.main import app
 from app.safety.harness.hooks import PolicyDecision
@@ -3283,6 +3284,109 @@ def test_exam_submission_rejects_invalid_batches_and_serializes_retries(started_
     assert rejected.status_code == 409
     assert rejected.json()["code"] == "ALREADY_SUBMITTED"
     assert db.execute("SELECT count(*) FROM exam_answers").fetchone() == (1,)
+
+
+def move_exam_past_end(db, exam_id, past_end):
+    """시험 시작·종료 시각을 앞당겨 종료 시각이 past_end만큼 지난 상태로 만든다."""
+    shift = EXAM_DURATION + past_end
+    db.execute(
+        "UPDATE exam_sessions SET started_at = started_at - %s, ends_at = ends_at - %s WHERE exam_session_id = %s",
+        (shift, shift, exam_id),
+    )
+    db.execute("UPDATE vision_sessions SET opened_at = opened_at - %s WHERE exam_session_id = %s", (shift, exam_id))
+
+
+def test_exam_closes_when_time_runs_out_without_a_submission(started_exam):
+    client, db, headers, exam = started_exam
+    exam_id = exam["examSessionId"]
+    url = f"/api/v1/exams/sessions/{exam_id}"
+    move_exam_past_end(db, exam_id, SUBMIT_GRACE + timedelta(seconds=1))
+
+    assert client.get("/api/v1/exams/sessions/current", headers=headers).json() is None
+    status, submitted_at, ends_at, closed_at = db.execute(
+        """
+        SELECT e.status, e.submitted_at, e.ends_at, v.closed_at
+        FROM exam_sessions e JOIN vision_sessions v USING (exam_session_id) WHERE e.exam_session_id = %s
+        """,
+        (exam_id,),
+    ).fetchone()
+    assert (status, submitted_at, closed_at) == ("expired", None, ends_at)
+
+    response = client.post(f"{url}/submit", headers=headers, json={"answers": {"eq-01": 0}})
+    assert response.status_code == 409
+    assert response.json()["code"] == "EXAM_EXPIRED"
+    assert db.execute("SELECT count(*) FROM exam_answers").fetchone() == (0,)
+
+    response = client.get(f"{url}/result", headers=headers)
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert (result["status"], result["score"], result["total"]) == ("expired", 0, 10)
+    assert all("chosenChoice" not in item for item in result["items"])
+
+    restarted = client.post("/api/v1/exams/sessions", headers=headers, json={"courseId": "saa", "camera": {"ready": True}})
+    assert restarted.status_code == 200, restarted.text
+    assert restarted.json()["examSessionId"] != exam_id
+
+
+def test_exam_submission_is_rejected_once_the_server_closes_the_exam(started_exam):
+    client, db, headers, exam = started_exam
+    exam_id = exam["examSessionId"]
+    move_exam_past_end(db, exam_id, SUBMIT_GRACE + timedelta(seconds=1))
+
+    response = client.post(f"/api/v1/exams/sessions/{exam_id}/submit", headers=headers, json={"answers": {"eq-01": 0}})
+    assert response.status_code == 409
+    assert response.json()["code"] == "EXAM_EXPIRED"
+    # 오류 응답이어도 만료 처리는 저장된다
+    assert db.execute("SELECT status FROM exam_sessions WHERE exam_session_id = %s", (exam_id,)).fetchone() == (
+        "expired",
+    )
+    assert db.execute("SELECT closed_at IS NOT NULL FROM vision_sessions").fetchone() == (True,)
+
+
+def test_exam_accepts_the_automatic_submission_within_the_grace_period(started_exam):
+    client, db, headers, exam = started_exam
+    exam_id = exam["examSessionId"]
+    move_exam_past_end(db, exam_id, SUBMIT_GRACE - timedelta(seconds=10))
+
+    response = client.post(f"/api/v1/exams/sessions/{exam_id}/submit", headers=headers, json={"answers": {"eq-01": 0}})
+    assert response.status_code == 200, response.text
+    assert (response.json()["status"], response.json()["score"]) == ("submitted", 1)
+
+
+def test_vision_worker_closes_overdue_exams_and_drops_them_from_the_board(started_exam):
+    client, db, headers, exam = started_exam
+    exam_id = exam["examSessionId"]
+    move_exam_past_end(db, exam_id, SUBMIT_GRACE + timedelta(seconds=1))
+
+    run_vision_worker_once()
+    assert db.execute("SELECT status FROM exam_sessions WHERE exam_session_id = %s", (exam_id,)).fetchone() == (
+        "expired",
+    )
+    assert db.execute("SELECT closed_at IS NOT NULL FROM vision_sessions").fetchone() == (True,)
+    assert db.execute("SELECT count(*) FROM vision_board_events").fetchone() == (0,)
+
+    heartbeat = {
+        "exam_session_id": exam_id, "source": "exam_ui", "type": "heartbeat", "sentAt": datetime.now(timezone.utc).isoformat(),
+    }
+    response = client.post("/api/v1/vision/events", headers=headers, json=heartbeat)
+    assert response.status_code == 409
+    assert response.json()["code"] == "SESSION_CLOSED"
+
+
+def test_tutor_leaves_exam_mode_once_the_exam_time_is_over(started_exam, tutor_provider):
+    client, db, headers, exam = started_exam
+    seed_tutor_policy(db)
+    seed_tutor_documents(db)
+    move_exam_past_end(db, exam["examSessionId"], SUBMIT_GRACE + timedelta(seconds=1))
+
+    payload = {"courseId": "saa", "mode": "exam", "message": "Routing table"}
+    response = client.post(TUTOR_ASK, headers=headers, json=payload)
+    assert response.status_code == 409
+    assert response.json()["code"] == "EXAM_NOT_ACTIVE"
+    response = client.post(TUTOR_ASK, headers=headers, json={**payload, "mode": "study", "unitId": "unit-2"})
+    assert response.status_code == 200, response.text
+    assert response.json()["exam_session_id"] is None
+    assert db.execute("SELECT mode FROM tutor_turns").fetchone() == ("study",)
 
 
 def test_exam_result_only_includes_released_answers_for_its_exam_and_owner(started_exam):

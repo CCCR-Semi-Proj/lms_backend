@@ -14,6 +14,7 @@ from app.ai.tutor.runtime import (
     tutor_ready, with_llm_guards,
 )
 from app.ai.tutor.service import run_tutor
+from app.backend.assessment.expiry import expire_overdue_exams
 from app.backend.auth.accounts import AuthDatabase
 from app.backend.auth.router import unauthorized
 from app.backend.errors import ApiError, ApiErrorBody, ApiRoute, get_request_id
@@ -110,6 +111,7 @@ def _lock_learner_course(db: AuthDatabase, learner: Learner, request: Request, c
 def _exam_context(
     db: AuthDatabase, user_id: str, body: AskTutor,
 ) -> tuple[ActiveExam | None, ExamQuestionFacts | None]:
+    expire_overdue_exams(db, user_id)  # 시간이 끝난 시험은 시험 모드로 보지 않는다
     exam = db.execute(
         """
         SELECT exam_session_id, course_id FROM exam_sessions

@@ -1,6 +1,7 @@
 from datetime import datetime, timedelta
 from secrets import token_hex
 
+from app.backend.assessment.expiry import expire_overdue_exams
 from app.backend.auth.accounts import AuthDatabase, use_auth_schema
 from app.safety.vision.schemas import BoardState
 
@@ -38,6 +39,7 @@ def classify_state(session: dict, now: datetime) -> BoardState:
 def update_board_states(db: AuthDatabase) -> int:
     with db.transaction():
         use_auth_schema(db)
+        expire_overdue_exams(db)  # 시간이 끝난 시험은 상태판에서 뺀다
         sessions = db.execute(
             """
             SELECT v.exam_session_id, v.opened_at, v.board_state, v.client_state,
