@@ -39,6 +39,9 @@ from app.backend import seed_demo
 from app.backend.admin import content_storage, content_worker, router as admin_router, system_status
 from app.backend.auth import accounts, bootstrap_admin
 from app.backend.auth.security import JWT_ALGORITHM, issue_access_token, password_hash
+from app.ai.appeal import mcp_client
+from app.ai.appeal.graph import AppealRuntime
+from app.ai.tutor.ports import AuxReply
 from app.backend.hitl import review_worker
 from app.main import app
 from app.safety.harness.hooks import PolicyDecision
@@ -1205,7 +1208,7 @@ def test_learning_history_mcp_http_enforces_request_scope_and_exam(completed_qui
                         tools = await session.list_tools()
                         assert {tool.name for tool in tools.tools} == {
                             "learning_history_get_completed_units", "learning_history_get_recent_attempts",
-                            "question_bank_get_questions", "grade_get_appeal_attempt",
+                            "question_bank_get_questions", "grade_get_appeal_attempt", "grade_apply_appeal_correction",
                         }
                         completed = await session.call_tool("learning_history_get_completed_units", {"course_id": "saa"})
                         assert not completed.is_error
@@ -1753,9 +1756,9 @@ def queued_appeal(appealable_answers):
     return client, db, headers, response.json()
 
 
-def run_appeal_job():
+def run_appeal_job(runtime=None):
     with psycopg.connect(autocommit=True, row_factory=dict_row, connect_timeout=5) as db:
-        return review_worker.process_next_hitl_job(db)
+        return review_worker.process_next_hitl_job(db, runtime)
 
 
 def test_appeal_review_moves_to_instructor_and_preserves_final_grade(queued_appeal):
@@ -1802,20 +1805,19 @@ def test_appeal_review_marks_mismatched_data_for_manual_check(queued_appeal):
     ).fetchone() == ("appealed", 2.5)
 
 
-def test_appeal_review_retries_after_interrupted_transaction(queued_appeal, monkeypatch):
+def test_appeal_review_retries_after_a_failed_tool_call(queued_appeal, monkeypatch):
     client, db, headers, appeal = queued_appeal
-    original = review_worker.review_appeal
 
-    def fail_after_review(*args):
-        original(*args)
-        raise RuntimeError("Interrupted after saving the review")
+    def unreachable(*args):
+        raise RuntimeError("MCP server unreachable")
 
-    with monkeypatch.context() as patch:
-        patch.setattr(review_worker, "review_appeal", fail_after_review)
-        with pytest.raises(RuntimeError, match="Interrupted"):
-            run_appeal_job()
+    assert run_appeal_job(AppealRuntime(call_tool=unreachable)) is True
     assert client.get("/api/v1/appeals", headers=headers).json() == [appeal]
-    assert db.execute("SELECT status, attempts FROM workflow_jobs").fetchone() == ("queued", 0)
+    assert db.execute(
+        "SELECT status, attempts, last_error, next_retry_at > now() FROM workflow_jobs",
+    ).fetchone() == ("retryable_failed", 1, "RuntimeError", True)
+    assert run_appeal_job() is False  # 다시 시도할 시각 전에는 집지 않는다
+    db.execute("UPDATE workflow_jobs SET next_retry_at = now()")
 
     monkeypatch.setattr(sys, "argv", ["review_worker", "--once"])
     review_worker.main()
@@ -2000,27 +2002,135 @@ def test_resume_appeal_flags_invalid_jobs_and_maintains_the_score(instructor_app
     assert db.execute("SELECT action FROM audit_logs").fetchall() == [("hitl.appeal.maintain",)]
 
 
-def test_resume_appeal_can_retry_after_a_rolled_back_score_update(instructor_appeals, monkeypatch):
+def test_resume_appeal_applies_once_when_the_worker_dies_after_the_tool_call(instructor_appeals, monkeypatch):
     client, db, headers, appeal = instructor_appeals
     register_appeal_decision(client, appeal, "correct", 5)
-    original = review_worker.resume_appeal
 
-    def interrupted(*args):
-        original(*args)
-        raise RuntimeError("Interrupted after applying the decision")
+    def die_after_tool(user_id, name, arguments):
+        mcp_client.call_tool(user_id, name, arguments)
+        raise KeyboardInterrupt  # 작업 상태를 남기지 못하고 죽는다
 
-    with monkeypatch.context() as patch:
-        patch.setattr(review_worker, "resume_appeal", interrupted)
-        with pytest.raises(RuntimeError, match="Interrupted"):
-            run_appeal_job()
-    pending, = client.get("/api/v1/appeals", headers=headers).json()
-    assert (pending["status"], pending["finalScore"], pending["job"]["status"]) == ("pending_instructor", 2.5, "queued")
-    assert db.execute("SELECT count(*) FROM audit_logs").fetchone() == (0,)
+    with pytest.raises(KeyboardInterrupt):
+        run_appeal_job(AppealRuntime(call_tool=die_after_tool))
+    assert db.execute("SELECT status FROM workflow_jobs WHERE job_type = 'resume_appeal'").fetchone() == ("queued",)
 
     monkeypatch.setattr(sys, "argv", ["review_worker", "--once"])
     review_worker.main()
     resolved, = client.get("/api/v1/appeals", headers=headers).json()
     assert (resolved["status"], resolved["finalScore"], resolved["job"]["status"]) == ("corrected", 5, "succeeded")
+    assert db.execute("SELECT count(*) FROM audit_logs").fetchone() == (2,)
+
+
+def seed_grader_model(db):
+    db.execute("""
+        INSERT INTO model_configs VALUES (1, 20000, 30);
+        INSERT INTO llm_models VALUES ('fake-grader', 'test', 1, 2);
+        INSERT INTO feature_models VALUES (1, 'grader', 'fake-grader');
+    """)
+
+
+class FakeGrader:
+    def __init__(self, reply):
+        self.reply, self.prompts = reply, []
+
+    def complete(self, *, prompt, max_output_tokens):
+        self.prompts.append(prompt)
+        return AuxReply(self.reply, 100, 20, "fake-grader")
+
+
+GRADER_REPLY = json.dumps({"items": [
+    {"rubricId": "r1", "earned": 2.5, "sentence": 1, "material": None, "rationale": "이중화를 설명했습니다."},
+    {"rubricId": "r2", "earned": 2.0, "sentence": 1, "material": 99, "rationale": "장애 대응 원리를 설명했습니다."},
+]}, ensure_ascii=False)
+
+
+def recording_runtime(model):
+    calls = []
+
+    def call_tool(user_id, name, arguments):
+        calls.append((user_id, name))
+        return mcp_client.call_tool(user_id, name, arguments)
+
+    return AppealRuntime(model_for=lambda model_id: model, call_tool=call_tool), calls
+
+
+@pytest.mark.parametrize("action", ["correct", "maintain"])
+def test_appeal_graph_interrupts_and_calls_the_correction_tool_only_on_approval(instructor_appeals, action):
+    client, db, headers, appeal = instructor_appeals
+    seed_grader_model(db)
+    model = FakeGrader(GRADER_REPLY)
+    runtime, calls = recording_runtime(model)
+
+    assert run_appeal_job(runtime) is True
+    reviewed, = client.get("/api/v1/appeals", headers=headers).json()
+    assert (reviewed["status"], reviewed["finalScore"]) == ("pending_instructor", 2.5)
+    assert reviewed["aiReview"]["suggestedScore"] == 4.5
+    second = reviewed["aiReview"]["items"][1]
+    assert (second["suggestedEarned"], second["matchedSentence"], second["source"]) == (
+        2.0, "Use two nodes.", "수강생 답안",
+    )
+    assert "Private accepted answer" not in model.prompts[0] and "Private failover rule" not in model.prompts[0]
+    assert calls == [("teacher", "grade_get_appeal_attempt")]
+    assert db.execute(
+        "SELECT count(*) FROM checkpoints WHERE thread_id = %s", (appeal["threadId"],),
+    ).fetchone()[0] > 0
+    assert db.execute("SELECT user_id, feature, input_tokens FROM llm_usage").fetchall() == [(None, "grader", 100)]
+
+    body = {"action": action, "reason": "Decided."}
+    if action == "correct":
+        body["finalScore"] = 4
+    decided = client.post(
+        f"/api/v1/hitl/appeals/{appeal['id']}/decision",
+        headers={**bearer(issue_access_token("teacher")), "Idempotency-Key": "graph"}, json=body,
+    )
+    assert decided.status_code == 202, decided.text
+
+    # 다른 워커(새 런타임, 새 연결)가 체크포인트에서 이어 간다
+    calls.clear()
+    assert run_appeal_job(runtime) is True
+    db.execute("UPDATE workflow_jobs SET status = 'queued' WHERE job_type = 'resume_appeal'")
+    assert run_appeal_job(runtime) is True
+    assert calls == ([("teacher", "grade_apply_appeal_correction")] if action == "correct" else [])
+    assert len(model.prompts) == 1
+    resolved, = client.get("/api/v1/appeals", headers=headers).json()
+    assert (resolved["status"], resolved["finalScore"]) == (
+        ("corrected", 4.0) if action == "correct" else ("maintained", 2.5)
+    )
+
+
+@pytest.mark.parametrize("user_id", ["admin", "learner", "other-teacher", "teacher"])
+def test_correction_tool_refuses_without_the_callers_own_approval(instructor_appeals, user_id):
+    client, db, headers, appeal = instructor_appeals
+    assert run_appeal_job() is True  # 강사 결정 전
+    with pytest.raises(mcp_client.McpToolError, match="FORBIDDEN_ROLE|NOT_APPROVED"):
+        mcp_client.call_tool(user_id, "grade_apply_appeal_correction", {"appeal_id": appeal["id"]})
+    assert db.execute("SELECT status FROM appeals").fetchone() == ("pending_instructor",)
+
+
+def test_appeal_falls_back_to_rules_after_the_model_keeps_failing(instructor_appeals):
+    client, db, headers, appeal = instructor_appeals
+    seed_grader_model(db)
+    runtime, _ = recording_runtime(FakeGrader("not json"))
+
+    for attempt in (1, 2):
+        assert run_appeal_job(runtime) is True
+        assert db.execute("SELECT status, attempts, last_error FROM workflow_jobs").fetchone() == (
+            "retryable_failed", attempt, "reevaluation_failed",
+        )
+        db.execute("UPDATE workflow_jobs SET next_retry_at = now()")
+    assert run_appeal_job(runtime) is True
+    reviewed, = client.get("/api/v1/appeals", headers=headers).json()
+    assert reviewed["status"] == "pending_instructor" and reviewed["aiReview"]["suggestedScore"] == 2.5
+    assert reviewed["aiReview"]["items"][0]["rationale"].startswith("AI 재평가를 사용할 수 없어")
+
+
+def test_resume_works_for_an_appeal_reviewed_before_the_graph(instructor_appeals):
+    client, db, headers, appeal = instructor_appeals
+    register_appeal_decision(client, appeal, "correct", 3)
+    db.execute("DELETE FROM checkpoint_writes; DELETE FROM checkpoint_blobs; DELETE FROM checkpoints")
+    assert run_appeal_job() is True
+    resolved, = client.get("/api/v1/appeals", headers=headers).json()
+    assert (resolved["status"], resolved["finalScore"]) == ("corrected", 3)
 
 
 def test_admin_updates_unit_metadata_and_preserves_learning_records(completion_units):

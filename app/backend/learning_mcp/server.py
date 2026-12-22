@@ -18,6 +18,7 @@ from starlette.routing import Route
 
 from app.backend.auth.accounts import use_auth_schema
 from app.backend.auth.security import read_access_token
+from app.backend.hitl.resume import ResumeDataError, resume_appeal
 from app.backend.learning.router import read_unit_summaries
 
 CourseId = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200, pattern=r"^[^\x00]+$")]
@@ -91,6 +92,12 @@ class AppealAttempt(BaseModel):
     maxScore: float
     finalScore: float
     gradedItems: list[GradedItem]
+
+
+class AppealCorrection(BaseModel):
+    appealId: str
+    status: str
+    finalScore: float
 
 
 def bearer_token(headers) -> str:
@@ -261,6 +268,45 @@ def create_server() -> MCPServer:
                 )
         except psycopg.Error:
             raise ToolError("DATA_UNAVAILABLE: 이의신청을 조회할 수 없습니다.") from None
+
+    @server.tool(name="grade_apply_appeal_correction")
+    def apply_appeal_correction(appeal_id: CourseId, ctx: Context) -> AppealCorrection:
+        """Apply the score the assigned instructor already recorded when approving an appeal. Runs once per appeal."""
+        try:
+            with psycopg.connect(row_factory=dict_row, connect_timeout=5) as db:
+                user_id, role = identity(db, ctx)
+                if role != "instructor":
+                    raise ToolError("FORBIDDEN_ROLE: 강사만 사용할 수 있습니다.")
+                # 점수는 인자로 받지 않는다. 강사가 승인 API로 기록한 결정만 반영한다
+                job = db.execute(
+                    """
+                    SELECT j.job_type, j.subject_id, j.thread_id, j.payload, j.request_id
+                    FROM workflow_jobs j JOIN appeals p ON p.appeal_id = j.subject_id
+                    JOIN quiz_attempts a ON a.attempt_id = p.attempt_id
+                    JOIN questions q ON q.question_id = a.question_id
+                    JOIN units u ON u.unit_id = q.unit_id
+                    JOIN course_memberships m ON m.course_id = u.course_id AND m.user_id = %s
+                    WHERE j.job_type = 'resume_appeal' AND j.subject_id = %s AND p.decided_by = %s
+                        AND j.payload->>'action' = 'correct'
+                    """,
+                    (user_id, appeal_id, user_id),
+                ).fetchone()
+                if job is None:
+                    raise ToolError("NOT_APPROVED: 본인이 정정을 승인한 담당 과목의 신청이 아닙니다.")
+                try:
+                    resume_appeal(db, job)
+                except ResumeDataError as exc:
+                    raise ToolError(f"INVALID_DECISION: {exc}") from None
+                row = db.execute(
+                    """
+                    SELECT p.status, a.final_score FROM appeals p
+                    JOIN quiz_attempts a ON a.attempt_id = p.attempt_id WHERE p.appeal_id = %s
+                    """,
+                    (appeal_id,),
+                ).fetchone()
+                return AppealCorrection(appealId=appeal_id, status=row["status"], finalScore=row["final_score"])
+        except psycopg.Error:
+            raise ToolError("DATA_UNAVAILABLE: 점수를 정정할 수 없습니다.") from None
 
     return server
 
