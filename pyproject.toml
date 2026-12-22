@@ -11,6 +11,7 @@ dependencies = [
     "litellm>=1.114.2",
     "mcp>=2.4.0",
     "numpy>=2.4.6",
+    "prometheus-client>=0.21,<1",
     "psycopg[binary]>=3.2,<4",
     "pwdlib[argon2]>=0.3,<1",
     "pyjwt>=2.10.1,<3",

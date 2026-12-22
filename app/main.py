@@ -1,5 +1,6 @@
 import psycopg
 from fastapi import FastAPI, Response
+from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 
 from app.ai.router import router as ai_router
 from app.backend.router import router as backend_router
@@ -30,3 +31,9 @@ def readiness(response: Response):
         response.status_code = 503
         return {"status": "unavailable"}
     return {"status": "ok"}
+
+
+# Prometheus 수집용. ALB는 /api와 / 만 api·web으로 보내므로 외부에는 열리지 않는다.
+@app.get("/metrics", include_in_schema=False)
+def metrics():
+    return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
