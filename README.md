@@ -5,6 +5,39 @@ Python 3.11 이상, uv, Docker Compose가 필요합니다.
 
 ## API 명세와 담당 패키지
 
+### 학습 이력 MCP 서버 (BACK-02)
+
+`python -m app.backend.learning_mcp.server`는 8080번 포트에서 Streamable HTTP MCP 서버를
+실행한다. 엔드포인트는 `POST /mcp`이며 호출 주체는 모든 MCP 요청의
+`Authorization: Bearer <수강생 액세스 토큰>` 헤더로 인증한다. 매 도구 호출마다 토큰
+유효기간·활성 계정·수강생 역할·해당 과목 수강 여부를 다시 검사한다. 여러 수강생이 같은
+서버를 사용하며 사용자 ID는 토큰에서 결정한다. 토큰은 도구 인자나 로그에 넣지 않는다.
+
+| MCP 도구 | 입력 | 반환 |
+| --- | --- | --- |
+| `learning_history_get_completed_units` | `course_id` | `{courseId, units: [{unitId, title, sortOrder}]}` |
+| `learning_history_get_recent_attempts` | `course_id`, `limit` (기본 10, 1~50) | `{courseId, attempts: [{attemptId, unitId, unitTitle, submittedAt, totalScore, maxScore, finalScore, gradedItems: [{rubricId, criterion, points, earned}]}]}` |
+
+완료 기준은 학습 API와 동일하다. 최근 기록은 요청자의 해당 과목에서 제출 완료된 서술형
+답안만 최신순으로 반환한다. 답안 원문과 채점 근거·정답은 제외하고, 모의시험 진행 중에는
+최근 답안 도구를 차단한다. `user_id`는 도구 인자가 아니며, 추가 인자는 MCP SDK가
+무시해도 인증된 사용자 범위에 영향을 주지 않는다.
+
+누락·만료·잘못된 토큰은 HTTP 401을 반환한다. 도구 실행 중 인증·권한·시험 오류는
+MCP의 `is_error`로 반환하며 메시지 앞에 `INVALID_TOKEN`, `FORBIDDEN_ROLE`,
+`FORBIDDEN_COURSE`, `EXAM_IN_PROGRESS`, `DATA_UNAVAILABLE`을 붙인다.
+잘못된 도구 인자는 MCP SDK의 입력 검증 오류로 반환한다.
+도구 호출 결과는 사용자에게 직접 공개하지 말고 AI 그래프의 하네스 검사와 사용량 제한을 거쳐야 한다.
+LangGraph에서의 도구 호출과 사용자 토큰 전달은 후속 작업이다.
+
+MCP 전용 이미지는 `docker build -f Dockerfile.mcp -t lms-mcp:local .`로 빌드한다.
+서버는 DB 접속 설정과 API의 `JWT_SECRET_KEY`를 같은 비밀값에서 주입받는다.
+`/healthz`와 `/readyz`는 인증 없이 헬스체크에 사용한다. `LMS_MCP_ALLOWED_HOSTS`로
+허용할 Host 목록을 쉼표로 지정하며 기본값은 localhost와 `mcp.lms` 서비스 DNS다.
+Origin이 있는 브라우저 요청은 거부한다. EKS에서는 MCP를 내부 Service로 연결하고
+토큰과 DB 자격증명은 Secrets Manager 등으로 관리한다. ECR push, Helm 이미지 태그 갱신,
+클라이언트 연결과 AWS 환경 검증은 아직 진행하지 않았다.
+
 [API 명세 초안 V2](docs/api-v2.md)는 목표 규격입니다. 현재 JWT 로그인, 내 계정 조회, 수강 과목·단원 목록과 상세 조회, 강의 예제와 상태 확인을 사용할 수 있습니다.
 실제 경로와 응답은 실행 중인 서버의 [Swagger UI](http://127.0.0.1:8000/docs)에서 확인하세요.
 강의 예제는 정수 강의 ID를 사용하며 인증 없이 실행합니다.

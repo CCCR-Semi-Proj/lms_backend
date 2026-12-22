@@ -36,6 +36,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: docker build -t lms-api:ci .
+      - run: docker build -f Dockerfile.mcp -t lms-mcp:ci .
       - name: embedder 이미지(핸들러가 있을 때만)
         run: |
           if [ -f app/ai/rag/lambda_handler.py ]; then

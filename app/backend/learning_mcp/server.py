@@ -1,0 +1,204 @@
+"""Streamable HTTP MCP server for authenticated learners."""
+
+import os
+from typing import Annotated
+
+import psycopg
+import uvicorn
+from jwt import InvalidTokenError
+from mcp.server.mcpserver import Context, MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
+from mcp.server.transport_security import TransportSecuritySettings
+from psycopg.rows import dict_row
+from pydantic import BaseModel, Field, StringConstraints
+from starlette.requests import Request
+from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.responses import JSONResponse
+from starlette.routing import Route
+
+from app.backend.auth.accounts import use_auth_schema
+from app.backend.auth.security import read_access_token
+from app.backend.learning.router import read_unit_summaries
+
+CourseId = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200, pattern=r"^[^\x00]+$")]
+
+
+class CompletedUnit(BaseModel):
+    unitId: str
+    title: str
+    sortOrder: int
+
+
+class CompletedUnits(BaseModel):
+    courseId: str
+    units: list[CompletedUnit]
+
+
+class GradedItem(BaseModel):
+    rubricId: str
+    criterion: str
+    points: float
+    earned: float
+
+
+class Attempt(BaseModel):
+    attemptId: str
+    unitId: str
+    unitTitle: str
+    submittedAt: str
+    totalScore: float
+    maxScore: float
+    finalScore: float
+    gradedItems: list[GradedItem]
+
+
+class RecentAttempts(BaseModel):
+    courseId: str
+    attempts: list[Attempt]
+
+
+def bearer_token(headers) -> str:
+    values = headers.getlist("authorization")
+    if len(values) != 1:
+        raise InvalidTokenError("Missing or ambiguous bearer token")
+    scheme, separator, token = values[0].partition(" ")
+    if not separator or scheme.lower() != "bearer" or not token or token.strip() != token:
+        raise InvalidTokenError("Invalid bearer token")
+    return token
+
+
+def create_server() -> MCPServer:
+    server = MCPServer("lms-learning-history")
+
+    def authorize(db: psycopg.Connection, course_id: str, ctx: Context, *, check_exam: bool = False) -> str:
+        try:
+            if ctx.headers is None:
+                raise InvalidTokenError("HTTP authorization required")
+            user_id = read_access_token(bearer_token(ctx.headers))
+        except InvalidTokenError:
+            raise ToolError("INVALID_TOKEN: 인증이 필요합니다.") from None
+        use_auth_schema(db)
+        # Serialize with exam start and account changes during the read.
+        user = db.execute(
+            "SELECT active, role FROM users WHERE user_id = %s FOR NO KEY UPDATE", (user_id,),
+        ).fetchone()
+        if user is None or not user["active"]:
+            raise ToolError("INVALID_TOKEN: 인증이 필요합니다.")
+        if user["role"] != "learner":
+            raise ToolError("FORBIDDEN_ROLE: 수강생만 사용할 수 있습니다.")
+        membership = db.execute(
+            "SELECT 1 FROM course_memberships WHERE user_id = %s AND course_id = %s FOR KEY SHARE",
+            (user_id, course_id),
+        ).fetchone()
+        if membership is None:
+            raise ToolError("FORBIDDEN_COURSE: 수강 중인 과목만 조회할 수 있습니다.")
+        if check_exam and db.execute(
+            "SELECT 1 FROM exam_sessions WHERE user_id = %s AND status = 'in_progress'", (user_id,),
+        ).fetchone():
+            raise ToolError("EXAM_IN_PROGRESS: 시험 중에는 답안 기록을 조회할 수 없습니다.")
+        return user_id
+
+    @server.tool(name="learning_history_get_completed_units")
+    def completed_units(course_id: CourseId, ctx: Context) -> CompletedUnits:
+        """List the authenticated learner's completed units for an enrolled course."""
+        try:
+            with psycopg.connect(row_factory=dict_row, connect_timeout=5) as db:
+                user_id = authorize(db, course_id, ctx)
+                rows = read_unit_summaries(db, user_id, course_id)
+                return CompletedUnits(courseId=course_id, units=[
+                    CompletedUnit(unitId=row["id"], title=row["title"], sortOrder=row["sortOrder"])
+                    for row in rows if row["id"] is not None and row["completed"]
+                ])
+        except psycopg.Error:
+            raise ToolError("DATA_UNAVAILABLE: 학습 이력을 조회할 수 없습니다.") from None
+
+    @server.tool(name="learning_history_get_recent_attempts")
+    def recent_attempts(
+        course_id: CourseId, ctx: Context, limit: Annotated[int, Field(strict=True, ge=1, le=50)] = 10,
+    ) -> RecentAttempts:
+        """List the learner's recent submitted essay grading items, excluding answer text."""
+        try:
+            with psycopg.connect(row_factory=dict_row, connect_timeout=5) as db:
+                user_id = authorize(db, course_id, ctx, check_exam=True)
+                rows = db.execute(
+                    """
+                    SELECT a.attempt_id, u.unit_id, u.title, a.submitted_at,
+                        a.total_score, a.max_score, a.final_score, a.graded_items
+                    FROM quiz_attempts a
+                    JOIN unit_quiz_sessions s ON s.session_id = a.session_id AND s.user_id = a.user_id
+                    JOIN units u ON u.unit_id = s.unit_id
+                    JOIN questions q ON q.question_id = a.question_id AND q.unit_id = s.unit_id
+                    WHERE a.user_id = %s AND u.course_id = %s AND s.submitted_at IS NOT NULL
+                        AND q.question_type = 'essay' AND a.graded_items IS NOT NULL
+                    ORDER BY a.submitted_at DESC, a.attempt_id DESC LIMIT %s
+                    """,
+                    (user_id, course_id, limit),
+                ).fetchall()
+                return RecentAttempts(courseId=course_id, attempts=[
+                    Attempt(
+                        attemptId=row["attempt_id"], unitId=row["unit_id"], unitTitle=row["title"],
+                        submittedAt=row["submitted_at"].isoformat(), totalScore=row["total_score"],
+                        maxScore=row["max_score"], finalScore=row["final_score"],
+                        gradedItems=[GradedItem.model_validate(item) for item in row["graded_items"]],
+                    )
+                    for row in rows
+                ])
+        except psycopg.Error:
+            raise ToolError("DATA_UNAVAILABLE: 채점 결과를 조회할 수 없습니다.") from None
+
+    return server
+
+
+def create_app():
+    server = create_server()
+    hosts = os.environ.get(
+        "LMS_MCP_ALLOWED_HOSTS",
+        "127.0.0.1:*,localhost:*,mcp,mcp:*,mcp.lms,mcp.lms:*,mcp.lms.svc,mcp.lms.svc:*,mcp.lms.svc.cluster.local,mcp.lms.svc.cluster.local:*",
+    )
+    allowed_hosts = [host.strip() for host in hosts.split(",") if host.strip()]
+    if not allowed_hosts:
+        raise ValueError("LMS_MCP_ALLOWED_HOSTS must contain at least one host")
+    app = server.streamable_http_app(
+        stateless_http=True, json_response=True,
+        transport_security=TransportSecuritySettings(
+            allowed_hosts=allowed_hosts, allowed_origins=[],
+        ),
+    )
+
+    async def health(request: Request):
+        return JSONResponse({"status": "ok"})
+
+    async def ready(request: Request):
+        try:
+            with psycopg.connect(connect_timeout=2, options="-c statement_timeout=2000", autocommit=True) as db:
+                db.execute("SELECT 1")
+        except psycopg.Error:
+            return JSONResponse({"status": "unavailable"}, status_code=503)
+        return JSONResponse({"status": "ok"})
+
+    app.routes.extend([Route("/healthz", health), Route("/readyz", ready)])
+
+    async def authenticate(request: Request, call_next):
+        if request.url.path in ("/healthz", "/readyz"):
+            return await call_next(request)
+        try:
+            read_access_token(bearer_token(request.headers))
+        except InvalidTokenError:
+            return JSONResponse(
+                {"error": "INVALID_TOKEN"}, status_code=401, headers={"WWW-Authenticate": "Bearer"},
+            )
+        return await call_next(request)
+
+    app.add_middleware(BaseHTTPMiddleware, dispatch=authenticate)
+    return app
+
+
+app = create_app()
+
+
+def main() -> None:
+    uvicorn.run(app, host="0.0.0.0", port=8080)
+
+
+if __name__ == "__main__":
+    main()
