@@ -158,13 +158,26 @@ uv run --locked python -m app.backend.seed_demo
 
 ## 이의신청 재평가 작업자
 
-API와 동일한 PostgreSQL 연결 설정으로 별도 프로세스를 실행합니다.
+API와 동일한 PostgreSQL 연결 설정, `JWT_SECRET_KEY`, `OPENAI_API_KEY`로 별도 프로세스를 실행합니다. 먼저 `alembic upgrade head`로 체크포인터 테이블(0008)을 만듭니다.
 
 ```powershell
 uv run --locked python -m app.backend.hitl.review_worker
 ```
 
-`--once`를 붙이면 처리 가능한 대기 작업을 모두 처리한 뒤 종료합니다. 작업자는 서술형 루브릭의 선택적 `lenient` 키워드로 재평가 의견을 만든 뒤 신청을 강사 검토 상태로 바꿉니다. 강사가 결정을 접수하면 같은 작업자가 최종 점수와 신청 상태를 반영합니다.
+`--once`를 붙이면 처리 가능한 대기 작업을 모두 처리한 뒤 종료합니다. 이의신청은 LangGraph 그래프(`app/ai/appeal/graph.py`)로 처리합니다.
+
+```
+load_appeal → retrieve_material → reevaluate → await_instructor(interrupt)
+                                                  ├ 정정 승인 → apply_correction (MCP grade_apply_appeal_correction)
+                                                  └ 점수 유지 → keep_score (도구 호출 없음)
+```
+
+- 답안과 채점 내역은 MCP 도구 `grade_get_appeal_attempt`로 읽고, 단원 학습 자료를 검색해 채점 기준별 점수·근거 문장·출처를 제안합니다. 모델은 관리자가 `grader` 기능에 고른 모델입니다. 고르지 않았거나 호출이 3번 실패하면 루브릭의 `lenient` 키워드 규칙으로 제안합니다.
+- 상태는 `appeals.thread_id`를 키로 PostgreSQL 체크포인터에 남습니다. 다른 파드가 이어 처리합니다.
+- 정정 도구는 점수를 인자로 받지 않고, 강사가 승인 API로 기록한 결정만 그 강사의 토큰으로 반영합니다.
+- `LMS_MCP_URL`(예: `http://mcp:8080/mcp`)이 있으면 배포된 MCP 서버에 접속하고, 없으면 같은 서버를 작업자 프로세스 안에서 띄워 부릅니다. 토큰 서명 키는 서버와 같아야 합니다.
+
+차단 신고 결정은 아직 그래프 없이 작업자가 DB에 반영합니다.
 
 ## 모의시험 자리 확인 작업자
 
