@@ -66,6 +66,16 @@ class AdminUser(User):
     lastLoginAt: datetime | None = None
 
 
+class CreateUser(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200, pattern=r"^[^\x00]+$")]
+    email: Annotated[str, StringConstraints(strip_whitespace=True, min_length=3, max_length=254, pattern=r"^[^\s@\x00]+@[^\s@\x00]+\.[^\s@\x00]+$")]
+    password: Annotated[str, StringConstraints(min_length=1, max_length=1024, pattern=r"^[^\x00]+$")]
+    role: Literal["learner", "instructor"]
+    courseIds: list[RequiredText] = Field(default_factory=list)
+
+
 @with_config(ConfigDict(extra="forbid"))
 class UpdateUser(TypedDict, total=False):
     role: UserRole

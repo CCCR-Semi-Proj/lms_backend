@@ -151,6 +151,7 @@ ID는 문자열이며 프론트는 형식을 해석하지 않는다.
 | POST | `/hitl/appeals/{id}/decision` 🔑 | 강사 | 이의신청 결정 (202) | APPEALS, WORKFLOW_JOBS |
 | POST | `/hitl/block-reports/{id}/decision` 🔑 | 강사 | 신고 결정 (202) | BLOCK_REPORTS, WORKFLOW_JOBS |
 | GET | `/admin/users` | 관리자 | 계정 목록 | USERS, COURSE_MEMBERSHIPS |
+| POST | `/admin/users` | 관리자 | 수강생·강사 계정 생성 | USERS, COURSE_MEMBERSHIPS, AUDIT_LOGS |
 | PATCH | `/admin/users/{id}` | 관리자 | 역할·활성·과목 변경 | USERS, COURSE_MEMBERSHIPS |
 | GET | `/admin/permissions` | 관리자 | 역할별 API·MCP 권한표 | (코드) |
 | GET | `/admin/units` | 관리자 | 단원 목록 | UNITS, DOCUMENTS |
@@ -796,6 +797,7 @@ AI가 유지를 제안해도 강사는 `correct`와 임의 점수를 보낼 수 
 | API | 용도 | 요청 | 응답 |
 | --- | --- | --- | --- |
 | GET `/admin/users` | 전체 계정 목록과 역할·수강·담당 과목·활성 상태. | — | `AdminUser[]` `{ id, name, email, role, courseIds, active, lastLoginAt? }` |
+| POST `/admin/users` | 수강생·강사를 생성하고 과목을 배정한다. 비밀번호는 해시로 저장하고 응답·감사 로그에서 제외한다. | `{ name, email, password, role, courseIds? }`. 역할은 `learner` 또는 `instructor` | 201 `AdminUser`. 이메일 중복은 409 `EMAIL_ALREADY_EXISTS`, 없는 과목은 400 `INVALID_COURSE` |
 | PATCH `/admin/users/{id}` | 계정의 역할, 활성 여부, 수강·담당 과목을 바꾼다. | `{ role?, active?, courseIds? }` | `AdminUser`. `courseIds`를 주면 COURSE_MEMBERSHIPS를 그 목록으로 바꾼다. 감사 `user.update` |
 | GET `/admin/permissions` | 역할별로 쓸 수 있는 API·MCP 도구 표(화면 표시용). | — | `{ role, apis[], mcpTools[] }[]` |
 
