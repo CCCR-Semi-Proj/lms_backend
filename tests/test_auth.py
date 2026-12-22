@@ -1149,6 +1149,9 @@ def test_learning_history_mcp_http_enforces_request_scope_and_exam(completed_qui
     _, db, _, _ = completed_quiz_unit
     db.execute("""
         INSERT INTO course_memberships VALUES ('other', 'saa');
+        INSERT INTO users (user_id, email, name, role, password_hash)
+        SELECT 'teacher', 'teacher@lms.test', 'Teacher', 'instructor', password_hash FROM users WHERE user_id = 'learner';
+        INSERT INTO course_memberships VALUES ('teacher', 'saa');
         INSERT INTO unit_quiz_sessions VALUES
             ('submitted-essay', 'learner', 'unit-1', 1, now(), now()),
             ('other-essay', 'other', 'unit-1', 1, now(), now());
@@ -1161,6 +1164,8 @@ def test_learning_history_mcp_http_enforces_request_scope_and_exam(completed_qui
              '[{"rubricId":"rp","criterion":"Explain redundancy","points":5,"earned":2,"rationale":"private rationale"}]'),
             ('theirs', 'other-essay', 'essay', 'other', 'other private answer', 0, 5, 0, 'graded', now(),
              '[{"rubricId":"rp","criterion":"Explain redundancy","points":5,"earned":0}]');
+        INSERT INTO appeals (appeal_id, attempt_id, thread_id, reason, status, created_at)
+        VALUES ('appeal-mine', 'mine', 'thread-mine', 'Please review', 'ai_reviewing', now());
     """)
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -1200,6 +1205,7 @@ def test_learning_history_mcp_http_enforces_request_scope_and_exam(completed_qui
                         tools = await session.list_tools()
                         assert {tool.name for tool in tools.tools} == {
                             "learning_history_get_completed_units", "learning_history_get_recent_attempts",
+                            "question_bank_get_questions", "grade_get_appeal_attempt",
                         }
                         completed = await session.call_tool("learning_history_get_completed_units", {"course_id": "saa"})
                         assert not completed.is_error
@@ -1213,6 +1219,23 @@ def test_learning_history_mcp_http_enforces_request_scope_and_exam(completed_qui
                             {"rubricId": "rp", "criterion": "Explain redundancy", "points": 5, "earned": 2},
                         ]
                         assert "private" not in str(attempts.structured_content)
+                        questions = await session.call_tool(
+                            "question_bank_get_questions", {"course_id": "saa", "unit_id": "unit-1", "limit": 20},
+                        )
+                        assert not questions.is_error
+                        assert questions.structured_content["questions"]
+                        assert "Secret" not in str(questions.structured_content)
+                        not_completed = await session.call_tool(
+                            "question_bank_get_questions", {"course_id": "saa", "unit_id": "unit-2"},
+                        )
+                        assert not_completed.is_error and "UNIT_NOT_COMPLETED" in str(not_completed.content)
+                        not_enrolled = await session.call_tool(
+                            "question_bank_get_questions", {"course_id": "unknown", "unit_id": "unit-1"},
+                        )
+                        assert not_enrolled.is_error and "FORBIDDEN_COURSE" in str(not_enrolled.content)
+                        appeal = await session.call_tool("grade_get_appeal_attempt", {"appeal_id": "appeal-mine"})
+                        assert not appeal.is_error and appeal.structured_content["answer"] == "private answer"
+                        assert "Secret rubric input" not in str(appeal.structured_content)
                         denied = await session.call_tool("learning_history_get_recent_attempts", {"course_id": "unknown"})
                         assert denied.is_error and "FORBIDDEN_COURSE" in str(denied.content)
                         invalid = await session.call_tool("learning_history_get_recent_attempts", {"course_id": "saa", "limit": 51})
@@ -1226,6 +1249,17 @@ def test_learning_history_mcp_http_enforces_request_scope_and_exam(completed_qui
                         other = await session.call_tool("learning_history_get_recent_attempts", {"course_id": "saa"})
                         assert not other.is_error
                         assert [item["attemptId"] for item in other.structured_content["attempts"]] == ["theirs"]
+                        other_appeal = await session.call_tool("grade_get_appeal_attempt", {"appeal_id": "appeal-mine"})
+                        assert other_appeal.is_error and "NOT_FOUND" in str(other_appeal.content)
+                        http.headers["Authorization"] = f"Bearer {issue_access_token('teacher')}"
+                        instructor_appeal = await session.call_tool("grade_get_appeal_attempt", {"appeal_id": "appeal-mine"})
+                        assert not instructor_appeal.is_error
+                        db.execute("DELETE FROM course_memberships WHERE user_id = 'teacher' AND course_id = 'saa'")
+                        denied_teacher = await session.call_tool("grade_get_appeal_attempt", {"appeal_id": "appeal-mine"})
+                        assert denied_teacher.is_error and "NOT_FOUND" in str(denied_teacher.content)
+                        db.execute("UPDATE users SET role = 'admin' WHERE user_id = 'teacher'")
+                        admin_appeal = await session.call_tool("grade_get_appeal_attempt", {"appeal_id": "appeal-mine"})
+                        assert admin_appeal.is_error and "FORBIDDEN_ROLE" in str(admin_appeal.content)
                         http.headers["Authorization"] = f"Bearer {issue_access_token('learner')}"
                         db.execute("""
                             INSERT INTO exam_sessions
@@ -1234,6 +1268,12 @@ def test_learning_history_mcp_http_enforces_request_scope_and_exam(completed_qui
                         """)
                         during_exam = await session.call_tool("learning_history_get_recent_attempts", {"course_id": "saa"})
                         assert during_exam.is_error and "EXAM_IN_PROGRESS" in str(during_exam.content)
+                        exam_questions = await session.call_tool(
+                            "question_bank_get_questions", {"course_id": "saa", "unit_id": "unit-1"},
+                        )
+                        assert exam_questions.is_error and "EXAM_IN_PROGRESS" in str(exam_questions.content)
+                        exam_appeal = await session.call_tool("grade_get_appeal_attempt", {"appeal_id": "appeal-mine"})
+                        assert exam_appeal.is_error and "EXAM_IN_PROGRESS" in str(exam_appeal.content)
                         db.execute("UPDATE exam_sessions SET status = 'submitted' WHERE exam_session_id = 'exam-mcp'")
                         db.execute("UPDATE users SET role = 'instructor' WHERE user_id = 'learner'")
                         wrong_role = await session.call_tool("learning_history_get_completed_units", {"course_id": "saa"})
