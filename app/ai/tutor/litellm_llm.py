@@ -9,6 +9,7 @@ import logging
 from collections.abc import Callable, Sequence
 from typing import Any
 
+from app.ai.tutor.litellm_aux import unwrap_json
 from app.ai.tutor.ports import Chunk, LLMReply
 from app.tracing import record_tokens, span
 
@@ -53,7 +54,7 @@ def _parse(content: str | None) -> tuple[str, tuple[str, ...]]:
     형식이 틀려도 예외를 내지 않는다. 이미 쓴 토큰을 기록해야 하기 때문이다. 빈 답은 not_found가 된다.
     """
     try:
-        data = json.loads(content or "")
+        data = json.loads(unwrap_json(content or ""))
         answer, cited = data["answer"], data["cited_chunk_ids"]
         if not isinstance(answer, str) or not isinstance(cited, list):
             raise TypeError
