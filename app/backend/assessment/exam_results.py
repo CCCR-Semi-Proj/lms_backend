@@ -1,3 +1,4 @@
+from datetime import datetime
 from typing import Literal
 
 from fastapi import Request
@@ -39,6 +40,41 @@ class ExamResult(BaseModel):
     total: int
     items: list[ExamResultItem]
     releasedAnswers: list[ReleasedAnswer]
+
+
+class ExamSummary(BaseModel):
+    examSessionId: str
+    courseId: str
+    title: str
+    status: Literal["submitted", "expired"]
+    startedAt: datetime
+    endsAt: datetime
+    submittedAt: datetime | None = None
+    score: int
+    total: int
+
+
+def list_ended_exams(db: AuthDatabase, user_id: str, course_id: str | None = None) -> list[ExamSummary]:
+    """학습자의 끝난 시험을 최신순으로 돌려준다. 결과 API처럼 지금 수강 중인 과목의 시험만 포함한다."""
+    rows = db.execute(
+        """
+        SELECT e.exam_session_id AS "examSessionId", e.course_id AS "courseId", e.title, e.status,
+            e.started_at AS "startedAt", e.ends_at AS "endsAt", e.submitted_at AS "submittedAt",
+            count(i.exam_question_id) AS total,
+            count(a.exam_question_id) FILTER (WHERE a.chosen_choice = q.correct_choice) AS score
+        FROM exam_sessions e
+        JOIN course_memberships m ON m.user_id = e.user_id AND m.course_id = e.course_id
+        LEFT JOIN exam_session_questions i ON i.exam_session_id = e.exam_session_id
+        LEFT JOIN questions q ON q.question_id = i.question_id
+        LEFT JOIN exam_answers a
+            ON a.exam_session_id = i.exam_session_id AND a.exam_question_id = i.exam_question_id
+        WHERE e.user_id = %s AND e.status = ANY(%s::text[]) AND (%s::text IS NULL OR e.course_id = %s)
+        GROUP BY e.exam_session_id
+        ORDER BY e.started_at DESC, e.exam_session_id DESC
+        """,
+        (user_id, list(ENDED_STATUSES), course_id, course_id),
+    ).fetchall()
+    return [ExamSummary.model_validate(row) for row in rows]
 
 
 def require_owned_exam(

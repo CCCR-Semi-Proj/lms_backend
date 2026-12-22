@@ -2,13 +2,15 @@ from datetime import datetime
 from secrets import token_hex
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Path, Request
+from fastapi import APIRouter, Path, Query, Request
 from pydantic import BaseModel, StrictBool, StringConstraints
 
 from app.backend.assessment.exam_results import (
     ENDED_STATUSES,
     ExamResult,
+    ExamSummary,
     SubmitExam,
+    list_ended_exams,
     read_exam_result,
     require_owned_exam,
     save_exam_submission,
@@ -90,6 +92,17 @@ def find_current_exam(db: AuthDatabase, learner: User, request: Request) -> Exam
     if not row["enrolled"]:
         reject_unenrolled(db, learner, request, "course", row["courseId"])
     return ExamSession.model_validate(row)
+
+
+@router.get("", response_model=list[ExamSummary])
+def list_exams(
+    learner: Learner,
+    db: AuthDatabase,
+    course_id: Annotated[str | None, Query(alias="courseId", min_length=1)] = None,
+) -> list[ExamSummary]:
+    """끝난 모의시험 목록(최신순). 문항별 결과는 GET /exams/sessions/{examSessionId}/result로 본다."""
+    expire_overdue_exams(db, learner.id)  # 방금 시간이 끝난 시험도 목록에 나오게 한다
+    return list_ended_exams(db, learner.id, course_id)
 
 
 @router.get("/current", response_model=ExamSession | None)

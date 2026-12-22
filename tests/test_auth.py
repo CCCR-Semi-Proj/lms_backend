@@ -3389,6 +3389,38 @@ def test_tutor_leaves_exam_mode_once_the_exam_time_is_over(started_exam, tutor_p
     assert db.execute("SELECT mode FROM tutor_turns").fetchone() == ("study",)
 
 
+def test_exam_history_lists_only_my_ended_exams(started_exam):
+    client, db, headers, exam = started_exam
+    url = "/api/v1/exams/sessions"
+    assert client.get(url).status_code == 401
+    assert client.get(url, headers=headers).json() == []  # 진행 중 시험은 목록에 없다
+
+    first = exam["examSessionId"]
+    submitted = client.post(f"{url}/{first}/submit", headers=headers, json={"answers": {"eq-01": 0, "eq-02": 1}})
+    assert submitted.status_code == 200, submitted.text
+    second = client.post(url, headers=headers, json={"courseId": "saa", "camera": {"ready": True}}).json()["examSessionId"]
+    move_exam_past_end(db, second, SUBMIT_GRACE + timedelta(seconds=1))
+
+    response = client.get(url, headers=headers)
+    assert response.status_code == 200, response.text
+    history = response.json()
+    # 최신 시작순. 두 번째 시험은 시작 시각을 앞당겼으므로 첫 시험 뒤에 온다
+    assert [(item["examSessionId"], item["status"], item["score"], item["total"]) for item in history] == [
+        (first, "submitted", 1, 10), (second, "expired", 0, 10),
+    ]
+    assert history[0]["courseId"] == "saa" and history[0]["title"] == "AWS SAA 모의시험"
+    assert history[0]["submittedAt"] is not None and history[1]["submittedAt"] is None
+    for item in history:
+        result = client.get(f"{url}/{item['examSessionId']}/result", headers=headers).json()
+        assert (result["score"], result["total"], result["status"]) == (item["score"], item["total"], item["status"])
+
+    assert client.get(url, headers=headers, params={"courseId": "saa"}).json() == history
+    assert client.get(url, headers=headers, params={"courseId": "other-course"}).json() == []
+    assert client.get(url, headers=bearer(issue_access_token("other"))).json() == []
+    db.execute("DELETE FROM course_memberships WHERE user_id = 'learner' AND course_id = 'saa'")
+    assert client.get(url, headers=headers).json() == []
+
+
 def test_exam_result_only_includes_released_answers_for_its_exam_and_owner(started_exam):
     client, db, headers, exam = started_exam
     exam_id = exam["examSessionId"]
