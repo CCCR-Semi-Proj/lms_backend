@@ -78,7 +78,6 @@ class CreateUser(BaseModel):
 
 @with_config(ConfigDict(extra="forbid"))
 class UpdateUser(TypedDict, total=False):
-    role: UserRole
     active: StrictBool
     courseIds: list[RequiredText]
 

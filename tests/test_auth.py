@@ -2161,12 +2161,12 @@ def test_admin_user_management_validates_changes_and_updates_existing_access(man
     assert accounts[1]["courseIds"] == ["saa"]
     assert client.patch(f"{users_url}/missing", headers=admin, json={}).status_code == 404
 
-    for payload in ({"active": "false"}, {"role": "owner"}, {"email": "new@lms.test"}, {"courseIds": None}):
+    for payload in ({"active": "false"}, {"role": "owner"}, {"role": "admin"}, {"role": "instructor"}, {"email": "new@lms.test"}, {"courseIds": None}):
         response = client.patch(learner_url, headers=admin, json=payload)
         assert response.status_code == 400
         assert response.json()["code"] == "INVALID_USER"
     response = client.patch(learner_url, headers=admin, json={
-        "role": "instructor", "active": False, "courseIds": ["bbb", "missing"],
+        "active": False, "courseIds": ["bbb", "missing"],
     })
     assert response.status_code == 400
     assert response.json()["code"] == "INVALID_COURSE"
@@ -2179,19 +2179,19 @@ def test_admin_user_management_validates_changes_and_updates_existing_access(man
     assert client.get("/api/v1/courses", headers=learner).json() == [
         {"id": "bbb", "title": "Basics"}, {"id": "zzz", "title": "Advanced"},
     ]
-    disabled = client.patch(learner_url, headers=admin, json={"role": "instructor", "active": False})
+    disabled = client.patch(learner_url, headers=admin, json={"active": False})
     assert disabled.json()["courseIds"] == ["bbb", "zzz"]
     assert disabled.json()["active"] is False
     assert client.get(ME, headers=learner).status_code == 401
     active = client.patch(learner_url, headers=admin, json={"active": True, "courseIds": []})
-    assert active.json()["role"] == "instructor" and active.json()["courseIds"] == []
-    assert client.get(ME, headers=learner).json()["role"] == "instructor"
-    assert client.get("/api/v1/courses", headers=learner).status_code == 403
+    assert active.json()["role"] == "learner" and active.json()["courseIds"] == []
+    assert client.get(ME, headers=learner).json()["role"] == "learner"
+    assert client.get("/api/v1/courses", headers=learner).json() == []
     assert client.get(users_url, headers=learner).status_code == 403
 
     original = {"role": "learner", "active": True, "courseIds": ["saa"]}
     moved = {**original, "courseIds": ["bbb", "zzz"]}
-    inactive = {**moved, "role": "instructor", "active": False}
+    inactive = {**moved, "active": False}
     reactivated = {**inactive, "active": True, "courseIds": []}
     assert db.execute("""
         SELECT actor_user_id, action, target_type, target_id, request_id, before_data, after_data
@@ -2205,7 +2205,7 @@ def test_admin_user_management_validates_changes_and_updates_existing_access(man
 def test_admin_cannot_remove_own_admin_access(managed_users):
     client, db, admin, _ = managed_users
     url = "/api/v1/admin/users/admin"
-    for body in ({"role": "instructor"}, {"role": "learner"}, {"active": False}):
+    for body in ({"active": False},):
         response = client.patch(url, headers=admin, json={**body, "courseIds": ["bbb"]})
         assert response.status_code == 403
         assert response.json()["code"] == "SELF_ADMIN_LOCKOUT"
@@ -2215,46 +2215,24 @@ def test_admin_cannot_remove_own_admin_access(managed_users):
     assert db.execute("SELECT course_id FROM course_memberships WHERE user_id = 'admin'").fetchall() == []
     assert db.execute("SELECT action FROM audit_logs").fetchall() == []
 
-    response = client.patch(url, headers=admin, json={"role": "admin", "active": True, "courseIds": ["bbb"]})
+    response = client.patch(url, headers=admin, json={"active": True, "courseIds": ["bbb"]})
     assert response.status_code == 200
     assert response.json()["courseIds"] == ["bbb"]
 
 
-def test_concurrent_admin_demotions_leave_an_active_admin(managed_users, monkeypatch):
-    client, db, admin, learner = managed_users
-    db.execute("UPDATE users SET role = 'admin' WHERE user_id = 'learner'")
-    tokens = {"admin": admin, "learner": learner}
-    real_update = admin_router.update_user
-    ready = Barrier(2)
-
-    def synchronized_update(*args):
-        # Both requests must pass route authorization before either locks the accounts.
-        ready.wait(timeout=10)
-        return real_update(*args)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(admin_router, "update_user", synchronized_update)
-        with ThreadPoolExecutor(max_workers=2) as workers:
-            pending = {
-                actor: workers.submit(
-                    client.patch, f"/api/v1/admin/users/{target}", headers=tokens[actor], json={"role": "instructor"},
-                )
-                for actor, target in (("admin", "learner"), ("learner", "admin"))
-            }
-            responses = {actor: call.result() for actor, call in pending.items()}
-
-    assert sorted(response.status_code for response in responses.values()) == [200, 403]
-    remaining = next(actor for actor, response in responses.items() if response.status_code == 200)
-    demoted = next(actor for actor, response in responses.items() if response.status_code == 403)
-    assert responses[demoted].json()["code"] == "FORBIDDEN_ROLE"
-    assert db.execute("SELECT user_id FROM users WHERE active AND role = 'admin'").fetchall() == [(remaining,)]
-    assert db.execute("SELECT actor_user_id, target_id, action FROM audit_logs").fetchall() == [
-        (remaining, demoted, "user.update")
-    ]
-
-    restored = client.patch(f"/api/v1/admin/users/{demoted}", headers=tokens[remaining], json={"role": "admin"})
-    assert restored.status_code == 200
-    assert client.get("/api/v1/admin/users", headers=tokens[demoted]).status_code == 200
+@pytest.mark.parametrize("target", ["admin", "learner"])
+@pytest.mark.parametrize("role", ["admin", "instructor", "learner"])
+def test_admin_cannot_change_any_account_role(managed_users, target, role):
+    client, db, admin, _ = managed_users
+    before = db.execute("SELECT role, active FROM users WHERE user_id = %s", (target,)).fetchone()
+    response = client.patch(
+        f"/api/v1/admin/users/{target}", headers=admin,
+        json={"role": role, "active": False, "courseIds": ["bbb"]},
+    )
+    assert response.status_code == 400
+    assert response.json()["code"] == "INVALID_USER"
+    assert db.execute("SELECT role, active FROM users WHERE user_id = %s", (target,)).fetchone() == before
+    assert db.execute("SELECT action FROM audit_logs").fetchall() == []
 
 
 def test_concurrent_admin_user_edits_preserve_both_changes(managed_users):
@@ -2263,16 +2241,16 @@ def test_concurrent_admin_user_edits_preserve_both_changes(managed_users):
     with ThreadPoolExecutor(max_workers=2) as workers:
         pending = [
             workers.submit(client.patch, url, headers=admin, json=body)
-            for body in ({"role": "instructor"}, {"courseIds": ["bbb"]})
+            for body in ({"active": False}, {"courseIds": ["bbb"]})
         ]
         assert [request.result().status_code for request in pending] == [200, 200]
     learner = client.get("/api/v1/admin/users", headers=admin).json()[1]
-    assert (learner["role"], learner["courseIds"]) == ("instructor", ["bbb"])
+    assert (learner["active"], learner["courseIds"]) == (False, ["bbb"])
     audits = db.execute("SELECT before_data, after_data FROM audit_logs").fetchall()
     assert len(audits) == 2
     original = {"role": "learner", "active": True, "courseIds": ["saa"]}
     first = next((before, after) for before, after in audits if before == original)
-    assert (first[1], {"role": "instructor", "active": True, "courseIds": ["bbb"]}) in audits
+    assert (first[1], {"role": "learner", "active": False, "courseIds": ["bbb"]}) in audits
 
 
 def test_admin_audit_log_returns_account_changes_and_filters_private_fields(managed_users):
