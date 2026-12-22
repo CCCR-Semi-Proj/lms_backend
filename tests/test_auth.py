@@ -1,4 +1,5 @@
 import json
+import json
 import sys
 from argparse import Namespace
 from concurrent.futures import ThreadPoolExecutor
@@ -25,6 +26,7 @@ from app.ai.rag.embedding import HashingEmbedder
 from app.ai.tutor.aws_documentation import AwsDocumentation, Topic
 from app.ai.tutor.fakes import FakeAux, FakeLLM
 from app.ai.tutor.models import TutorConfig
+from app.ai.tutor.ports import AuxReply
 from app.ai.tutor.runtime import TutorRuntime, get_tutor_runtime
 from app.backend import seed_demo
 from app.backend.admin import content_storage, content_worker, router as admin_router, system_status
@@ -316,6 +318,71 @@ def test_tutor_blocks_when_the_request_token_limit_is_too_small_for_rerank(exam_
     payload = {"courseId": "saa", "mode": "study", "unitId": "unit-2", "message": "Routing table"}
     turn = client.post(TUTOR_ASK, headers=headers, json=payload).json()
     assert turn["status"] == "blocked" and turn["block"]["ruleId"] == "LIM-TOKEN-01" and llm.calls == []
+
+
+class GuardModel:
+    """검사 지시문을 보고 정해 둔 판정을 돌려주는 가짜 튜터 보조 모델."""
+
+    def __init__(self, *, allowed=True, safe=True):
+        self.allowed, self.safe, self.prompts = allowed, safe, []
+
+    def complete(self, *, prompt, max_output_tokens):
+        self.prompts.append(prompt)
+        verdict = {"allowed": self.allowed, "code": "attack_request"} if "[질문]" in prompt else {"safe": self.safe, "category": "harmful_content"}
+        return AuxReply(json.dumps(verdict), 50, 5, "fake-model")
+
+
+def guarded_runtime(monkeypatch, guard, llm):
+    runtime = TutorRuntime(llm_for_model=lambda model_id: llm, aux_for_model=lambda *args: guard, llm_guards=True)
+    monkeypatch.setitem(app.dependency_overrides, get_tutor_runtime, lambda: runtime)
+
+
+@pytest.mark.parametrize("allowed, safe, status, rule_id, answer_calls", [
+    (True, True, "answered", None, 1),
+    (False, True, "blocked", None, 0),
+    (True, False, "blocked", "POST-SAFE-01", 1),
+])
+def test_tutor_uses_llm_guards_and_records_their_usage(exam_course_pool, monkeypatch, allowed, safe, status, rule_id, answer_calls):
+    client, db, headers = exam_course_pool
+    guard, llm = GuardModel(allowed=allowed, safe=safe), FakeLLM(answer="Routing tables describe network routes.")
+    guarded_runtime(monkeypatch, guard, llm)
+    seed_tutor_policy(db)
+    seed_tutor_documents(db)
+    payload = {"courseId": "saa", "mode": "study", "unitId": "unit-2", "message": "Routing table 수강생"}
+    response = client.post(TUTOR_ASK, headers=headers, json=payload)
+    assert response.status_code == 200, response.text
+    turn = response.json()
+    assert turn["status"] == status and len(llm.calls) == answer_calls
+    assert (turn["block"] or {}).get("ruleId") == rule_id
+    assert all("수강생" not in p for p in guard.prompts)  # 검사 모델에도 개인정보를 가린 문장만 간다
+    rows = db.execute("SELECT feature, model_id FROM llm_usage").fetchall()
+    assert len(rows) == len(guard.prompts) + answer_calls and set(rows) == {("tutor", "fake-model")}
+
+
+def test_tutor_stays_unavailable_when_guards_have_no_configured_model(exam_course_pool, monkeypatch):
+    client, db, headers = exam_course_pool
+    guard = GuardModel()
+    guarded_runtime(monkeypatch, guard, FakeLLM())
+    seed_tutor_policy(db)
+    seed_tutor_documents(db)
+    db.execute("DELETE FROM feature_models")
+    payload = {"courseId": "saa", "mode": "study", "unitId": "unit-2", "message": "Routing table"}
+    response = client.post(TUTOR_ASK, headers=headers, json=payload)
+    assert response.status_code == 503 and guard.prompts == []
+
+
+def test_tutor_reports_an_outage_not_a_block_when_the_guard_cannot_decide(exam_course_pool, monkeypatch):
+    client, db, headers = exam_course_pool
+    guard, llm = GuardModel(safe="unsure"), FakeLLM(answer="Routing tables describe network routes.")
+    guarded_runtime(monkeypatch, guard, llm)
+    seed_tutor_policy(db)
+    seed_tutor_documents(db)
+    payload = {"courseId": "saa", "mode": "study", "unitId": "unit-2", "message": "Routing table"}
+    response = client.post(TUTOR_ASK, headers=headers, json=payload)
+    assert response.status_code == 503, response.text
+    assert db.execute("SELECT count(*) FROM harness_events").fetchone() == (0,)
+    assert db.execute("SELECT count(*) FROM tutor_turns").fetchone() == (0,)
+    assert db.execute("SELECT count(*) FROM llm_usage").fetchone()[0] >= 2  # 이미 쓴 토큰은 남긴다
 
 
 def test_tutor_enforces_server_exam_mode_and_rejects_other_courses(started_exam, tutor_provider):
