@@ -7,6 +7,8 @@ from fastapi import APIRouter, Depends, Path, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from psycopg.types.json import Jsonb
+from pydantic import ValidationError
+from starlette.datastructures import UploadFile
 
 from app.backend.admin.audit import read_audit_logs
 from app.backend.admin.content_storage import ContentStorageError
@@ -149,14 +151,50 @@ def list_contents(admin: Admin, db: AuthDatabase) -> list[ContentDocument]:
     return read_contents(db)
 
 
+async def parse_content_upload(request: Request, admin: Admin) -> tuple[RegisterContent, bytes | None]:
+    try:
+        if request.headers.get("content-type", "").split(";")[0].strip().lower() == "multipart/form-data":
+            async with request.form() as form:
+                upload = form.get("file")
+                if not isinstance(upload, UploadFile) or not upload.filename:
+                    raise ApiError(400, "INVALID_CONTENT", "업로드할 파일을 선택하세요.")
+                name = upload.filename
+                extension = name.lower().rsplit(".", 1)[-1] if "." in name else ""
+                if extension not in {"pdf", "md", "markdown"}:
+                    raise ApiError(400, "INVALID_CONTENT", "PDF 또는 Markdown 파일만 업로드할 수 있습니다.")
+                data = await upload.read(10 * 1024 * 1024 + 1)
+                if not data or len(data) > 10 * 1024 * 1024:
+                    raise ApiError(400, "INVALID_CONTENT", "파일이 비어 있거나 10MB를 초과합니다.")
+                if extension == "pdf":
+                    if not data.startswith(b"%PDF-"):
+                        raise ApiError(400, "INVALID_CONTENT", "올바른 PDF 파일이 아닙니다.")
+                    text, pdf = "", data
+                else:
+                    text, pdf = data.decode("utf-8"), None
+                body = RegisterContent(fileName=name, unitId=form.get("unitId"), title=form.get("title"), body=text)
+                return body, pdf
+        return RegisterContent.model_validate(await request.json()), None
+    except (ValidationError, UnicodeDecodeError, ValueError, TypeError):
+        raise ApiError(400, "INVALID_CONTENT", "문서 이름, 제목, 단원 또는 본문을 확인하세요.") from None
+
+
 @router.post(
     "/contents", response_model=ContentDocument, response_model_exclude_none=True,
     responses={400: {"model": ApiErrorBody}, 409: {"model": ApiErrorBody}, 503: {"model": ApiErrorBody}},
+    openapi_extra={"requestBody": {"required": True, "content": {
+        "multipart/form-data": {"schema": {"type": "object", "required": ["file", "unitId"], "properties": {
+            "file": {"type": "string", "format": "binary"}, "unitId": {"type": "string"},
+            "title": {"type": "string"},
+        }}},
+        "application/json": {"schema": RegisterContent.model_json_schema()},
+    }}},
 )
-def upload_content(body: RegisterContent, admin: Admin, db: AuthDatabase, request: Request) -> ContentDocument:
+def upload_content(upload: Annotated[tuple[RegisterContent, bytes | None], Depends(parse_content_upload)],
+                   admin: Admin, db: AuthDatabase, request: Request) -> ContentDocument:
+    body, pdf = upload
     fields = {"version", "status", "attempts", "s3Key"}
     try:
-        with register_document(db, body) as document:
+        with register_document(db, body, pdf) as document:
             audit_change(
                 db, admin, request, "content.upload", f"{document.docId} v{document.version}",
                 None, document.model_dump(include=fields), target_type="document_version",

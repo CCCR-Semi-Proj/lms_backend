@@ -820,7 +820,7 @@ v1은 계정을 DB 초기화로 넣고, 계정 생성 API는 두지 않는다.
 | GET `/admin/units/{id}/sections` | 관리자 화면에서 한 단원의 섹션을 순서대로 확인한다(학습자용 `GET /units/{unitId}`는 수강생 전용이라 관리자가 쓰지 못한다). | — | `{ id, key, sortOrder, title, kind, body }[]`. 단원이 없으면 `404` |
 | POST `/admin/units/{id}/sections:import` | 섹션을 JSON으로 한꺼번에 등록한다. 같은 `key`는 수정, 없는 `key`는 추가한다. 삭제는 하지 않는다. | `{ sections: { key, title, kind, body }[] }` | `{ created, updated }`. 감사 `section.import` |
 | GET `/admin/contents` | 업로드한 학습 자료의 버전별 처리 상태(청크 수, 오류, 시도 횟수). | — | `ContentDocument[]` (문서 버전 단위) |
-| POST `/admin/contents` | Markdown을 S3에 저장하고 학습 자료의 새 버전을 대기열에 등록한다. | `{ fileName, title?, unitId, body }` | `ContentDocument` (`pending`, 시도 0회). 감사 `content.upload` |
+| POST `/admin/contents` | PDF 또는 Markdown을 S3에 저장하고 학습 자료의 새 버전을 대기열에 등록한다. | multipart `file`, `unitId`, `title?` 또는 기존 JSON `{ fileName, title?, unitId, body }` | `ContentDocument` (`pending`, 시도 0회). 감사 `content.upload` |
 | POST `/admin/contents/{docId}/reprocess` | 처리에 실패한 자료를 다시 처리한다. | — | `ContentDocument` (`attempts + 1`). 감사 `content.reprocess` |
 
 - 단원 생성의 `sortOrder`는 1 이상의 정수이며, 같은 과목에서 이미 사용 중이면 `409 DUPLICATE_ORDER`를 반환한다. 존재하지 않는 과목은 `400 INVALID_COURSE`, 잘못된 제목이나 순서는 `400 INVALID_UNIT`이다. 생성 응답의 `sectionCount`와 `docCount`는 0이다.
@@ -844,7 +844,7 @@ v1은 계정을 DB 초기화로 넣고, 계정 생성 API는 두지 않는다.
 - 문서의 단원은 `DOCUMENTS.unit_id`로 고정이다. 같은 단원에 같은 파일명을 등록하면 `version`이 오른다.
 - 학습 자료 목록은 버전의 업데이트 시각 최신순으로 반환한다. 아직 버전이 없는 문서는 목록에 나타나지 않는다.
 - `chunkCount`는 그 버전의 DOCUMENT_CHUNKS 수다. 전처리에 성공하면 해당 버전의 청크만 한 트랜잭션으로 교체한다.
-- `body`에는 최대 500,000자의 Markdown을 보낸다. API는 `LMS_CONTENT_BUCKET` 버킷에 `raw/<unitId>/<docId>.md`로 저장하고, 버전 ID를 DB에 기록한다. 같은 키를 다시 사용해도 작업자는 버전 ID로 각 업로드의 원본을 읽는다. 기존 `uploaded` 상태는 자료 목록에서 조회할 수 있다.
+- multipart는 `file`에 PDF(`.pdf`) 또는 UTF-8 Markdown(`.md`, `.markdown`)을 전송한다. 파일은 최대 10 MiB이며 Markdown은 최대 500,000자다. PDF는 텍스트를 추출해 처리하므로 이미지로만 된 PDF는 처리에 실패한다. 기존 JSON의 `body`도 최대 500,000자의 Markdown을 받는다. API는 `LMS_CONTENT_BUCKET` 버킷에 `raw/<unitId>/<docId>.pdf` 또는 `.md`로 저장하고 버전 ID를 DB에 기록한다. 작업자는 버전 ID로 각 업로드의 원본을 읽는다. 기존 `uploaded` 상태는 자료 목록에서 조회할 수 있다.
 - 등록 오류: `400 INVALID_UNIT`, `400 EMPTY_FILE`, `400 INVALID_CONTENT`, `409 AMBIGUOUS_DOCUMENT`, `503 CONTENT_STORAGE_UNAVAILABLE`. 재처리 오류: `404 NOT_FOUND`, `409 ALREADY_PROCESSING`, `409 CONTENT_NOT_FAILED`, `409 CONTENT_SOURCE_UNAVAILABLE`.
 
 ### 10.3 하네스 (HARNESS_RULES, HARNESS_RULE_VERSIONS, HARNESS_EVENTS, SECURITY_INCIDENTS)
