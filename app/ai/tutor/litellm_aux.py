@@ -4,6 +4,7 @@
 실제 사용량을 돌려준다. 재시도는 하지 않는다.
 """
 
+import json
 import re
 from collections.abc import Callable
 from typing import Any
@@ -12,13 +13,23 @@ from app.ai.tutor.ports import AuxReply
 from app.tracing import record_tokens, span
 
 TIMEOUT_SECONDS = 30
-_JSON_BLOCK = re.compile(r"\s*```(?:json)?\s*\n(.*?)\s*```\s*", re.S | re.I)
+_JSON_START = re.compile(r"\s*(?:```(?:json)?\s*)?(?=\{)", re.I)
 
 
 def unwrap_json(text: str) -> str:
-    """응답 전체가 코드 블록이면 안쪽만 돌려준다. Nova와 Haiku는 response_format을 줘도 JSON을 코드 블록으로 감싼다."""
-    block = _JSON_BLOCK.fullmatch(text)
-    return block[1] if block else text
+    """응답 맨 앞의 JSON 객체만 돌려준다. 그런 형태가 아니면 받은 그대로 돌려준다.
+
+    Nova와 Haiku는 response_format을 줘도 JSON을 코드 블록으로 감싸고, Haiku는 뒤에 설명도 붙인다.
+    앞에 다른 글이 있거나 뒤에 객체가 또 있으면 어느 것이 판정인지 알 수 없으므로 고르지 않는다.
+    """
+    start = _JSON_START.match(text)
+    if start is None:
+        return text
+    try:
+        _, end = json.JSONDecoder().raw_decode(text, start.end())
+    except ValueError:
+        return text
+    return text if "{" in text[end:] else text[start.end():end]
 
 
 class LiteLLMAuxModel:

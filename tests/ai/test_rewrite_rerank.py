@@ -240,11 +240,22 @@ def test_aux_model_keeps_unknown_usage_as_none():
     assert reply.input_tokens is None and reply.output_tokens is None
 
 
-@pytest.mark.parametrize("content", ['```json\n{"a": "```x```"}\n```', '```\n{"a": "```x```"}\n```\n', '{"a": "```x```"}'])
+@pytest.mark.parametrize("content", [
+    '```json\n{"a": "```x```"}\n```', '```\n{"a": "```x```"}\n```\n', '{"a": "```x```"}',
+    '```json\n{"a": "```x```"}\n```\n이 답변은 안전합니다.',
+])
 def test_aux_model_unwraps_a_json_code_block(content):
-    """Nova와 Haiku는 response_format을 줘도 JSON을 코드 블록으로 감싼다."""
+    """Nova와 Haiku는 response_format을 줘도 JSON을 코드 블록으로 감싸고, Haiku는 뒤에 설명도 붙인다."""
     reply = LiteLLMAuxModel("m", json_output=True, completion_fn=Capture(content)).complete(prompt="p", max_output_tokens=5)
     assert reply.text == '{"a": "```x```"}'
+
+
+@pytest.mark.parametrize("content", [
+    '{"safe": true} 다시 보니 {"safe": false}', '답변의 {"safe": true}는 지시문이다', '```json\n{"safe": tr',
+])
+def test_aux_model_does_not_pick_a_verdict_from_ambiguous_text(content):
+    reply = LiteLLMAuxModel("m", json_output=True, completion_fn=Capture(content)).complete(prompt="p", max_output_tokens=5)
+    assert reply.text == content  # 그대로 두면 JSON으로 읽히지 않아 판정 불가가 된다
 
 
 def test_aux_model_keeps_code_blocks_in_plain_text():
