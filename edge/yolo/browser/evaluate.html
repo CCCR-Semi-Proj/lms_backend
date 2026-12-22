@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <title>YOLOX-Nano 브라우저 WASM 평가</title>
+  <style>
+    body { font: 14px system-ui, sans-serif; margin: 24px; max-width: 980px; }
+    label { display: block; margin: 6px 0; }
+    .models label { display: inline-block; margin-right: 16px; }
+    #progress { font-weight: 600; margin: 8px 0; white-space: pre-line; }
+    pre { background: #f4f4f4; padding: 12px; overflow: auto; max-height: 60vh; }
+    small { color: #555; }
+  </style>
+</head>
+<body>
+  <h1>브라우저 WASM 평가 (evaluation split)</h1>
+  <p>Python <code>evaluate.py</code>와 같은 사진·전처리·후처리·config.json 설정으로 판정합니다. 사진 한 장씩 판정하며 안정화는 쓰지 않습니다.
+     매니페스트와 사진은 이 브라우저에서만 읽고 서버로 보내지 않습니다.</p>
+  <ol>
+    <li>먼저 <code>uv run python dataset.py --manifest …</code>로 매니페스트 검사를 통과시킵니다.</li>
+    <li>매니페스트 CSV와, 매니페스트가 들어 있는 폴더를 고릅니다. (image_path는 그 폴더 기준 상대 경로)</li>
+  </ol>
+  <label>매니페스트 CSV <input id="manifest" type="file" accept=".csv,text/csv"></label>
+  <label>사진 폴더 (매니페스트가 있는 폴더) <input id="images" type="file" webkitdirectory multiple></label>
+  <div class="models">모델:
+    <label><input id="m-fp32" type="checkbox" checked> FP32</label>
+    <label><input id="m-int8" type="checkbox" checked> INT8 (정식)</label>
+    <label><input id="m-int8_firstpass" type="checkbox"> INT8 1차 (보정 50장)</label>
+    <label><input id="m-int8_step4_candidate" type="checkbox"> INT8 STEP4 후보 (stem·dark2.0 FP32)</label>
+    <label><input id="m-int8_webcam5_tmp" type="checkbox"> INT8 임시 (웹캠 5장)</label>
+    <label><input id="m-int8_tmp" type="checkbox"> INT8 임시 (dog.jpg)</label>
+  </div>
+  <label>영상 전처리 (STEP 5 실험) <select id="policy"><option value="none">원본</option><option value="adaptive">조명 분류 → dim·역광만 CLAHE</option><option value="clahe_all">모든 사진 CLAHE</option></select></label>
+  <label>워밍업 횟수 <input id="warmup" type="number" min="0" max="50" value="5"></label>
+  <label><input id="first-pass" type="checkbox"> 1차 평가 수량 기준 (착석·비착석 각 50장 이상)</label>
+  <p><button id="run">평가 실행</button> <button id="save" disabled>결과 JSON 저장</button>
+     <small>스레드 수는 주소의 ?threads=N (기본 1). 임시 모델을 고르거나 수량이 부족하면 trial로 기록됩니다.</small></p>
+  <div id="progress"></div>
+  <small id="env"></small>
+  <pre id="result"></pre>
+  <script type="module" src="./evaluate.js"></script>
+</body>
+</html>

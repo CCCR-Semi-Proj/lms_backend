@@ -1,0 +1,28 @@
+# 가상환경과 외부 소스
+.venv/
+third_party/
+
+# 가중치·모델·데이터 (해시만 README와 결과 JSON에 기록)
+models/
+data/
+test_photos/
+*.pt
+*.pth
+*.onnx
+*.tar.gz
+
+# 영상·이미지
+*.mp4
+*.mov
+*.avi
+*.webm
+*.jpg
+*.jpeg
+*.png
+
+# 로컬 실행 결과
+runs/
+__pycache__/
+
+# 브라우저 확인 페이지 의존성
+browser/node_modules/

@@ -1,0 +1,44 @@
+[project]
+name = "lms-edge-yolo"
+version = "0.1.0"
+description = "YOLOX-Nano 좌석 착석 판정과 ONNX 변환·검증 도구"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "numpy>=2,<3",
+    "onnxruntime>=1.20,<2",
+    "opencv-python-headless>=4.10,<5",
+]
+
+[dependency-groups]
+export = [
+    "loguru>=0.7,<1",
+    "onnx>=1.17,<2",
+    "tabulate>=0.9,<1",
+    "thop>=0.1.1.post2209072238",
+    "torch>=2.5,<3",
+    "torchvision>=0.20,<1",
+]
+bench = [
+    "psutil>=6,<8",
+]
+dev = [
+    "pytest>=8,<10",
+]
+
+[tool.uv]
+package = false
+default-groups = ["bench", "dev", "export"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+
+# Linux·Windows에서는 CUDA 패키지 없이 CPU 전용 torch를 받는다. macOS는 PyPI 휠(CPU/MPS)을 쓴다.
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torch = [{ index = "pytorch-cpu", marker = "sys_platform != 'darwin'" }]
+torchvision = [{ index = "pytorch-cpu", marker = "sys_platform != 'darwin'" }]
