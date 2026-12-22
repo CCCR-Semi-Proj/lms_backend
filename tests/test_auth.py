@@ -2233,7 +2233,7 @@ def test_admin_permission_table_lists_registered_role_apis(managed_users):
     assert {"GET /admin/permissions", "GET /admin/users", "GET /admin/audit-logs"} <= permissions["admin"]
 
     registered = {
-        f"{method.upper()} {path.removeprefix('/api/v1')}"
+        f"{method.upper()} {path.removeprefix('/api')}"
         for path, operations in app.openapi()["paths"].items()
         for method, operation in operations.items()
         if isinstance(operation, dict) and operation.get("security")

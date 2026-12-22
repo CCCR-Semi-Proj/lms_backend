@@ -1,7 +1,7 @@
 from app.backend.admin.schemas import RolePermission
 from app.backend.auth.accounts import UserRole
 
-API_PREFIX = "/api/v1"
+API_PREFIX = "/api"
 HTTP_METHODS = ("delete", "get", "head", "options", "patch", "post", "put", "trace")
 ROLES: tuple[UserRole, ...] = ("learner", "instructor", "admin")
 ROLE_BY_TAG: dict[str, UserRole] = {
