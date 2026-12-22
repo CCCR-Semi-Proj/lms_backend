@@ -17,11 +17,19 @@ Python 3.11 이상, uv, Docker Compose가 필요합니다.
 | --- | --- | --- |
 | `learning_history_get_completed_units` | `course_id` | `{courseId, units: [{unitId, title, sortOrder}]}` |
 | `learning_history_get_recent_attempts` | `course_id`, `limit` (기본 10, 1~50) | `{courseId, attempts: [{attemptId, unitId, unitTitle, submittedAt, totalScore, maxScore, finalScore, gradedItems: [{rubricId, criterion, points, earned}]}]}` |
+| `question_bank_get_questions` | `course_id`, `unit_id`, `limit` (기본 10, 1~20) | `{courseId, unitId, questions}`. 완료 단원의 활성 문항과 공개 루브릭만 반환 |
+| `grade_get_appeal_attempt` | `appeal_id` | 이의신청의 답안·사유·문항·공개 루브릭·최초/최종 점수·채점 항목 |
 
 완료 기준은 학습 API와 동일하다. 최근 기록은 요청자의 해당 과목에서 제출 완료된 서술형
 답안만 최신순으로 반환한다. 답안 원문과 채점 근거·정답은 제외하고, 모의시험 진행 중에는
 최근 답안 도구를 차단한다. `user_id`는 도구 인자가 아니며, 추가 인자는 MCP SDK가
 무시해도 인증된 사용자 범위에 영향을 주지 않는다.
+
+문제은행은 완료 단원에서만 조회하며, 정답·해설·비공개 채점 기준을 반환하지 않는다.
+이의신청은 수강생 본인 또는 해당 과목 강사만 조회한다. 현재 배정 검사는 과목 소속
+기준이다. 수강생의 시험 진행 중에는 문제은행과 이의신청 답안 조회를 차단한다.
+이의신청 도구는 학습자의 답안과 신고 사유를 포함하므로 에이전트에서 모델에 전달하기 전
+개인정보 마스킹과 입력 검사를 적용해야 한다.
 
 누락·만료·잘못된 토큰은 HTTP 401을 반환한다. 도구 실행 중 인증·권한·시험 오류는
 MCP의 `is_error`로 반환하며 메시지 앞에 `INVALID_TOKEN`, `FORBIDDEN_ROLE`,
