@@ -8,6 +8,7 @@ from collections.abc import Callable
 from typing import Any
 
 from app.ai.tutor.ports import AuxReply
+from app.tracing import record_tokens, span
 
 TIMEOUT_SECONDS = 30
 
@@ -35,16 +36,18 @@ class LiteLLMAuxModel:
             options["reasoning_effort"] = self.reasoning_effort  # 추론 모델은 temperature를 받지 않는다
         else:
             options["temperature"] = 0
-        response = completion(
-            model=self.model,
-            messages=[{"role": "user", "content": prompt}],
-            max_completion_tokens=max_output_tokens,
-            drop_params=True,  # 모델이 받지 않는 인자는 뺀다
-            timeout=TIMEOUT_SECONDS,
-            num_retries=0,
-            max_retries=0,
-            **options,
-        )
-        usage = getattr(response, "usage", None)
+        with span("llm.completion", **{"gen_ai.request.model": self.model}) as current:
+            response = completion(
+                model=self.model,
+                messages=[{"role": "user", "content": prompt}],
+                max_completion_tokens=max_output_tokens,
+                drop_params=True,  # 모델이 받지 않는 인자는 뺀다
+                timeout=TIMEOUT_SECONDS,
+                num_retries=0,
+                max_retries=0,
+                **options,
+            )
+            usage = getattr(response, "usage", None)
+            record_tokens(current, usage)
         text = response.choices[0].message.content or ""
         return AuxReply(text, getattr(usage, "prompt_tokens", None), getattr(usage, "completion_tokens", None), self.model)

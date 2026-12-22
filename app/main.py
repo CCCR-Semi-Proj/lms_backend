@@ -6,6 +6,7 @@ from app.ai.router import router as ai_router
 from app.backend.router import router as backend_router
 from app.observability import RequestLoggingMiddleware, configure_app_logging, internal_error
 from app.safety.router import router as safety_router
+from app.tracing import configure_tracing
 
 configure_app_logging()
 app = FastAPI(title="LMS API", version="0.1.0")
@@ -14,6 +15,8 @@ app.add_exception_handler(500, internal_error)
 for router in (backend_router, ai_router, safety_router):
     app.include_router(router, prefix="/api")
     app.include_router(router, prefix="/api/v1", include_in_schema=False)
+
+configure_tracing(app)
 
 
 @app.get("/health", tags=["health"])

@@ -12,6 +12,7 @@ from starlette.datastructures import MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.backend.errors import get_request_id
+from app.tracing import current_trace_id
 
 _FIELDS = ("request_id", "user_id", "thread_id", "trace_id", "approval_id", "exam_session_id")
 _request_state: ContextVar[dict | None] = ContextVar("request_log_state", default=None)
@@ -32,6 +33,7 @@ class JsonFormatter(logging.Formatter):
             "message": record.getMessage(),
             **{field: state.get(field) for field in _FIELDS},
         }
+        entry["trace_id"] = entry["trace_id"] or current_trace_id()
         for field in ("method", "route", "status_code", "duration_ms"):
             if field in record.__dict__:
                 entry[field] = record.__dict__[field]
