@@ -11,6 +11,7 @@ from app.ai.tutor.models import Status, TutorDeps, TutorModelError, TutorRequest
 from app.ai.tutor.nodes import SEARCH_TOOL_POLICY
 from app.ai.tutor.runtime import (
     DocumentRetriever, MeteredAuxModel, MeteredTutorModel, TutorRuntime, configured_features, get_tutor_runtime,
+    with_llm_guards,
 )
 from app.ai.tutor.service import run_tutor
 from app.backend.auth.accounts import AuthDatabase
@@ -232,6 +233,7 @@ def ask_tutor(
     day_start = datetime.now(KST).replace(hour=0, minute=0, second=0, microsecond=0)
     daily_usage = load_daily_usage(db, learner.id, day_start=day_start, day_end=day_start + timedelta(days=1))
     names = (learner.name,)
+    runtime, guard_failures = with_llm_guards(db, ctx, runtime)
     model = MeteredTutorModel(db, ctx, runtime)
     cfg = runtime.config
     # 관리자가 기능별 모델을 고른 경우에만 질문 재작성과 근거 재정렬을 쓴다(고르지 않으면 건너뛴다)
@@ -268,6 +270,10 @@ def ask_tutor(
         if model.usage is not None:
             db.commit()
         raise ApiError(503, "TUTOR_UNAVAILABLE", "현재 AI 튜터를 사용할 수 없습니다.") from None
+    if guard_failures:
+        # 검사 모델이 판정하지 못했다. 답은 나가지 않으며, 차단 기록이 아니라 장애로 알린다
+        db.commit()
+        raise ApiError(503, "TUTOR_UNAVAILABLE", "현재 AI 튜터를 사용할 수 없습니다.")
     citations = _public_citations(result, ctx, snapshot, runtime, titles, names, question)
     created_at = datetime.now(UTC)
     turn_id = f"turn-{token_hex(16)}"

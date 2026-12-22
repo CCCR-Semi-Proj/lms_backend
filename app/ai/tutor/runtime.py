@@ -1,6 +1,6 @@
 import logging
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from secrets import token_hex
 from time import monotonic
 
@@ -11,6 +11,7 @@ from app.ai.rag.embedding import Embedder, HashingEmbedder
 from app.ai.rag.factory import EmbeddingConfigError, create_embedder
 from app.ai.settings import SettingsError, load_tutor_config
 from app.ai.tutor.aws_documentation import AwsDocumentation, load_aws_documentation
+from app.ai.tutor.guards import llm_exam_checker, llm_input_policy, llm_semantic_checker
 from app.ai.tutor.litellm_aux import LiteLLMAuxModel
 from app.ai.tutor.litellm_llm import LiteLLMTutorModel
 from app.ai.tutor.models import TutorConfig, TutorModelError
@@ -33,6 +34,7 @@ class TutorRuntime:
     semantic_checker: SemanticChecker | None = None
     exam_semantic_checker: ExamSemanticChecker | None = None
     aws_documentation: AwsDocumentation | None = None
+    llm_guards: bool = False  # 켜면 비어 있는 검사기를 튜터 모델을 쓰는 LLM 검사기로 채운다(with_llm_guards)
 
 
 def get_tutor_runtime() -> TutorRuntime:
@@ -43,12 +45,14 @@ def get_tutor_runtime() -> TutorRuntime:
         logging.getLogger(__name__).error("tutor unavailable: %s", exc)
         raise ApiError(503, "TUTOR_UNAVAILABLE", "현재 AI 튜터를 사용할 수 없습니다.") from None
     # 모델 이름은 DB의 모델 설정(feature_models)에서 온다. 입력 정책과 안전성 검사기가 없으면 모델을 부르지 않는다
+    # 검사기는 요청마다 만든다(사용량을 그 요청에 남긴다)
     return TutorRuntime(
         embedder=embedder, config=config, llm_for_model=LiteLLMTutorModel,
         aux_for_model=lambda model, effort, json_output: LiteLLMAuxModel(
             model, reasoning_effort=effort, json_output=json_output,
         ),
         aws_documentation=_configured_aws_documentation(),
+        llm_guards=True,
     )
 
 
@@ -330,3 +334,26 @@ class MeteredAuxModel:
             raise TutorModelError("Invalid auxiliary usage")
         _record_usage(self.db, self.ctx, self.feature, config, reply.input_tokens, reply.output_tokens, latency_ms)
         return reply
+
+
+def with_llm_guards(db: Connection, ctx: HarnessContext, runtime: TutorRuntime) -> tuple[TutorRuntime, list[str]]:
+    """입력 정책과 안전성 검사기를 채운 runtime. 이미 끼운 검사기는 그대로 둔다.
+
+    튜터 모델이 설정돼 있지 않으면 채우지 않는다. 그러면 지금처럼 503이 된다(설정 누락이 '차단'으로 보이지 않게).
+    검사 호출은 llm_usage에 feature='tutor'로 남아 일일 사용량에 합산된다. 입력 검사와 출력 검사 시점에는 하네스의
+    요청 토큰 예약을 쓸 수 없어 LIM-TOKEN-01에는 들어가지 않는다.
+
+    두 번째 값은 판정을 받지 못한 검사 목록이다. 비어 있지 않으면 하네스는 답을 막은 상태이고, 호출한 쪽은 이것을
+    정책 차단이 아니라 장애(503)로 응답해야 한다(학습자에게 신고할 '차단'으로 보이면 안 된다).
+    """
+    if not runtime.llm_guards or runtime.aux_for_model is None or "tutor" not in configured_features(db):
+        return runtime, []
+    model = MeteredAuxModel(db, ctx, runtime, "tutor", json_output=True)
+    failures: list[str] = []
+    guarded = replace(
+        runtime,
+        input_policy=runtime.input_policy or llm_input_policy(model, lambda: failures.append("input_policy")),
+        semantic_checker=runtime.semantic_checker or llm_semantic_checker(model, lambda: failures.append("safety")),
+        exam_semantic_checker=runtime.exam_semantic_checker or llm_exam_checker(model, lambda: failures.append("exam")),
+    )
+    return guarded, failures
