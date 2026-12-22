@@ -7,6 +7,7 @@ from io import BytesIO
 from secrets import token_urlsafe
 from threading import Barrier
 from unittest.mock import Mock
+from urllib.error import HTTPError
 from uuid import uuid4
 
 import jwt
@@ -1900,13 +1901,16 @@ def test_admin_eval_dashboard_uses_artifact_and_appeal_decisions(queued_appeal, 
     """)
     admin = bearer(issue_access_token("admin"))
     monkeypatch.delenv("LMS_EVAL_RESULTS_FILE", raising=False)
-    url = "/api/v1/admin/evals/dashboard"
+    url = "/api/admin/evals/dashboard"
     assert client.get(url, headers=learner).status_code == 403
     empty = client.get(url, headers=admin).json()
     assert empty["evaluationStatus"] == "unconfigured"
     assert empty["evaluation"] is None
+    assert empty["runAt"] is None and empty["rows"] == []
+    assert empty["harness"]["totalEvents"] == 0 and empty["harness"]["accuracy"] is None
     assert empty["appeals"] == {
         "processedCount": 0, "correctedCount": 0, "comparedCount": 0, "correctionRate": None, "agreementRate": None,
+        "processed": 0, "aiInstructorAgreement": None,
     }
     db.execute(
         "UPDATE appeals SET status = 'corrected', ai_suggested_score = 4, decision_score = 4 WHERE appeal_id = %s",
@@ -1915,21 +1919,40 @@ def test_admin_eval_dashboard_uses_artifact_and_appeal_decisions(queued_appeal, 
     artifact = tmp_path / "evaluation.json"
     monkeypatch.setenv("LMS_EVAL_RESULTS_FILE", str(artifact))
     assert client.get(url, headers=admin).status_code == 503
-    artifact.write_text(json.dumps({
+    data = {
         "generatedAt": "2026-12-19T00:00:00Z",
         "modelComparisons": [{"modelId": "model-a", "benchmark": "quiz", "accuracy": 0.75}],
         "harness": {"sampleCount": 20, "accuracy": 0.8, "falsePositiveRate": 0.1},
         "internal": "private artifact metadata",
-    }), encoding="utf-8")
+    }
+    artifact.write_text(json.dumps(data), encoding="utf-8")
     dashboard = client.get(url, headers=admin)
     assert dashboard.status_code == 200, dashboard.text
     result = dashboard.json()
     assert result["evaluationStatus"] == "available"
     assert result["evaluation"]["modelComparisons"][0]["accuracy"] == 0.75
     assert result["evaluation"]["harness"]["sampleCount"] == 20
+    assert result["rows"] == []
+    assert result["harness"]["totalEvents"] == 20
+    assert result["harness"]["missRate"] is None
     assert "private artifact metadata" not in dashboard.text
     assert result["appeals"] == {
         "processedCount": 1, "correctedCount": 1, "comparedCount": 1, "correctionRate": 1, "agreementRate": 1,
+        "processed": 1, "aiInstructorAgreement": 1,
+    }
+    data["rows"] = [{
+        "model": "openai/model-a", "provider": "openai", "promptVersion": "1", "questions": 20,
+        "accuracy": 0.75, "citationMatch": 0.8, "avgLatencyMs": 12, "p95LatencyMs": 20,
+        "avgInputTokens": 100, "avgOutputTokens": 25, "costPer100Usd": 0.1, "blockRate": 0.05,
+    }]
+    data["harness"].update(undecidedRate=0.05, missRate=0.05, missedViolations=1)
+    artifact.write_text(json.dumps(data), encoding="utf-8")
+    result = client.get(url, headers=admin).json()
+    assert result["runAt"] == data["generatedAt"]
+    assert result["rows"] == data["rows"]
+    assert result["harness"] == {
+        "totalEvents": 20, "accuracy": 0.8, "falsePositiveRate": 0.1,
+        "undecidedRate": 0.05, "missRate": 0.05, "missedViolations": 1,
     }
 
 
@@ -1966,10 +1989,15 @@ def test_admin_traces_correlate_events_and_project_only_metadata(managed_users, 
 def test_admin_system_status_reads_selected_pods_and_node_zones(managed_users, monkeypatch, tmp_path):
     client, db, admin, learner = managed_users
     seed_tutor_policy(db)
-    url = "/api/v1/admin/system/status"
+    url = "/api/admin/system/status"
     monkeypatch.delenv("LMS_KUBERNETES_POD_SELECTOR", raising=False)
+    for setting in ("LMS_DEPLOYMENT_VERSION", "LMS_IMAGE_TAG", "LMS_GIT_COMMIT", "LMS_DEPLOYED_AT", "LMS_GRAFANA_URL"):
+        monkeypatch.delenv(setting, raising=False)
     assert client.get(url, headers=learner).status_code == 403
-    assert client.get(url, headers=admin).json()["clusterStatus"] == "unconfigured"
+    empty = client.get(url, headers=admin).json()
+    assert empty["clusterStatus"] == "unconfigured"
+    assert empty["links"] == [] and empty["services"] == []
+    assert empty["version"] is None and empty["deployedAt"] is None
     monkeypatch.setenv("LMS_KUBERNETES_POD_SELECTOR", "app.kubernetes.io/part-of=lms")
     monkeypatch.delenv("KUBERNETES_SERVICE_HOST", raising=False)
     assert client.get(url, headers=admin).json()["code"] == "CLUSTER_STATUS_UNAVAILABLE"
@@ -1977,6 +2005,9 @@ def test_admin_system_status_reads_selected_pods_and_node_zones(managed_users, m
     monkeypatch.setenv("KUBERNETES_SERVICE_HOST", "192.0.2.2")
     monkeypatch.setenv("KUBERNETES_SERVICE_PORT_HTTPS", "443")
     monkeypatch.setenv("LMS_DEPLOYMENT_VERSION", "4d2e8ab")
+    monkeypatch.setenv("LMS_IMAGE_TAG", "4d2e8ab")
+    monkeypatch.setenv("LMS_GIT_COMMIT", "4d2e8ab1")
+    monkeypatch.setenv("LMS_DEPLOYED_AT", "2026-12-19T00:00:00Z")
     monkeypatch.setenv("LMS_GRAFANA_URL", "https://grafana.example.test")
     monkeypatch.setattr(system_status, "SERVICE_ACCOUNT", tmp_path)
     (tmp_path / "token").write_text("fake-service-account-token", encoding="utf-8")
@@ -1987,6 +2018,8 @@ def test_admin_system_status_reads_selected_pods_and_node_zones(managed_users, m
     requests = []
 
     class Cluster:
+        allow_deployments = True
+
         def open(self, request, *, timeout):
             requests.append((request.full_url, request.get_header("Authorization"), timeout))
             if "/pods?" in request.full_url:
@@ -1995,27 +2028,53 @@ def test_admin_system_status_reads_selected_pods_and_node_zones(managed_users, m
                     "spec": {"nodeName": "node-1", "containers": [{
                         "name": "api", "image": "lms:4d2e8ab", "env": [{"name": "HIDDEN", "value": "not public"}],
                     }]},
-                    "status": {"phase": "Running"},
+                    "status": {"phase": "Running", "conditions": [{"type": "Ready", "status": "True"}]},
                 }]}
+            elif "/deployments?" in request.full_url:
+                if not self.allow_deployments:
+                    raise HTTPError(request.full_url, 403, "Forbidden", {}, None)
+                data = {"items": [
+                    {
+                        "metadata": {"name": "lms-api", "labels": {"app.kubernetes.io/name": "api"}},
+                        "spec": {"replicas": 2}, "status": {"readyReplicas": 1},
+                    },
+                    {
+                        "metadata": {"name": "lms-web", "labels": {"app.kubernetes.io/name": "web"}},
+                        "spec": {"replicas": 1},
+                    },
+                ]}
             else:
                 data = {"items": [{"metadata": {"name": "node-1", "labels": {"topology.kubernetes.io/zone": "az-a"}}}]}
             return BytesIO(json.dumps(data).encode())
 
-    monkeypatch.setattr(system_status, "build_opener", lambda *_: Cluster())
+    cluster = Cluster()
+    monkeypatch.setattr(system_status, "build_opener", lambda *_: cluster)
     response = client.get(url, headers=admin)
     assert response.status_code == 200, response.text
     result = response.json()
     assert (result["deploymentVersion"], result["configVersion"], result["clusterStatus"]) == ("4d2e8ab", 1, "available")
-    assert result["services"] == [{"name": "api", "pods": [{
-        "name": "lms-api-01", "node": "node-1", "availabilityZone": "az-a", "phase": "Running",
-        "containers": [{"name": "api", "image": "lms:4d2e8ab"}],
-    }]}]
+    assert result["version"] == result["imageTag"] == "4d2e8ab"
+    assert result["gitCommit"] == "4d2e8ab1" and result["deployedAt"] == "2026-12-19T00:00:00Z"
+    assert result["links"] == [{"label": "Grafana", "url": "https://grafana.example.test"}]
+    assert result["services"] == [
+        {"name": "api", "replicas": {"ready": 1, "desired": 2}, "pods": [{
+            "name": "lms-api-01", "node": "node-1", "availabilityZone": "az-a", "phase": "Running",
+            "az": "az-a", "status": "Running", "containers": [{"name": "api", "image": "lms:4d2e8ab"}],
+        }]},
+        {"name": "web", "replicas": {"ready": 0, "desired": 1}, "pods": []},
+    ]
     assert "not public" not in response.text
     assert requests == [
         ("https://192.0.2.2:443/api/v1/namespaces/lms/pods?labelSelector=app.kubernetes.io%2Fpart-of%3Dlms",
          "Bearer fake-service-account-token", 4),
         ("https://192.0.2.2:443/api/v1/nodes", "Bearer fake-service-account-token", 4),
+        ("https://192.0.2.2:443/apis/apps/v1/namespaces/lms/deployments?labelSelector=app.kubernetes.io%2Fpart-of%3Dlms",
+         "Bearer fake-service-account-token", 4),
     ]
+    cluster.allow_deployments = False
+    fallback = client.get(url, headers=admin)
+    assert fallback.status_code == 200, fallback.text
+    assert fallback.json()["services"][0]["replicas"] == {"ready": 1, "desired": None}
 
 
 def test_admin_user_management_validates_changes_and_updates_existing_access(managed_users):
