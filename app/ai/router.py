@@ -11,7 +11,7 @@ from app.ai.tutor.models import Status, TutorDeps, TutorModelError, TutorRequest
 from app.ai.tutor.nodes import SEARCH_TOOL_POLICY
 from app.ai.tutor.runtime import (
     DocumentRetriever, MeteredAuxModel, MeteredTutorModel, TutorRuntime, configured_features, get_tutor_runtime,
-    with_llm_guards,
+    tutor_ready, with_llm_guards,
 )
 from app.ai.tutor.service import run_tutor
 from app.backend.auth.accounts import AuthDatabase
@@ -235,6 +235,9 @@ def ask_tutor(
     daily_usage = load_daily_usage(db, learner.id, day_start=day_start, day_end=day_start + timedelta(days=1))
     names = (learner.name,)
     runtime, guard_failures = with_llm_guards(db, ctx, runtime)
+    if not tutor_ready(db, ctx, runtime):
+        # 설정 누락은 정책 차단이 아니라 장애다. 대화와 차단 기록을 남기지 않는다
+        raise ApiError(503, "TUTOR_UNAVAILABLE", "현재 AI 튜터를 사용할 수 없습니다.")
     model = MeteredTutorModel(db, ctx, runtime)
     cfg = runtime.config
     # 관리자가 기능별 모델을 고른 경우에만 질문 재작성과 근거 재정렬을 쓴다(고르지 않으면 건너뛴다)
