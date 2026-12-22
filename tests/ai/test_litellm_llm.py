@@ -51,3 +51,8 @@ def test_service_runtime_uses_the_configured_model_name(monkeypatch):
     runtime = get_tutor_runtime()
     assert runtime.llm_for_model("model-from-db").model == "model-from-db"
     assert runtime.input_policy is None and runtime.semantic_checker is None  # 검사기가 붙기 전에는 답하지 않는다
+
+
+def test_reads_json_wrapped_in_a_code_block():
+    reply, _ = call('```json\n{"answer": "답", "cited_chunk_ids": ["d:1:1"]}\n```')
+    assert (reply.answer, reply.cited_chunk_ids) == ("답", ("d:1:1",))

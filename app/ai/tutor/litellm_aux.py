@@ -4,6 +4,7 @@
 실제 사용량을 돌려준다. 재시도는 하지 않는다.
 """
 
+import re
 from collections.abc import Callable
 from typing import Any
 
@@ -11,6 +12,13 @@ from app.ai.tutor.ports import AuxReply
 from app.tracing import record_tokens, span
 
 TIMEOUT_SECONDS = 30
+_JSON_BLOCK = re.compile(r"\s*```(?:json)?\s*\n(.*?)\s*```\s*", re.S | re.I)
+
+
+def unwrap_json(text: str) -> str:
+    """응답 전체가 코드 블록이면 안쪽만 돌려준다. Nova와 Haiku는 response_format을 줘도 JSON을 코드 블록으로 감싼다."""
+    block = _JSON_BLOCK.fullmatch(text)
+    return block[1] if block else text
 
 
 class LiteLLMAuxModel:
@@ -50,4 +58,6 @@ class LiteLLMAuxModel:
             usage = getattr(response, "usage", None)
             record_tokens(current, usage)
         text = response.choices[0].message.content or ""
+        if self.json_output:
+            text = unwrap_json(text)
         return AuxReply(text, getattr(usage, "prompt_tokens", None), getattr(usage, "completion_tokens", None), self.model)

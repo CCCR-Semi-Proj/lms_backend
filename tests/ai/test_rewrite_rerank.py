@@ -238,3 +238,15 @@ def test_aux_model_uses_json_output_and_reasoning_effort_without_temperature():
 def test_aux_model_keeps_unknown_usage_as_none():
     reply = LiteLLMAuxModel("m", completion_fn=Capture(usage=None)).complete(prompt="p", max_output_tokens=5)
     assert reply.input_tokens is None and reply.output_tokens is None
+
+
+@pytest.mark.parametrize("content", ['```json\n{"a": "```x```"}\n```', '```\n{"a": "```x```"}\n```\n', '{"a": "```x```"}'])
+def test_aux_model_unwraps_a_json_code_block(content):
+    """Nova와 Haiku는 response_format을 줘도 JSON을 코드 블록으로 감싼다."""
+    reply = LiteLLMAuxModel("m", json_output=True, completion_fn=Capture(content)).complete(prompt="p", max_output_tokens=5)
+    assert reply.text == '{"a": "```x```"}'
+
+
+def test_aux_model_keeps_code_blocks_in_plain_text():
+    reply = LiteLLMAuxModel("m", completion_fn=Capture("```\n글\n```")).complete(prompt="p", max_output_tokens=5)
+    assert reply.text == "```\n글\n```"
