@@ -2916,8 +2916,8 @@ def test_vision_state_deadlines_use_opened_at_until_heartbeats_arrive():
         **session, "client_state": "absent", "state_changed_at": now,
         "ui_heartbeat_at": now, "inference_heartbeat_at": now, "last_inference_received_at": now,
     }
-    assert classify_state(absent, now + timedelta(seconds=9)) == "active"
-    assert classify_state(absent, now + timedelta(seconds=10)) == "away"
+    assert classify_state(absent, now + timedelta(seconds=7, microseconds=-1)) == "active"
+    assert classify_state(absent, now + timedelta(seconds=7)) == "away"
 
 
 @pytest.fixture

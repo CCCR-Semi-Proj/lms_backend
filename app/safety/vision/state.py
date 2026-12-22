@@ -7,7 +7,7 @@ from app.safety.vision.schemas import BoardState
 REFRESH_SECONDS = 5
 DISCONNECT_AFTER = timedelta(seconds=30)
 INFERENCE_STALE_AFTER = timedelta(seconds=15)
-AWAY_AFTER = timedelta(seconds=10)
+AWAY_AFTER = timedelta(seconds=7)
 STATE_LABELS: dict[BoardState, str] = {
     "active": "응시 중",
     "away": "자리 비움",

@@ -966,7 +966,7 @@ GET `/admin/vision/board` — 프론트는 `refreshSec`(5초)마다 부른다.
 }
 ```
 
-- `state` = `VISION_SESSIONS.board_state`. 판정 순서: 연결 끊김(두 heartbeat 중 하나라도 서버 수신 후 30초 초과, 첫 수신 전은 `opened_at`부터) → 카메라 오류 → 추론 장애(마지막 정상 추론 결과가 15초 넘게 갱신되지 않음) → 자리 비움(서버가 기록한 `absent` 전이 후 10초 이상) → 응시 중.
+- `state` = `VISION_SESSIONS.board_state`. 판정 순서: 연결 끊김(두 heartbeat 중 하나라도 서버 수신 후 30초 초과, 첫 수신 전은 `opened_at`부터) → 카메라 오류 → 추론 장애(마지막 정상 추론 결과가 15초 넘게 갱신되지 않음) → 자리 비움(서버가 기록한 `absent` 전이 후 7초 이상) → 응시 중.
 - `lastHeartbeatAt` = 두 heartbeat 중 오래된 시각. 아직 수신하지 않은 heartbeat와 첫 추론 전의 `lastInferenceAt` 표시에는 `opened_at`을 사용한다. `events`는 최근 상태 전이 최대 30건이다.
 - 상태 판정과 이벤트 기록은 서버의 5초 작업자가 수행한다. 연결 끊김은 마지막 수신 후 35초 이내 화면 표시를 목표로 한다. 관제는 과목별 자리 비움이 2명 이상인지 표시한다.
 - n8n/Slack 알림 전달과 엣지 벤치마크 지표는 연동 전이다. 현재 `alarm.channel`은 외부 알림 미연동을 표시하고 `models`는 빈 배열이다.
