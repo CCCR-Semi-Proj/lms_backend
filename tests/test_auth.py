@@ -1,6 +1,9 @@
 import json
 import asyncio
 import os
+import socket
+import subprocess
+import time
 import sys
 from argparse import Namespace
 from concurrent.futures import ThreadPoolExecutor
@@ -20,8 +23,9 @@ from alembic import command
 from alembic.config import Config
 from botocore.exceptions import ClientError
 from fastapi.testclient import TestClient
-from mcp import ClientSession, StdioServerParameters
-from mcp.client.stdio import stdio_client
+import httpx2
+from mcp import ClientSession
+from mcp.client.streamable_http import streamable_http_client
 from psycopg import sql
 from psycopg.rows import dict_row
 
@@ -1075,9 +1079,10 @@ def completed_quiz_unit(completion_units):
     return client, db, f"{unit_url}/quiz-sessions", headers
 
 
-def test_learning_history_mcp_stdio_enforces_scope_and_exam(completed_quiz_unit):
+def test_learning_history_mcp_http_enforces_request_scope_and_exam(completed_quiz_unit):
     _, db, _, _ = completed_quiz_unit
     db.execute("""
+        INSERT INTO course_memberships VALUES ('other', 'saa');
         INSERT INTO unit_quiz_sessions VALUES
             ('submitted-essay', 'learner', 'unit-1', 1, now(), now()),
             ('other-essay', 'other', 'unit-1', 1, now(), now());
@@ -1091,61 +1096,90 @@ def test_learning_history_mcp_stdio_enforces_scope_and_exam(completed_quiz_unit)
             ('theirs', 'other-essay', 'essay', 'other', 'other private answer', 0, 5, 0, 'graded', now(),
              '[{"rubricId":"rp","criterion":"Explain redundancy","points":5,"earned":0}]');
     """)
-    token = issue_access_token("learner")
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    url = f"http://127.0.0.1:{port}/mcp"
     program = (
-        "import os; from app.backend.auth import accounts; "
+        "import os, uvicorn; from app.backend.auth import accounts; "
         "accounts.AUTH_SCHEMA=os.environ['TEST_MCP_SCHEMA']; "
-        "from app.backend.learning_mcp.server import main; main()"
+        "uvicorn.run('app.backend.learning_mcp.server:app', host='127.0.0.1', "
+        "port=int(os.environ['TEST_MCP_PORT']), log_level='warning')"
     )
-    env = {key: value for key, value in os.environ.items() if key.startswith("PG") or key == "JWT_SECRET_KEY"}
-    env.update({"LMS_MCP_ACCESS_TOKEN": token, "TEST_MCP_SCHEMA": accounts.AUTH_SCHEMA})
-    params = StdioServerParameters(command=sys.executable, args=["-c", program], env=env)
+    env = os.environ.copy()
+    env.update({"TEST_MCP_SCHEMA": accounts.AUTH_SCHEMA, "TEST_MCP_PORT": str(port)})
+    process = subprocess.Popen([sys.executable, "-c", program], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        for _ in range(100):
+            try:
+                with httpx2.Client(trust_env=False) as check:
+                    if check.get(f"http://127.0.0.1:{port}/healthz").status_code == 200:
+                        break
+            except httpx2.ConnectError:
+                pass
+            if process.poll() is not None:
+                pytest.fail("MCP HTTP server exited during startup")
+            time.sleep(0.1)
+        else:
+            pytest.fail("MCP HTTP server did not start")
 
-    async def exercise():
-        async with stdio_client(params) as (reader, writer):
-            async with ClientSession(reader, writer) as session:
-                await session.initialize()
-                tools = await session.list_tools()
-                assert {tool.name for tool in tools.tools} == {
-                    "learning_history_get_completed_units", "learning_history_get_recent_attempts",
-                }
-                completed = await session.call_tool("learning_history_get_completed_units", {"course_id": "saa"})
-                assert not completed.is_error
-                assert completed.structured_content["units"] == [
-                    {"unitId": "unit-1", "title": "Network", "sortOrder": 1},
-                ]
-                attempts = await session.call_tool("learning_history_get_recent_attempts", {"course_id": "saa"})
-                assert not attempts.is_error
-                assert [item["attemptId"] for item in attempts.structured_content["attempts"]] == ["mine"]
-                assert attempts.structured_content["attempts"][0]["gradedItems"] == [
-                    {"rubricId": "rp", "criterion": "Explain redundancy", "points": 5, "earned": 2},
-                ]
-                assert "private" not in str(attempts.structured_content)
-                denied = await session.call_tool("learning_history_get_recent_attempts", {"course_id": "unknown"})
-                assert denied.is_error and "FORBIDDEN_COURSE" in str(denied.content)
-                invalid = await session.call_tool("learning_history_get_recent_attempts", {"course_id": "saa", "limit": 51})
-                assert invalid.is_error
-                spoofed = await session.call_tool(
-                    "learning_history_get_recent_attempts", {"course_id": "saa", "user_id": "other"},
-                )
-                assert [item["attemptId"] for item in spoofed.structured_content["attempts"]] == ["mine"]
-                db.execute("""
-                    INSERT INTO exam_sessions
-                        (exam_session_id, user_id, course_id, title, rules, status, started_at, ends_at)
-                    VALUES ('exam-mcp', 'learner', 'saa', 'Exam', 'Rules', 'in_progress', now(), now() + interval '1 hour')
-                """)
-                during_exam = await session.call_tool("learning_history_get_recent_attempts", {"course_id": "saa"})
-                assert during_exam.is_error and "EXAM_IN_PROGRESS" in str(during_exam.content)
-                db.execute("UPDATE exam_sessions SET status = 'submitted' WHERE exam_session_id = 'exam-mcp'")
-                db.execute("UPDATE users SET role = 'instructor' WHERE user_id = 'learner'")
-                wrong_role = await session.call_tool("learning_history_get_completed_units", {"course_id": "saa"})
-                assert wrong_role.is_error and "FORBIDDEN_ROLE" in str(wrong_role.content)
-                db.execute("UPDATE users SET role = 'learner' WHERE user_id = 'learner'")
-                db.execute("UPDATE users SET active = false WHERE user_id = 'learner'")
-                revoked = await session.call_tool("learning_history_get_completed_units", {"course_id": "saa"})
-                assert revoked.is_error and "INVALID_TOKEN" in str(revoked.content)
+        async def exercise():
+            async with httpx2.AsyncClient(trust_env=False, headers={"Authorization": f"Bearer {issue_access_token('learner')}"}) as http:
+                assert (await http.post(url, headers={"Authorization": "Bearer invalid"})).status_code == 401
+                assert (await http.post(url, headers={"Authorization": ""})).status_code == 401
+                assert (await http.post(url, headers={"Origin": "https://evil.example"})).status_code in (400, 403)
+                async with streamable_http_client(url, http_client=http) as (reader, writer):
+                    async with ClientSession(reader, writer) as session:
+                        await session.initialize()
+                        tools = await session.list_tools()
+                        assert {tool.name for tool in tools.tools} == {
+                            "learning_history_get_completed_units", "learning_history_get_recent_attempts",
+                        }
+                        completed = await session.call_tool("learning_history_get_completed_units", {"course_id": "saa"})
+                        assert not completed.is_error
+                        assert completed.structured_content["units"] == [
+                            {"unitId": "unit-1", "title": "Network", "sortOrder": 1},
+                        ]
+                        attempts = await session.call_tool("learning_history_get_recent_attempts", {"course_id": "saa"})
+                        assert not attempts.is_error
+                        assert [item["attemptId"] for item in attempts.structured_content["attempts"]] == ["mine"]
+                        assert attempts.structured_content["attempts"][0]["gradedItems"] == [
+                            {"rubricId": "rp", "criterion": "Explain redundancy", "points": 5, "earned": 2},
+                        ]
+                        assert "private" not in str(attempts.structured_content)
+                        denied = await session.call_tool("learning_history_get_recent_attempts", {"course_id": "unknown"})
+                        assert denied.is_error and "FORBIDDEN_COURSE" in str(denied.content)
+                        invalid = await session.call_tool("learning_history_get_recent_attempts", {"course_id": "saa", "limit": 51})
+                        assert invalid.is_error
+                        spoofed = await session.call_tool(
+                            "learning_history_get_recent_attempts", {"course_id": "saa", "user_id": "other"},
+                        )
+                        assert [item["attemptId"] for item in spoofed.structured_content["attempts"]] == ["mine"]
+                        # Change credentials on the same client; no session identity may leak.
+                        http.headers["Authorization"] = f"Bearer {issue_access_token('other')}"
+                        other = await session.call_tool("learning_history_get_recent_attempts", {"course_id": "saa"})
+                        assert not other.is_error
+                        assert [item["attemptId"] for item in other.structured_content["attempts"]] == ["theirs"]
+                        http.headers["Authorization"] = f"Bearer {issue_access_token('learner')}"
+                        db.execute("""
+                            INSERT INTO exam_sessions
+                                (exam_session_id, user_id, course_id, title, rules, status, started_at, ends_at)
+                            VALUES ('exam-mcp', 'learner', 'saa', 'Exam', 'Rules', 'in_progress', now(), now() + interval '1 hour')
+                        """)
+                        during_exam = await session.call_tool("learning_history_get_recent_attempts", {"course_id": "saa"})
+                        assert during_exam.is_error and "EXAM_IN_PROGRESS" in str(during_exam.content)
+                        db.execute("UPDATE exam_sessions SET status = 'submitted' WHERE exam_session_id = 'exam-mcp'")
+                        db.execute("UPDATE users SET role = 'instructor' WHERE user_id = 'learner'")
+                        wrong_role = await session.call_tool("learning_history_get_completed_units", {"course_id": "saa"})
+                        assert wrong_role.is_error and "FORBIDDEN_ROLE" in str(wrong_role.content)
+                        db.execute("UPDATE users SET role = 'learner', active = false WHERE user_id = 'learner'")
+                        revoked = await session.call_tool("learning_history_get_completed_units", {"course_id": "saa"})
+                        assert revoked.is_error and "INVALID_TOKEN" in str(revoked.content)
 
-    asyncio.run(exercise())
+        asyncio.run(exercise())
+    finally:
+        process.terminate()
+        process.wait(timeout=10)
 
 
 def test_start_quiz_prioritizes_unmastered_active_questions_and_saves_public_items(completed_quiz_unit):

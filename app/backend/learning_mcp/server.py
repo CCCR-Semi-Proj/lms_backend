@@ -1,14 +1,20 @@
-"""Stdio MCP server bound to one authenticated learner's access token."""
+"""Streamable HTTP MCP server for authenticated learners."""
 
 import os
 from typing import Annotated
 
 import psycopg
+import uvicorn
 from jwt import InvalidTokenError
-from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
+from mcp.server.transport_security import TransportSecuritySettings
 from psycopg.rows import dict_row
 from pydantic import BaseModel, Field, StringConstraints
+from starlette.requests import Request
+from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.responses import JSONResponse
+from starlette.routing import Route
 
 from app.backend.auth.accounts import use_auth_schema
 from app.backend.auth.security import read_access_token
@@ -51,12 +57,24 @@ class RecentAttempts(BaseModel):
     attempts: list[Attempt]
 
 
-def create_server(access_token: str) -> MCPServer:
+def bearer_token(headers) -> str:
+    values = headers.getlist("authorization")
+    if len(values) != 1:
+        raise InvalidTokenError("Missing or ambiguous bearer token")
+    scheme, separator, token = values[0].partition(" ")
+    if not separator or scheme.lower() != "bearer" or not token or token.strip() != token:
+        raise InvalidTokenError("Invalid bearer token")
+    return token
+
+
+def create_server() -> MCPServer:
     server = MCPServer("lms-learning-history")
 
-    def authorize(db: psycopg.Connection, course_id: str, *, check_exam: bool = False) -> str:
+    def authorize(db: psycopg.Connection, course_id: str, ctx: Context, *, check_exam: bool = False) -> str:
         try:
-            user_id = read_access_token(access_token)
+            if ctx.headers is None:
+                raise InvalidTokenError("HTTP authorization required")
+            user_id = read_access_token(bearer_token(ctx.headers))
         except InvalidTokenError:
             raise ToolError("INVALID_TOKEN: 인증이 필요합니다.") from None
         use_auth_schema(db)
@@ -81,11 +99,11 @@ def create_server(access_token: str) -> MCPServer:
         return user_id
 
     @server.tool(name="learning_history_get_completed_units")
-    def completed_units(course_id: CourseId) -> CompletedUnits:
+    def completed_units(course_id: CourseId, ctx: Context) -> CompletedUnits:
         """List the authenticated learner's completed units for an enrolled course."""
         try:
             with psycopg.connect(row_factory=dict_row, connect_timeout=5) as db:
-                user_id = authorize(db, course_id)
+                user_id = authorize(db, course_id, ctx)
                 rows = read_unit_summaries(db, user_id, course_id)
                 return CompletedUnits(courseId=course_id, units=[
                     CompletedUnit(unitId=row["id"], title=row["title"], sortOrder=row["sortOrder"])
@@ -96,12 +114,12 @@ def create_server(access_token: str) -> MCPServer:
 
     @server.tool(name="learning_history_get_recent_attempts")
     def recent_attempts(
-        course_id: CourseId, limit: Annotated[int, Field(strict=True, ge=1, le=50)] = 10,
+        course_id: CourseId, ctx: Context, limit: Annotated[int, Field(strict=True, ge=1, le=50)] = 10,
     ) -> RecentAttempts:
         """List the learner's recent submitted essay grading items, excluding answer text."""
         try:
             with psycopg.connect(row_factory=dict_row, connect_timeout=5) as db:
-                user_id = authorize(db, course_id, check_exam=True)
+                user_id = authorize(db, course_id, ctx, check_exam=True)
                 rows = db.execute(
                     """
                     SELECT a.attempt_id, u.unit_id, u.title, a.submitted_at,
@@ -131,12 +149,55 @@ def create_server(access_token: str) -> MCPServer:
     return server
 
 
+def create_app():
+    server = create_server()
+    hosts = os.environ.get(
+        "LMS_MCP_ALLOWED_HOSTS",
+        "127.0.0.1:*,localhost:*,mcp,mcp:*,mcp.lms,mcp.lms:*,mcp.lms.svc,mcp.lms.svc:*,mcp.lms.svc.cluster.local,mcp.lms.svc.cluster.local:*",
+    )
+    allowed_hosts = [host.strip() for host in hosts.split(",") if host.strip()]
+    if not allowed_hosts:
+        raise ValueError("LMS_MCP_ALLOWED_HOSTS must contain at least one host")
+    app = server.streamable_http_app(
+        stateless_http=True, json_response=True,
+        transport_security=TransportSecuritySettings(
+            allowed_hosts=allowed_hosts, allowed_origins=[],
+        ),
+    )
+
+    async def health(request: Request):
+        return JSONResponse({"status": "ok"})
+
+    async def ready(request: Request):
+        try:
+            with psycopg.connect(connect_timeout=2, options="-c statement_timeout=2000", autocommit=True) as db:
+                db.execute("SELECT 1")
+        except psycopg.Error:
+            return JSONResponse({"status": "unavailable"}, status_code=503)
+        return JSONResponse({"status": "ok"})
+
+    app.routes.extend([Route("/healthz", health), Route("/readyz", ready)])
+
+    async def authenticate(request: Request, call_next):
+        if request.url.path in ("/healthz", "/readyz"):
+            return await call_next(request)
+        try:
+            read_access_token(bearer_token(request.headers))
+        except InvalidTokenError:
+            return JSONResponse(
+                {"error": "INVALID_TOKEN"}, status_code=401, headers={"WWW-Authenticate": "Bearer"},
+            )
+        return await call_next(request)
+
+    app.add_middleware(BaseHTTPMiddleware, dispatch=authenticate)
+    return app
+
+
+app = create_app()
+
+
 def main() -> None:
-    # Remove the token from the process environment after binding it to this session.
-    token = os.environ.pop("LMS_MCP_ACCESS_TOKEN", "")
-    if not token:
-        raise SystemExit("LMS_MCP_ACCESS_TOKEN is required")
-    create_server(token).run(transport="stdio")
+    uvicorn.run(app, host="0.0.0.0", port=8080)
 
 
 if __name__ == "__main__":
