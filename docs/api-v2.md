@@ -891,6 +891,8 @@ GET `/admin/models/settings`
   "configVersion": 3,
   "features": [
     { "feature": "tutor", "label": "AI 튜터", "model": "bedrock/claude-sonnet" },
+    { "feature": "tutor_rewrite", "label": "튜터 질문 재작성", "model": null },
+    { "feature": "tutor_rerank", "label": "튜터 근거 재정렬", "model": null },
     { "feature": "grader", "label": "서술형 채점·재평가", "model": "bedrock/claude-sonnet" },
     { "feature": "fp_judge", "label": "오탐 판정", "model": "bedrock/claude-haiku" },
     { "feature": "quiz_gen", "label": "문항 출제", "model": "bedrock/claude-haiku" }
@@ -905,7 +907,7 @@ GET `/admin/models/settings`
 | 필드 | ERD |
 | --- | --- |
 | `configVersion`, `perLearnerDailyTokenLimit`, `dailyBudgetUsd` | 최신 MODEL_CONFIGS |
-| `features` | 그 버전의 FEATURE_MODELS |
+| `features` | 여섯 기능 전체와 해당 버전의 FEATURE_MODELS. 미설정 기능의 `model`은 `null` |
 | `availableModels` | LLM_MODELS (`input_per_1k_usd`, `output_per_1k_usd`) |
 | `todaySpendUsd` (계산) | 한국 시간 기준 오늘 기록된 LLM_USAGE `cost_usd` 합 |
 
@@ -913,7 +915,7 @@ PUT `/admin/models/settings` — `{ features?: [{ feature, model }], perLearnerD
 
 **용도**: 기능별 모델과 학습자별 사용량 상한을 바꾼다. 새 설정 버전으로 저장된다.
 
-저장된 설정이 없으면 조회 응답의 버전은 0이고 기능별 배정 목록은 비어 있다. 첫 저장에는 학습자별 토큰 상한이 필요하다. 생략한 기능 배정과 기존 일 예산은 새 버전에 이어받는다.
+저장된 설정이 없으면 조회 응답의 버전은 0이고 여섯 기능의 모델이 모두 `null`이다. PUT 응답도 같은 형식이다. 첫 저장에는 학습자별 토큰 상한이 필요하다. PUT의 `model`에는 등록된 모델 ID를 지정하고 `null`은 전달할 수 없다. 생략한 기능 배정과 기존 일 예산은 새 버전에 이어받는다.
 
 ### 10.5 감사 로그 (AUDIT_LOGS)
 

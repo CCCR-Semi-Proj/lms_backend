@@ -2584,7 +2584,14 @@ def test_model_settings_initializes_and_saves_only_valid_versions(model_settings
     assert client.put(url, headers=learner, json={"perLearnerDailyTokenLimit": 1}).status_code == 403
     empty = client.get(url, headers=admin).json()
     assert empty == {
-        "configVersion": 0, "features": [], "perLearnerDailyTokenLimit": 0, "dailyBudgetUsd": 0, "todaySpendUsd": 0,
+        "configVersion": 0, "features": [
+            {"feature": "tutor", "label": "AI 튜터", "model": None},
+            {"feature": "tutor_rewrite", "label": "튜터 질문 재작성", "model": None},
+            {"feature": "tutor_rerank", "label": "튜터 근거 재정렬", "model": None},
+            {"feature": "grader", "label": "서술형 채점·재평가", "model": None},
+            {"feature": "fp_judge", "label": "오탐 판정", "model": None},
+            {"feature": "quiz_gen", "label": "문항 출제", "model": None},
+        ], "perLearnerDailyTokenLimit": 0, "dailyBudgetUsd": 0, "todaySpendUsd": 0,
         "availableModels": [
             {"id": "model-a", "provider": "provider-a", "inputPer1k": 0.001, "outputPer1k": 0.002},
             {"id": "model-b", "provider": "provider-b", "inputPer1k": 0.003, "outputPer1k": 0.006},
@@ -2594,6 +2601,7 @@ def test_model_settings_initializes_and_saves_only_valid_versions(model_settings
         ({}, "INVALID_MODEL_SETTINGS"),
         ({"perLearnerDailyTokenLimit": -1}, "INVALID_MODEL_SETTINGS"),
         ({"perLearnerDailyTokenLimit": 100, "features": [{"feature": "tutor", "model": "unknown"}]}, "UNKNOWN_MODEL"),
+        ({"perLearnerDailyTokenLimit": 100, "features": [{"feature": "tutor", "model": None}]}, "INVALID_MODEL_SETTINGS"),
         ({"perLearnerDailyTokenLimit": 100, "features": [
             {"feature": "tutor", "model": "model-a"}, {"feature": "tutor", "model": "model-b"},
         ]}, "INVALID_MODEL_SETTINGS"),
@@ -2609,13 +2617,17 @@ def test_model_settings_initializes_and_saves_only_valid_versions(model_settings
     })
     assert first.status_code == 200, first.text
     assert first.json()["configVersion"] == 1
-    assert first.json()["features"] == [{"feature": "tutor", "label": "AI 튜터", "model": "model-a"}]
+    assert first.json()["features"] == [
+        {**feature, "model": "model-a"} if feature["feature"] == "tutor" else feature
+        for feature in empty["features"]
+    ]
     second = client.put(url, headers=admin, json={"features": [{"feature": "grader", "model": "model-b"}]})
     assert second.status_code == 200, second.text
     assert second.json()["configVersion"] == 2
     assert second.json()["perLearnerDailyTokenLimit"] == 100
     assert [(row["feature"], row["model"]) for row in second.json()["features"]] == [
-        ("tutor", "model-a"), ("grader", "model-b"),
+        ("tutor", "model-a"), ("tutor_rewrite", None), ("tutor_rerank", None),
+        ("grader", "model-b"), ("fp_judge", None), ("quiz_gen", None),
     ]
     assert client.get(url, headers=admin).json() == second.json()
     assert db.execute("SELECT config_version, feature, model_id FROM feature_models ORDER BY config_version, feature").fetchall() == [
@@ -2640,6 +2652,7 @@ def test_model_settings_accepts_the_tutor_search_features(model_settings_admin):
     assert saved.status_code == 200, saved.text
     assert {f["feature"]: (f["label"], f["model"]) for f in saved.json()["features"]} == {
         "tutor": ("AI 튜터", "model-a"), "tutor_rewrite": ("튜터 질문 재작성", "model-a"), "tutor_rerank": ("튜터 근거 재정렬", "model-b"),
+        "grader": ("서술형 채점·재평가", None), "fp_judge": ("오탐 판정", None), "quiz_gen": ("문항 출제", None),
     }
 
 

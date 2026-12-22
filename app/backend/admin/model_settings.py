@@ -62,9 +62,8 @@ def read_model_settings(db: AuthDatabase, config: StoredModelSettings) -> ModelS
     return ModelSettings.model_validate({
         **config.model_dump(exclude={"featureModels"}),
         "features": [
-            {"feature": feature, "label": label, "model": config.featureModels[feature]}
+            {"feature": feature, "label": label, "model": config.featureModels.get(feature)}
             for feature, label in FEATURE_LABELS.items()
-            if feature in config.featureModels
         ],
         "availableModels": models,
         "todaySpendUsd": usage["spend"],
