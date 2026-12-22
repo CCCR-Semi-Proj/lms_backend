@@ -1,4 +1,4 @@
-# main에 합쳐지면 api 이미지를 ECR lms/api에 올리고 lms_infra의 api.image.tag를 갱신한다.
+# main에 합쳐지면 api·mcp 이미지를 ECR lms/api·lms/mcp에 올리고 lms_infra의 api·mcp.image.tag를 갱신한다.
 # embedder(Lambda)는 핸들러가 있고 관련 경로가 바뀌었을 때만 올리고 함수 이미지를 바꾼다.
 name: release
 
@@ -42,6 +42,17 @@ jobs:
             echo "이미 있음: $IMAGE:$TAG"
           else
             docker build -t "$IMAGE:$TAG" .
+            docker push "$IMAGE:$TAG"
+          fi
+
+      - name: lms/mcp 빌드·push
+        env:
+          IMAGE: ${{ steps.ecr.outputs.registry }}/lms/mcp
+        run: |
+          if docker manifest inspect "$IMAGE:$TAG" >/dev/null 2>&1; then
+            echo "이미 있음: $IMAGE:$TAG"
+          else
+            docker build -f Dockerfile.mcp -t "$IMAGE:$TAG" .
             docker push "$IMAGE:$TAG"
           fi
 
@@ -93,9 +104,9 @@ jobs:
           # 숫자로만 된 해시가 YAML 숫자로 바뀌지 않게 큰따옴표로 쓴다.
           # 배포 시각(UTC)은 관리자 "시스템 상태" 화면에 보인다(LMS_DEPLOYED_AT).
           DEPLOYED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ) \
-            yq -i '.api.image.tag = strenv(TAG) | .api.image.tag style="double" | .api.deployedAt = strenv(DEPLOYED_AT) | .api.deployedAt style="double"' envs/values-aws.yaml
+            yq -i '.api.image.tag = strenv(TAG) | .api.image.tag style="double" | .mcp.image.tag = strenv(TAG) | .mcp.image.tag style="double" | .api.deployedAt = strenv(DEPLOYED_AT) | .api.deployedAt style="double"' envs/values-aws.yaml
           if git diff --quiet; then echo "변경 없음"; exit 0; fi
-          git commit -qam "release(api): ${TAG}"
+          git commit -qam "release(api,mcp): ${TAG}"
           for i in 1 2 3; do
             git push origin HEAD:main && exit 0
             echo "push 실패($i/3), rebase 후 재시도"
