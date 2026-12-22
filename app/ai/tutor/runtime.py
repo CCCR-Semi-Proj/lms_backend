@@ -275,6 +275,25 @@ def _record_usage(
     return cost
 
 
+def has_model_and_checkers(ctx: HarnessContext, runtime: TutorRuntime) -> bool:
+    """답을 만들고 내보내는 데 필요한 모델과 검사기가 있는가."""
+    return not (
+        runtime.llm_for_model is None
+        or runtime.input_policy is None
+        or runtime.semantic_checker is None
+        or (ctx.is_exam and (runtime.exam_semantic_checker is None or ctx.exam_question_id is None))
+    )
+
+
+def tutor_ready(db: Connection, ctx: HarnessContext, runtime: TutorRuntime) -> bool:
+    """그래프를 돌리기 전의 확인. with_llm_guards로 검사기를 채운 runtime을 넘긴다.
+
+    생성 직전에만 확인하면 근거를 찾지 못한 질문은 생성을 건너뛰고 출력 검사로 가서, 설정 누락이
+    '차단'으로 기록된다.
+    """
+    return has_model_and_checkers(ctx, runtime) and "tutor" in configured_features(db)
+
+
 class MeteredTutorModel:
     def __init__(self, db: Connection, ctx: HarnessContext, runtime: TutorRuntime) -> None:
         self.db = db
@@ -284,12 +303,7 @@ class MeteredTutorModel:
 
     def generate(self, *, prompt: str, question: str, chunks: Sequence[Chunk], max_output_tokens: int) -> LLMReply:
         runtime = self.runtime
-        if (
-            runtime.llm_for_model is None
-            or runtime.input_policy is None
-            or runtime.semantic_checker is None
-            or (self.ctx.is_exam and (runtime.exam_semantic_checker is None or self.ctx.exam_question_id is None))
-        ):
+        if not has_model_and_checkers(self.ctx, runtime):
             raise TutorModelError("Tutor model or policy unavailable")
         config = _feature_model(self.db, "tutor")
         if config is None:

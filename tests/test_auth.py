@@ -626,6 +626,25 @@ def test_block_report_reaches_the_instructor_when_the_model_keeps_failing(exam_c
     assert (report["status"], report["aiClassification"]["label"]) == ("pending_instructor", "undecided")
 
 
+@pytest.mark.parametrize("configured", ["nothing", "other_feature"])
+def test_tutor_without_its_model_is_unavailable_instead_of_blocked(exam_course_pool, configured):
+    client, db, headers = exam_course_pool
+    with db.transaction():
+        seed_initial_rules(db, now=datetime.now(timezone.utc), request_id="req-not-ready")
+        if configured == "other_feature":
+            db.execute("INSERT INTO model_configs VALUES (1, 20000, 30)")
+    seed_tutor_documents(db)
+
+    # 관련 자료가 없는 질문(not_found 경로)과 있는 질문(생성 경로) 모두
+    for message in ("zzzz qqqq", "Routing table"):
+        response = client.post(TUTOR_ASK, headers=headers, json={
+            "courseId": "saa", "mode": "study", "unitId": "unit-2", "message": message,
+        })
+        assert (response.status_code, response.json()["code"]) == (503, "TUTOR_UNAVAILABLE")
+    assert db.execute("SELECT count(*) FROM harness_events").fetchone() == (0,)
+    assert db.execute("SELECT count(*) FROM tutor_turns").fetchone() == (0,)
+
+
 def test_login_and_me_reflect_current_course_membership(auth):
     client, db, _ = auth
     response = client.post(LOGIN, json={"email": LEARNER_EMAIL, "password": PASSWORD})
