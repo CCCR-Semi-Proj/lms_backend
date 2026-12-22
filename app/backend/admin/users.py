@@ -1,6 +1,9 @@
-from app.backend.admin.schemas import AdminUser, UpdateUser
+from secrets import token_hex
+
+from app.backend.admin.schemas import AdminUser, CreateUser, UpdateUser
 from app.backend.auth.accounts import AuthDatabase
 from app.backend.auth.router import unauthorized
+from app.backend.auth.security import password_hash
 from app.backend.errors import ApiError
 
 
@@ -39,6 +42,29 @@ def replace_user_courses(db: AuthDatabase, user_id: str, course_ids: list[str]) 
         """,
         (user_id, course_ids),
     )
+
+
+def create_user(db: AuthDatabase, admin_id: str, body: CreateUser) -> AdminUser:
+    actor = db.execute(
+        "SELECT role, active FROM users WHERE user_id = %s FOR NO KEY UPDATE", (admin_id,),
+    ).fetchone()
+    if actor is None or not actor["active"]:
+        raise unauthorized()
+    if actor["role"] != "admin":
+        raise ApiError(403, "FORBIDDEN_ROLE", "이 작업은 관리자 역할만 할 수 있습니다.")
+    user_id = f"usr-{token_hex(16)}"
+    created = db.execute(
+        """
+        INSERT INTO users (user_id, email, name, role, password_hash)
+        VALUES (%s, %s, %s, %s, %s)
+        ON CONFLICT (email) DO NOTHING RETURNING user_id
+        """,
+        (user_id, body.email, body.name, body.role, password_hash.hash(body.password)),
+    ).fetchone()
+    if created is None:
+        raise ApiError(409, "EMAIL_ALREADY_EXISTS", "이미 사용 중인 이메일입니다.")
+    replace_user_courses(db, user_id, sorted(set(body.courseIds)))
+    return read_admin_users(db, user_id)[0]
 
 
 def update_user(

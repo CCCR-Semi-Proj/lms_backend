@@ -2111,6 +2111,30 @@ def test_admin_system_status_reads_selected_pods_and_node_zones(managed_users, m
     assert fallback.json()["services"][0]["replicas"] == {"ready": 1, "desired": None}
 
 
+@pytest.mark.parametrize("role", ["learner", "instructor"])
+def test_admin_creates_user_with_courses_and_login(managed_users, role):
+    client, db, admin, learner = managed_users
+    url = "/api/admin/users"
+    payload = {"name": "New User", "email": f"{role}@example.test", "password": "temporary-pass", "role": role,
+               "courseIds": ["bbb", "saa", "bbb"]}
+    assert client.post(url, json=payload).status_code == 401
+    assert client.post(url, headers=learner, json=payload).status_code == 403
+    assert client.post(url, headers=admin, json={**payload, "role": "admin"}).status_code == 400
+    assert client.post(url, headers=admin, json={**payload, "courseIds": ["missing"]}).json()["code"] == "INVALID_COURSE"
+    assert db.execute("SELECT count(*) FROM users WHERE email = %s", (payload["email"],)).fetchone() == (0,)
+    response = client.post(url, headers=admin, json=payload)
+    assert response.status_code == 201, response.text
+    result = response.json()
+    assert result["role"] == role and result["courseIds"] == ["bbb", "saa"]
+    assert "password" not in response.text
+    assert client.post(url, headers=admin, json=payload).json()["code"] == "EMAIL_ALREADY_EXISTS"
+    login = client.post("/api/auth/login", json={"email": payload["email"], "password": payload["password"]})
+    assert login.status_code == 200, login.text
+    audit = db.execute("SELECT action, after_data FROM audit_logs WHERE target_id = %s", (result["id"],)).fetchone()
+    assert audit == ("user.create", {"role": role, "active": True, "courseIds": ["bbb", "saa"]})
+    assert payload["password"] not in str(audit)
+
+
 def test_admin_user_management_validates_changes_and_updates_existing_access(managed_users):
     client, db, admin, learner = managed_users
     users_url = "/api/v1/admin/users"

@@ -22,6 +22,7 @@ from app.backend.admin.schemas import (
     AdminUser,
     AuditLog,
     ContentDocument,
+    CreateUser,
     CreateUnit,
     HarnessRule,
     HarnessRuleVersion,
@@ -38,7 +39,7 @@ from app.backend.admin.schemas import (
     UpdateUser,
 )
 from app.backend.admin.system_status import SystemStatus, read_system_status
-from app.backend.admin.users import read_admin_users, update_user
+from app.backend.admin.users import create_user, read_admin_users, update_user
 from app.backend.auth.accounts import AuthDatabase, User
 from app.backend.auth.router import get_current_user
 from app.backend.errors import ApiError, ApiErrorBody, ApiRoute, get_request_id
@@ -57,7 +58,7 @@ class ContentRoute(ApiRoute):
             except RequestValidationError as exc:
                 if self.path.endswith("/sections:import"):
                     error = ApiError(400, "INVALID_SECTION", "섹션의 키, 제목, 종류 및 본문을 확인하세요.")
-                elif self.path.endswith("/users/{user_id}"):
+                elif self.path.endswith("/users/{user_id}") or (self.path.endswith("/users") and request.method == "POST"):
                     error = ApiError(400, "INVALID_USER", "계정 역할, 활성 상태 및 과목 목록을 확인하세요.")
                 elif self.path.endswith("/models/settings"):
                     error = ApiError(400, "INVALID_MODEL_SETTINGS", "기능별 모델과 일일 토큰 상한을 확인하세요.")
@@ -117,6 +118,19 @@ def audit_change(
 @router.get("/users", response_model=list[AdminUser], response_model_exclude_none=True)
 def list_users(admin: Admin, db: AuthDatabase) -> list[AdminUser]:
     return read_admin_users(db)
+
+
+@router.post("/users", status_code=201, response_model=AdminUser, response_model_exclude_none=True,
+             responses={400: {"model": ApiErrorBody}, 409: {"model": ApiErrorBody}})
+def post_user(body: CreateUser, admin: Admin, db: AuthDatabase, request: Request) -> AdminUser:
+    with db.transaction():
+        created = create_user(db, admin.id, body)
+        audit_change(
+            db, admin, request, "user.create", created.id, None,
+            created.model_dump(include={"role", "active", "courseIds"}), target_type="user",
+        )
+    db.commit()
+    return created
 
 
 @router.get("/permissions", response_model=list[RolePermission])
