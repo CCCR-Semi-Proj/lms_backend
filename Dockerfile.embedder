@@ -1,5 +1,7 @@
 # embedder 이미지: S3 → SQS → Lambda 임베딩 함수(컨테이너 이미지 Lambda).
-FROM public.ecr.aws/lambda/python:3.11.2026.12.18.06
+# 3.11 Lambda 이미지는 Amazon Linux 2(glibc 2.26)라 tiktoken·numpy·litellm의 배포본(manylinux_2_28)을 설치하지 못한다.
+# 3.12 이미지는 Amazon Linux 2023(glibc 2.34)이다.
+FROM public.ecr.aws/lambda/python:3.12.2026.12.18.06
 RUN pip install --no-cache-dir uv==0.13.17
 COPY pyproject.toml uv.lock /tmp/build/
 RUN cd /tmp/build \

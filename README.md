@@ -192,6 +192,18 @@ uv run --locked python -m app.backend.admin.content_worker --local-embeddings --
 
 DB 커밋 결과가 불확실하거나 S3 응답이 유실된 경우에는 DB에 연결되지 않은 S3 버전이 남을 수 있습니다. 정리할 때는 먼저 `document_versions`의 `s3_bucket`, `s3_key`, `s3_version_id`를 대조해 해당 버전의 참조 여부를 확인합니다.
 
+### 문서 처리 Lambda
+
+AWS에서는 `content_worker` 대신 Lambda(`app/ai/rag/lambda_handler.py`, `Dockerfile.embedder`)가 업로드 문서를 처리합니다. S3 업로드 알림이 SQS를 거쳐 함수를 부르고, 함수는 알림의 버킷·키·버전 ID로 `document_versions` 행을 찾아 워커와 같은 처리를 합니다.
+
+| 환경 변수 | 값 |
+|---|---|
+| `DB_SECRET_ARN` | DB 접속 비밀값(`username`, `password`, `host`, `port`, `dbname`) |
+| `OPENAI_SECRET_ARN` | `{"OPENAI_API_KEY": "..."}` |
+| `PGHOST`, `PGDATABASE`, `PGOPTIONS`, `LMS_EMBEDDING_MODEL`, `LMS_EMBEDDING_DIMENSION`, `LMS_CHUNK_*` | api와 같은 값 |
+
+문서 처리에 실패하면 버전이 `failed`로 남습니다. 관리자 재처리는 S3 알림을 만들지 않으므로, 지금은 재처리하려면 `content_worker`를 실행하거나 같은 문서를 다시 업로드해야 합니다.
+
 ### 임베딩 설정
 
 튜터 API와 문서 작업자는 같은 환경 변수로 임베딩 모델을 정합니다. 설정이 없으면 튜터 API는 503(`TUTOR_UNAVAILABLE`)을 돌려주고 작업자는 시작하지 않습니다.
