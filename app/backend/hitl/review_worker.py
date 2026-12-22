@@ -1,7 +1,7 @@
 """승인 작업 워커.
 
-이의신청(review_appeal, resume_appeal)은 LangGraph 그래프(app.ai.appeal.graph)를 진행시키고,
-차단 신고 재개(resume_block_report)는 결정을 DB에 반영한다.
+이의신청(review_appeal, resume_appeal)과 차단 신고(classify_block_report, resume_block_report)는
+각각의 LangGraph 그래프(app.ai.appeal.graph, app.ai.fp_judge.graph)를 진행시킨다.
 """
 
 import argparse
@@ -11,9 +11,11 @@ from time import sleep
 import psycopg
 from psycopg.rows import dict_row
 
-from app.ai.appeal.graph import AppealRuntime, ReviewUnavailable, run_appeal_job
+from app.ai.appeal.graph import AppealRuntime, run_appeal_job
+from app.ai.fp_judge.graph import ReportRuntime, run_report_job
+from app.ai.hitl import ReviewUnavailable
 from app.backend.auth.accounts import AuthDatabase, use_auth_schema
-from app.backend.hitl.resume import ResumeDataError, resume_block_report
+from app.backend.hitl.resume import ResumeDataError
 from app.backend.hitl.rule_review import ReviewDataError
 
 LOG = logging.getLogger(__name__)
@@ -24,7 +26,9 @@ MAX_ATTEMPTS = 6
 RETRY_SECONDS = 20
 
 
-def process_next_hitl_job(db: AuthDatabase, runtime: AppealRuntime | None = None) -> bool:
+def process_next_hitl_job(
+    db: AuthDatabase, runtime: AppealRuntime | None = None, report_runtime: ReportRuntime | None = None,
+) -> bool:
     # 작업 행의 잠금을 처리 내내 쥔다. 같은 작업(thread_id)을 두 워커가 동시에 진행하지 않고,
     # 워커가 죽으면 잠금이 풀려 다른 파드가 체크포인트에서 이어 간다. 업무 데이터는 그래프의 노드가 따로 저장한다.
     with db.transaction():
@@ -32,7 +36,7 @@ def process_next_hitl_job(db: AuthDatabase, runtime: AppealRuntime | None = None
         job = db.execute(
             """
             SELECT job_type, subject_id, thread_id, payload, request_id, attempts FROM workflow_jobs
-            WHERE job_type IN ('review_appeal', 'resume_appeal', 'resume_block_report')
+            WHERE job_type IN ('review_appeal', 'resume_appeal', 'classify_block_report', 'resume_block_report')
                 AND status IN ('queued', 'retryable_failed')
                 AND (next_retry_at IS NULL OR next_retry_at <= now())
             ORDER BY created_at, subject_id
@@ -44,13 +48,11 @@ def process_next_hitl_job(db: AuthDatabase, runtime: AppealRuntime | None = None
 
         status, error, retry_after = "succeeded", None, None
         try:
-            if job["job_type"] == "resume_block_report":
-                with db.transaction():
-                    resume_block_report(db, job)
+            allow_fallback = job["attempts"] + 1 >= LLM_ATTEMPTS
+            if job["job_type"] in ("classify_block_report", "resume_block_report"):
+                run_report_job(job, runtime=report_runtime or ReportRuntime(), allow_fallback=allow_fallback)
             else:
-                run_appeal_job(
-                    job, runtime=runtime or AppealRuntime(), allow_fallback=job["attempts"] + 1 >= LLM_ATTEMPTS,
-                )
+                run_appeal_job(job, runtime=runtime or AppealRuntime(), allow_fallback=allow_fallback)
         except (ReviewDataError, ResumeDataError) as exc:
             status, error = "needs_check", str(exc)
         except Exception as exc:

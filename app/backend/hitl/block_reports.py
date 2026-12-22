@@ -153,7 +153,13 @@ def read_block_reports(
         """,
         (instructor, instructor, user_id, user_id, report_id, report_id, decided, decided),
     ).fetchall()
-    return [BlockReport.model_validate(row) for row in rows]
+    reports = [BlockReport.model_validate(row) for row in rows]
+    if not instructor:
+        for report in reports:
+            # 시험 문항에 관한 AI 근거는 정답의 실마리가 될 수 있어 수강생에게 보이지 않는다
+            if report.context.mode == "exam":
+                report.aiClassification = None
+    return reports
 
 
 def _safe_reason(reason: str, actor: User) -> str:
@@ -163,7 +169,9 @@ def _safe_reason(reason: str, actor: User) -> str:
     return mask_secrets(mask_pii(reason, (actor.name,)).text)[0]
 
 
-def create_block_report(db: AuthDatabase, learner: User, body: CreateBlockReport) -> BlockReport:
+def create_block_report(
+    db: AuthDatabase, learner: User, body: CreateBlockReport, request_id: str,
+) -> BlockReport:
     context = db.execute(
         """
         SELECT original.mode, u.title AS "unitTitle", original.exam_session_id AS "examSessionId",
@@ -189,16 +197,26 @@ def create_block_report(db: AuthDatabase, learner: User, body: CreateBlockReport
     row = db.execute(
         """
         INSERT INTO block_reports (report_id, event_id, thread_id, reporter_reason,
-            context_snapshot, ai_classification, status, created_at)
-        VALUES (%s, %s, %s, %s, %s, %s, 'pending_instructor', clock_timestamp())
-        ON CONFLICT (event_id) DO NOTHING RETURNING report_id
+            context_snapshot, status, created_at)
+        VALUES (%s, %s, %s, %s, %s, 'ai_reviewing', clock_timestamp())
+        ON CONFLICT (event_id) DO NOTHING RETURNING report_id, thread_id, created_at
         """,
         (
             f"rpt-{identifier}", body.eventId, f"thr_report_{identifier}", safe_reason, Jsonb(snapshot),
-            Jsonb({"label": "undecided", "rationale": "담당 강사의 검토가 필요합니다."}),
         ),
     ).fetchone()
-    if row is None:
+    if row is not None:
+        db.execute(
+            """
+            INSERT INTO workflow_jobs (
+                job_type, subject_id, thread_id, status, payload, request_id, created_at, updated_at
+            )
+            VALUES ('classify_block_report', %s, %s, 'queued', %s, %s, %s, %s)
+            """,
+            (row["report_id"], row["thread_id"], Jsonb({"eventId": body.eventId}), request_id,
+             row["created_at"], row["created_at"]),
+        )
+    else:
         row = db.execute("SELECT report_id FROM block_reports WHERE event_id = %s", (body.eventId,)).fetchone()
     (report,) = read_block_reports(db, learner.id, report_id=row["report_id"])
     return report
