@@ -90,8 +90,10 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          # 숫자로만 된 해시가 YAML 숫자로 바뀌지 않게 큰따옴표로 쓴다
-          yq -i '.api.image.tag = strenv(TAG) | .api.image.tag style="double"' envs/values-aws.yaml
+          # 숫자로만 된 해시가 YAML 숫자로 바뀌지 않게 큰따옴표로 쓴다.
+          # 배포 시각(UTC)은 관리자 "시스템 상태" 화면에 보인다(LMS_DEPLOYED_AT).
+          DEPLOYED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ) \
+            yq -i '.api.image.tag = strenv(TAG) | .api.image.tag style="double" | .api.deployedAt = strenv(DEPLOYED_AT) | .api.deployedAt style="double"' envs/values-aws.yaml
           if git diff --quiet; then echo "변경 없음"; exit 0; fi
           git commit -qam "release(api): ${TAG}"
           for i in 1 2 3; do
