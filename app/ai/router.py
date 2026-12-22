@@ -24,6 +24,7 @@ from app.safety.harness.input_checks import mask_pii
 from app.safety.harness.output_checks import ExamQuestionFacts, check_output, mask_secrets
 from app.safety.harness.rules import RuleConfigError, RuleId, RuleSnapshot
 from app.safety.harness.store import load_daily_usage, load_rule_snapshot, save_event
+from app.tracing import new_trace_id
 
 router = APIRouter(
     tags=["tutor"],
@@ -219,7 +220,7 @@ def ask_tutor(
         raise ApiError(400, "INVALID_UNIT", "수강 과목의 단원을 선택하세요.")
     ctx = build_context(
         user_id=learner.id, course_id=body.courseId, feature=Feature.TUTOR, requested_mode=body.mode,
-        request_id=get_request_id(request), trace_id=token_hex(16), thread_id=thread_id,
+        request_id=get_request_id(request), trace_id=new_trace_id(), thread_id=thread_id,
         completed_unit_ids=[row["id"] for row in units if row["completed"]],
         active_exam=active, current_unit_id=body.unitId,
     )

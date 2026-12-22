@@ -12,6 +12,8 @@ from typing import Any
 import numpy as np
 from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_fixed
 
+from app.tracing import span
+
 _PROBE_TEXT = "dimension probe"
 
 
@@ -76,7 +78,8 @@ class LiteLLMEmbedder:
             kwargs["dimensions"] = self._requested_dimension
         if self._timeout is not None:
             kwargs["timeout"] = self._timeout
-        response = embed_fn(**kwargs)
+        with span("llm.embedding", **{"gen_ai.request.model": self.model, "batch_size": len(batch)}):
+            response = embed_fn(**kwargs)
         items = sorted(response.data, key=lambda item: _field(item, "index"))
         if len(items) != len(batch):
             raise ValueError(f"asked for {len(batch)} embeddings, got {len(items)}")

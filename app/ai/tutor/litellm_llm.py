@@ -10,6 +10,7 @@ from collections.abc import Callable, Sequence
 from typing import Any
 
 from app.ai.tutor.ports import Chunk, LLMReply
+from app.tracing import record_tokens, span
 
 TIMEOUT_SECONDS = 30
 _log = logging.getLogger(__name__)
@@ -26,18 +27,20 @@ class LiteLLMTutorModel:
             import litellm  # 불러오는 데 시간이 걸려 쓸 때 가져온다
 
             completion = litellm.completion
-        response = completion(
-            model=self.model,
-            messages=[{"role": "user", "content": prompt}],
-            max_completion_tokens=max_output_tokens,
-            response_format={"type": "json_object"},
-            temperature=0,
-            drop_params=True,  # 모델이 받지 않는 인자(추론 모델의 temperature 등)는 뺀다
-            timeout=TIMEOUT_SECONDS,
-            num_retries=0,
-            max_retries=0,
-        )
-        usage = getattr(response, "usage", None)
+        with span("llm.completion", **{"gen_ai.request.model": self.model}) as current:
+            response = completion(
+                model=self.model,
+                messages=[{"role": "user", "content": prompt}],
+                max_completion_tokens=max_output_tokens,
+                response_format={"type": "json_object"},
+                temperature=0,
+                drop_params=True,  # 모델이 받지 않는 인자(추론 모델의 temperature 등)는 뺀다
+                timeout=TIMEOUT_SECONDS,
+                num_retries=0,
+                max_retries=0,
+            )
+            usage = getattr(response, "usage", None)
+            record_tokens(current, usage)
         answer, cited = _parse(response.choices[0].message.content)
         return LLMReply(
             answer, cited, getattr(usage, "prompt_tokens", None), getattr(usage, "completion_tokens", None), self.model,
