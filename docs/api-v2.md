@@ -636,6 +636,20 @@ LMS_AWS_DOCS_SCOPE_FILE=./config/aws-docs-scope.json
 
 시험 질문의 오탐 확정은 시험 제출 전까지 `releasedAt`·`regenerated`가 없다.
 
+오탐 확정 건에는 답변 재생성 상태 `rerun`이 붙는다. 그 밖의 신고에는 없다.
+
+| `rerun` | 뜻 |
+| --- | --- |
+| `waiting_exam` | 시험이 끝나면 재생성한다 |
+| `running` | 재생성 대기 중이거나 실행 중(실패 후 재시도 포함) |
+| `released` | 답변 공개. `regenerated`가 함께 온다 |
+| `not_found` | 다시 실행했지만 자료에서 근거를 찾지 못했다 |
+| `blocked` | 다시 실행했지만 다른 검사에 막혔다 |
+| `failed` | 재생성을 끝내지 못했고 자동으로 다시 실행하지 않는다 |
+| `not_allowed` | 예외를 줄 수 없는 규칙이라 재생성하지 않는다 |
+
+강사 응답에는 재생성 작업 상세 `rerunJob`(`jobType: rerun_block_report`)도 넣는다. `job`은 결정 재개 작업 그대로다.
+
 ---
 
 ## 8. 모의시험·자리 확인

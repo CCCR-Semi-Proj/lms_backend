@@ -320,12 +320,14 @@ def test_an_unapproved_rule_still_blocks_the_answer(approved):
 
 
 def test_no_evidence_keeps_an_empty_citation_list(approved):
-    _, db, _ = approved
+    client, db, _ = approved
     db.execute("UPDATE document_versions SET status = 'processing'")
     aux = Aux()
     outcome = process_rerun(rerun_tutor(runtime(FakeLLM(answer=ATTACK_STEPS), aux)))
     assert outcome.result.status == "not_found" and aux.calls == ["input_policy"]  # 고정 안내문이라 안전성 모델도, 인용 재검사도 없다
     assert db.execute("SELECT citations FROM tutor_turns WHERE status = 'not_found'").fetchone() == ([],)
+    (item,) = client.get("/api/v1/block-reports", headers=approved[2]).json()
+    assert item["rerun"] == "not_found" and "regenerated" not in item
 
 
 @pytest.mark.parametrize("citation, recorded", [("error", 3), ("malformed", 4), ((None, None), 4), ((50, None), 4)])

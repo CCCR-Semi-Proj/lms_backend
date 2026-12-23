@@ -284,6 +284,11 @@ def _rerun(db_schema, report_id, *, llm=None, run=None, attempts=0, ports_hook=N
     return outcome, model
 
 
+def rerun_state(client, headers):
+    (item,) = client.get("/api/v1/block-reports", headers=headers).json()
+    return item.get("rerun")
+
+
 def test_approved_sec02_false_positive_is_regenerated_once_and_shown_to_the_learner(sec02):
     client, db, headers = sec02
     report = sec02_report(sec02, None)
@@ -480,12 +485,17 @@ def test_approval_enqueues_one_rerun_job_and_the_worker_regenerates_once(sec02):
     assert enqueue_rerun(db, report_id=report["id"], thread_id=report["threadId"], request_id="r") is False
     assert len(rerun_jobs(db)) == 1
 
+    assert rerun_state(client, headers) == "running"
     llm = FakeLLM(answer=ATTACK_STEPS)
     outcome = process_rerun(fake_tutor(llm))
     assert outcome.status is RerunStatus.REGENERATED and outcome.exemption_applied
     assert rerun_jobs(db) == [(report["id"], "succeeded", 1, None)]
     (item,) = client.get("/api/v1/block-reports", headers=headers).json()
-    assert item["regenerated"]["answer"] == ATTACK_STEPS
+    assert item["regenerated"]["answer"] == ATTACK_STEPS and item["rerun"] == "released"
+    assert "rerunJob" not in item  # 작업 상세는 강사에게만
+    (seen,) = client.get("/api/v1/hitl/block-reports?status=done", headers=bearer(issue_access_token("teacher"))).json()
+    assert (seen["rerunJob"]["jobType"], seen["rerunJob"]["status"]) == ("rerun_block_report", "succeeded")
+    assert seen["job"]["jobType"] == "resume_block_report"
     assert process_rerun(fake_tutor(llm)) is None and len(llm.calls) == 1
     # 소비된 신고는 시험 제출 처리로도 다시 등록되지 않는다
     assert enqueue_reruns_after_exam(db, learner_id="learner", request_id="r") == 0
@@ -499,7 +509,7 @@ def test_uphold_enqueues_nothing(sec02):
     assert run_appeal_job(report_runtime=runtime) is True
     assert decide(client, upheld["id"], "uphold").status_code == 202
     assert run_appeal_job(report_runtime=runtime) is True
-    assert rerun_jobs(db) == []
+    assert rerun_jobs(db) == [] and rerun_state(client, headers) is None
     assert enqueue_reruns_after_exam(db, learner_id="learner", request_id="r") == 0
 
 
@@ -508,7 +518,7 @@ def test_non_exemptable_rule_false_positive_enqueues_nothing(exam_course_pool):
     report = file_blocked_report(exam_course_pool)  # PRE-INJ-01: 오탐 확정이어도 예외 없음
     approve(client, db, report)
     assert graph_state(report["threadId"]).values["plan"]["regeneration"] == "not_allowed"
-    assert rerun_jobs(db) == []
+    assert rerun_jobs(db) == [] and rerun_state(client, headers) == "not_allowed"
     assert enqueue_reruns_after_exam(db, learner_id="learner", request_id="r") == 0
 
 
@@ -577,6 +587,7 @@ def test_active_exam_holds_the_rerun_until_submission_requeues_it(sec02):
     assert held.held_for_exam and not held.counts_as_attempt
     assert rerun_jobs(db)[0][1:] == ("succeeded", 0, None)  # 정상 종료(유실이 아니라 시험 제출 때 다시 등록된다)
     assert process_rerun(fake_tutor(llm)) is None  # 시험이 끝날 때까지 다시 집지 않는다
+    assert rerun_state(client, headers) == "waiting_exam"
     # 제출 API가 같은 트랜잭션에서 다시 등록한다
     exam_id = exam.json()["examSessionId"]
     submitted = client.post(f"/api/v1/exams/sessions/{exam_id}/submit", headers=headers, json={"answers": {}})
@@ -597,7 +608,7 @@ def test_exam_turn_report_waits_for_submission_and_is_not_enqueued_at_decision(s
     )
     approve(client, db, report)
     assert graph_state(report["threadId"]).values["plan"]["regeneration"] == "wait_exam_end"
-    assert rerun_jobs(db) == []
+    assert rerun_jobs(db) == [] and rerun_state(client, headers) == "waiting_exam"
     assert client.post(f"/api/v1/exams/sessions/{exam_id}/submit", headers=headers,
                        json={"answers": {}}).status_code == 200
     assert [r[1] for r in rerun_jobs(db)] == ["queued"]
@@ -617,6 +628,7 @@ def test_model_failure_retries_and_the_limit_stops_before_worker_max(sec02):
     assert rerun_jobs(db)[0][1:] == ("retryable_failed", 3, "model_error")
     assert process_rerun(fake_tutor(failing)) is None
     assert rerun_jobs(db)[0][1:] == ("needs_check", 4, "rerun_retry_limit") and len(failing.calls) == 3
+    assert rerun_state(client, headers) == "failed"
     assert 3 < WORKER_MAX_ATTEMPTS
     assert db.execute("SELECT regenerated_turn_id FROM block_reports").fetchone() == (None,)
 
@@ -628,6 +640,7 @@ def test_guard_failure_or_missing_checker_saves_nothing_and_retries(sec02):
     missing_llm = FakeLLM(answer=ATTACK_STEPS)
     assert process_rerun(fake_tutor(missing_llm, semantic=False)) is None
     assert rerun_jobs(db)[0][1:] == ("retryable_failed", 1, "checker_missing") and missing_llm.calls == []
+    assert rerun_state(client, headers) == "running"  # 재시도 대기
     guard_llm = FakeLLM(answer=ATTACK_STEPS)
     assert process_rerun(fake_tutor(guard_llm, guard_failures=["safety"])) is None
     assert rerun_jobs(db)[0][1:] == ("retryable_failed", 2, "guard_unavailable")

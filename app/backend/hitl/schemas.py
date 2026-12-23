@@ -37,7 +37,7 @@ class AppealDecision(BaseModel):
 
 
 class WorkflowJob(BaseModel):
-    jobType: Literal["resume_appeal", "resume_block_report"]
+    jobType: Literal["resume_appeal", "resume_block_report", "rerun_block_report"]
     subjectId: str
     thread_id: str
     status: Literal["queued", "running", "succeeded", "retryable_failed", "needs_check"]
