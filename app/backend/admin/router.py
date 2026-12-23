@@ -61,7 +61,7 @@ class ContentRoute(ApiRoute):
                 return await handler(request)
             except RequestValidationError as exc:
                 if self.path.endswith("/questions:import"):
-                    error = ApiError(400, "INVALID_QUESTION", "?? ??? ?? ??? ?????.")
+                    error = ApiError(400, "INVALID_QUESTION", "문제 형식과 필수 항목을 확인하세요.")
                 elif self.path.endswith("/sections:import"):
                     error = ApiError(400, "INVALID_SECTION", "섹션의 키, 제목, 종류 및 본문을 확인하세요.")
                 elif self.path.endswith("/users/{user_id}") or (self.path.endswith("/users") and request.method == "POST"):
@@ -496,10 +496,10 @@ def import_sections(unit_id: str, body: ImportSections, admin: Admin, db: AuthDa
 def import_questions(unit_id: str, body: Annotated[list[QuestionInput], Body(min_length=1)], admin: Admin, db: AuthDatabase, request: Request):
     ids = [item.question_id for item in body]
     if len(ids) != len(set(ids)):
-        raise ApiError(400, "DUPLICATE_QUESTION_ID", "?? ID? ???????.")
+        raise ApiError(400, "DUPLICATE_QUESTION_ID", "문제 ID가 중복되었습니다.")
     with db.transaction():
         if db.execute("SELECT 1 FROM units WHERE unit_id = %s FOR NO KEY UPDATE", (unit_id,)).fetchone() is None:
-            raise ApiError(404, "NOT_FOUND", "??? ????.")
+            raise ApiError(404, "NOT_FOUND", "단원이 없습니다.")
         for item in body:
             inserted = db.execute(
                 """INSERT INTO questions (question_id, unit_id, question_type, prompt, difficulty, is_active,
@@ -512,7 +512,7 @@ def import_questions(unit_id: str, body: Annotated[list[QuestionInput], Body(min
                  Jsonb(item.rubric) if item.rubric is not None else None, Jsonb(item.source_refs)),
             ).fetchone()
             if inserted is None:
-                raise ApiError(409, "QUESTION_ID_EXISTS", f"?? ???? ?? ID???: {item.question_id}")
+                raise ApiError(409, "QUESTION_ID_EXISTS", f"이미 존재하는 문제 ID입니다: {item.question_id}")
         audit_change(db, admin, request, "question.import", unit_id, None, {"questionIds": ids, "created": len(ids)})
     db.commit()
     return ImportResult(created=len(ids), updated=0)
