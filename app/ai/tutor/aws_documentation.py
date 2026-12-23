@@ -148,6 +148,10 @@ class AwsDocumentation:
         served_url = header.removeprefix("AWS Documentation from ").removesuffix(":")
         if not topic.permits(served_url):
             return None
+        # Search result titles can describe a different page; the returned page's H1 is authoritative.
+        heading = re.search(r"(?m)^#[ \t]+([^\r\n]+)", excerpt)
+        if heading and heading.group(1).strip():
+            title = heading.group(1).strip()[:200]
         doc_id = "aws-doc-" + sha256(served_url.encode()).hexdigest()[:20]
         return Chunk(
             chunk_id=make_chunk_id(doc_id, 1, 0), doc_id=doc_id, doc_version=1, chunk_no=0,
