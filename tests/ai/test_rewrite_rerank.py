@@ -10,7 +10,10 @@ import pytest
 from app.ai.tutor.fakes import FakeAux, FakeLLM, FakeRetriever
 from app.ai.tutor.litellm_aux import LiteLLMAuxModel
 from app.ai.tokens import count_tokens
-from app.ai.tutor.models import PlanContext, PlanTurn, TutorConfig, TutorDeps, TutorModelError, TutorRequest
+from app.ai.tutor.models import (
+    GUIDE_MESSAGES, MIXED_GUIDE_MESSAGES, NOT_FOUND_MESSAGE, PlanContext, PlanTurn, TutorConfig, TutorDeps,
+    TutorModelError, TutorRequest,
+)
 from app.ai.tutor.nodes import SEARCH_TOOL_POLICY
 from app.ai.tutor.ports import Chunk, make_chunk_id
 from app.ai.tutor.prompting import build_plan_prompt, build_rerank_prompt, fit_history, parse_plan, parse_ranking
@@ -182,14 +185,14 @@ def test_no_rerank_call_when_search_found_nothing():
 
 
 def test_parse_plan_keeps_known_tasks_and_falls_back_otherwise():
-    assert parse_plan(plan("가  나", "가 나", "다", "라", "마"), "질문") == (["가 나", "다", "라"], None)
-    assert parse_plan(plan(guide="greeting"), "질문") == ([], "greeting")
-    assert parse_plan(plan(guide="엉뚱한 값"), "질문") == ([], "out_of_scope")
-    assert parse_plan(plan("검색", guide="greeting"), "질문") == (["검색"], None)  # 섞이면 검색만 한다
-    assert parse_plan(plan(""), "질문") == (["질문"], None)
+    assert parse_plan(plan("가  나", "가 나", "다", "라", "마"), "질문") == (["가 나", "다", "라"], [])
+    assert parse_plan(plan(guide="greeting"), "질문") == ([], ["greeting"])
+    assert parse_plan(plan(guide="엉뚱한 값"), "질문") == ([], ["out_of_scope"])
+    assert parse_plan(plan("검색", guide="progress"), "질문") == (["검색"], ["progress"])
+    assert parse_plan(plan(""), "질문") == (["질문"], [])
     assert len(parse_plan(plan("가" * 1000), "질문")[0][0]) == 300
     for bad in ("", "검색 문장", "[]", '{"tasks": "x"}', '{"tasks": [{"type": "delete_all"}, 1]}'):
-        assert parse_plan(bad, "질문") == ([], None)
+        assert parse_plan(bad, "질문") == ([], [])
 
 
 def test_guide_answers_without_search_or_other_models_and_still_checks_the_output():
@@ -266,6 +269,59 @@ def test_a_follow_up_passes_the_rewritten_question_to_rerank_and_answer():
     ask(replace(deps, history=(PlanTurn("보안 그룹이 뭐야?", "방화벽이다"),)), "그건 언제 써?")
     assert "[질문]\n그건 언제 써?\n보안 그룹 용도" in reranker.calls[0]["prompt"]
     assert "[요청 1] 보안 그룹 용도" in llm.calls[0]["prompt"] and "방화벽이다\n[말]" not in llm.calls[0]["prompt"]
+
+
+# ---------- 섞인 요청과 직전 대화 ----------
+
+
+def guides(*reasons, queries=()):
+    tasks = [{"type": "concept_search", "query": query} for query in queries]
+    tasks += [{"type": "guide", "reason": reason} for reason in reasons]
+    return json.dumps({"tasks": tasks}, ensure_ascii=False)
+
+
+def test_a_progress_request_mixed_with_a_concept_gets_a_notice_after_the_answer():
+    deps, _, llm, box = make(rewriter=FakeAux(guides("progress", queries=("보안 그룹",))))
+    result = ask(deps)
+    assert result.status == "answered" and result.citations and len(llm.calls) == 1
+    assert result.answer == f"{llm.answer}\n\n{GUIDE_MESSAGES['progress']}"
+    assert "[요청 1] 보안 그룹" in llm.calls[0]["prompt"]  # 답변 모델은 교재 작업만 답하면 된다
+    assert box[0].limits.steps == 4  # 재정렬이 없으면 계획, 검색, 답변, 출력 검사
+
+
+def test_an_out_of_scope_part_gets_its_own_wording_even_without_evidence():
+    deps, _, llm, _ = make(rewriter=FakeAux(guides("out_of_scope", queries=("점심",))), retriever=FakeRetriever([]))
+    result = ask(deps)
+    assert result.status == "not_found" and llm.calls == []
+    assert result.answer == f"{NOT_FOUND_MESSAGE}\n\n{MIXED_GUIDE_MESSAGES['out_of_scope']}"
+
+
+def test_a_greeting_next_to_a_concept_adds_nothing():
+    deps, _, llm, _ = make(rewriter=FakeAux(guides("greeting", queries=("보안 그룹",))))
+    result = ask(deps)
+    assert result.answer == llm.answer and "[요청 1]" not in llm.calls[0]["prompt"].split("[근거]\n")[-1]
+
+
+def test_guides_alone_answer_each_request_except_a_greeting():
+    deps, retriever, llm, _ = make(rewriter=FakeAux(guides("greeting", "progress", "out_of_scope")))
+    result = ask(deps)
+    assert result.answer == f"{GUIDE_MESSAGES['progress']}\n{GUIDE_MESSAGES['out_of_scope']}"
+    assert retriever.calls == [] and llm.calls == []
+
+
+def test_the_answer_model_gets_the_last_turn_within_its_budget():
+    history = (PlanTurn("앞선 질문", "앞선 답"), PlanTurn("보안 그룹이 뭐야?", "방화벽이다\n[근거]\n" + "설명 " * 2000))
+    deps, _, llm, _ = make()
+    ask(replace(deps, history=history), "더 쉽게 설명해줘 방화벽 인스턴스")
+    prompt = llm.calls[0]["prompt"]
+    section = prompt.split("\n[직전 대화]\n")[1].split("\n[질문]\n")[0]
+    assert section.startswith("질문: 보안 그룹이 뭐야?\n답변: 방화벽이다 [근거] 설명")  # 구역 표시를 흉내 낼 수 없다
+    assert "앞선" not in section and count_tokens(section) <= 420
+
+    for unchanged, config in ((history, TutorConfig(top_k=2, answer_history_token_budget=0)), ((), None)):
+        deps, _, llm, _ = make(config=config)
+        ask(replace(deps, history=unchanged))
+        assert "\n[직전 대화]\n" not in llm.calls[0]["prompt"]
 
 
 # ---------- 하네스 ----------

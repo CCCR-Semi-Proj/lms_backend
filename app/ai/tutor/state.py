@@ -17,14 +17,18 @@ class CitationDict(TypedDict):
     source_url: NotRequired[str]
 
 
+class TaskResult(TypedDict):
+    query: str  # 이 작업이 묻는 것(검색 문장)
+    chunks: list[Chunk]  # 학습 자료 근거. 비어 있으면 찾지 못한 작업
+
+
 class TutorState(TypedDict, total=False):
     message: str  # 질문 원문. 모델·검색에는 쓰지 않는다
     safe_message: str  # 하네스가 개인정보를 가린 질문. 이후 노드는 이것만 쓴다
     tasks: list[str]  # plan이 정리한 검색 문장. 없으면 원래 질문만 검색한다
-    guide: str  # 검색 없이 안내할 이유(greeting, progress, out_of_scope)
-    groups: list[list[str]]  # 작업이 여러 개일 때 작업별 근거 청크 ID
+    guides: list[str]  # 검색 없이 안내할 이유(greeting, progress, out_of_scope)
+    results: list[TaskResult]  # execute가 만든 작업별 결과
     external: list[Chunk]  # AWS 공식 문서 근거. 재정렬하지 않고 학습 자료 뒤에 붙인다
-    chunks: list[Chunk]  # 모델에 줄 근거 후보
     status: str  # answered | not_found
     answer: str
     citations: list[CitationDict]

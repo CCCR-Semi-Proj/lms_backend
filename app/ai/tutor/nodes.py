@@ -10,14 +10,17 @@ from collections.abc import Sequence
 
 from app.ai.tokens import count_tokens, truncate_tokens
 from app.ai.tutor.aws_documentation import AWS_DOCUMENTATION_POLICY
-from app.ai.tutor.models import GUIDE_MESSAGES, NOT_FOUND_MESSAGE, PlanContext, TutorDeps, TutorModelError
+from app.ai.tutor.models import (
+    GUIDE_MESSAGES, MIXED_GUIDE_MESSAGES, NOT_FOUND_MESSAGE, PlanContext, TutorDeps, TutorModelError,
+)
 from app.ai.tutor.ports import AuxLLM, AuxReply, Chunk
 from app.ai.tutor.prompting import (
-    build_plan_prompt, build_rerank_prompt, build_tutor_prompt, parse_plan, parse_ranking,
+    build_plan_prompt, build_rerank_prompt, build_tutor_prompt, fit_last_turn, parse_plan, parse_ranking,
 )
-from app.ai.tutor.state import CitationDict, TutorState
+from app.ai.tutor.state import CitationDict, TaskResult, TutorState
 from app.safety.harness.context import Feature, HarnessContext
 from app.safety.harness.hooks import HarnessHooks, ToolPolicy
+from app.tracing import span
 
 SEARCH_TOOL_NAME = "course_search"
 
@@ -103,6 +106,25 @@ def _citation(chunk: Chunk) -> CitationDict:
     return citation
 
 
+def _notices(state: dict) -> list[str]:
+    """따로 알려야 하는 안내 이유. 인사는 다른 요청과 함께 오면 덧붙이지 않는다."""
+    return [reason for reason in state.get("guides", []) if reason != "greeting"]
+
+
+def _results(state: dict, found: dict) -> list[TaskResult]:
+    """검색·재정렬 결과를 작업별로 묶는다. 작업이 나뉘지 않았으면 근거 전부가 작업 하나의 것이다."""
+    chunks = found.get("chunks", [])
+    tasks = state.get("tasks") or [state["safe_message"]]
+    groups = found.get("groups")
+    if not groups:
+        return [{"query": tasks[0], "chunks": chunks}]
+    by_id = {c["chunk_id"]: c for c in chunks}
+    return [
+        {"query": query, "chunks": [by_id[i] for i in group if i in by_id]}
+        for query, group in zip(tasks, groups, strict=True)
+    ]
+
+
 class TutorNodes:
     def __init__(self, deps: TutorDeps, hooks: HarnessHooks, ctx: HarnessContext) -> None:
         self._deps = deps
@@ -137,17 +159,8 @@ class TutorNodes:
         context = PlanContext(question, self._deps.course_title, self._deps.unit_title, self._deps.history)
         prompt = build_plan_prompt(context, self._deps.config.plan_history_token_budget)
         reply = self._aux_call(planner, prompt, self._deps.config.rewrite_max_output_tokens)
-        queries, reason = parse_plan(reply.text, question)
-        if reason:
-            return {"guide": reason}
-        return {"tasks": queries} if queries else {}
-
-    def route_after_plan(self, state: TutorState) -> str:
-        return "guide" if state.get("guide") else "retrieve"
-
-    def guide(self, state: TutorState) -> TutorState:
-        self._hooks.before_step()
-        return {"status": "answered", "answer": GUIDE_MESSAGES[state["guide"]], "citations": []}
+        queries, guides = parse_plan(reply.text, question)
+        return {"tasks": queries, "guides": guides}
 
     def _search(self, query: str, extra_queries: Sequence[str] = ()) -> list[Chunk]:
         # 하네스가 검증·고정한 인자로만 검색한다. 허용 단원 밖은 검색할 수 없다
@@ -188,7 +201,7 @@ class TutorNodes:
         per_page = budget // len(external)
         return [{**chunk, "text": truncate_tokens(chunk["text"], per_page)} for chunk in external]
 
-    def retrieve(self, state: TutorState) -> TutorState:
+    def _retrieve(self, state: TutorState) -> dict:
         self._hooks.before_step()
         if not self._ctx.allowed_unit_ids:
             return {"chunks": []}
@@ -226,7 +239,7 @@ class TutorNodes:
         ranked = chunks if order is None else [chunks[i] for i in order]
         return select_ranked_context(ranked, top_k=top_k, token_budget=token_budget)
 
-    def rerank(self, state: TutorState) -> TutorState:
+    def _rerank(self, state: dict) -> dict:
         """검색 후보를 질문에 도움이 되는 순서로 다시 정렬한다. 도움이 되는 구절이 없다고 하면 근거 없음이다."""
         chunks = state.get("chunks") or []
         if self._deps.reranker is None or not chunks:
@@ -237,7 +250,7 @@ class TutorNodes:
         if not groups:
             question = state["safe_message"]
             # 앞 대화를 가리키는 질문("그건 언제 써?")은 그대로는 관련성을 판단할 수 없어 고쳐 쓴 문장을 함께 준다
-            if self._deps.history and state.get("tasks"):
+            if (self._deps.history or _notices(state)) and state.get("tasks"):
                 question = f"{question}\n{state['tasks'][0]}"
             return {"chunks": self._rank(question, chunks, cfg.top_k, cfg.context_token_budget)}
         # 작업마다 따로 정렬한다. 한 번에 정렬하면 한 작업의 근거가 모두 밀려날 수 있다
@@ -254,27 +267,43 @@ class TutorNodes:
             ids.append([c["chunk_id"] for c in picked])
         return {"chunks": ranked, "groups": ids}
 
-    def route_after_retrieve(self, state: TutorState) -> str:
-        return "generate" if state.get("chunks") or state.get("external") else "not_found"
+    def execute(self, state: TutorState) -> TutorState:
+        """plan이 정한 작업을 실행해 작업별 근거를 만든다. 안내만 하는 요청은 아무것도 찾지 않는다."""
+        if state.get("guides") and not state.get("tasks"):
+            return {}
+        with span("tutor.retrieve"):
+            found = self._retrieve(state)
+        with span("tutor.rerank"):
+            found |= self._rerank({**state, **found})
+        return {"results": _results(state, found), "external": found.get("external", [])}
 
-    def generate(self, state: TutorState) -> TutorState:
+    def compose(self, state: TutorState) -> TutorState:
+        """작업 결과를 모아 답 하나를 만든다. 근거가 있을 때만 모델을 부른다. 안내 문구는 모델이 쓰지 않는다."""
         self._hooks.before_step()
+        notices = _notices(state)
+        if state.get("guides") and not state.get("tasks"):
+            answer = "\n".join(GUIDE_MESSAGES[reason] for reason in notices or state["guides"])
+            return {"status": "answered", "answer": answer, "citations": []}
+        # 교재 질문과 섞인 안내는 답 뒤에 붙인다
+        suffix = [MIXED_GUIDE_MESSAGES.get(reason, GUIDE_MESSAGES[reason]) for reason in notices]
+        results = state["results"]
+        chunks = [*(chunk for result in results for chunk in result["chunks"]), *state.get("external", [])]
+        if not chunks:
+            return {"status": "not_found", "answer": "\n\n".join([NOT_FOUND_MESSAGE, *suffix]), "citations": []}
         cfg = self._deps.config
-        chunks = [*state.get("chunks", []), *state.get("external", [])]
         question = state["safe_message"]
         # 먼저 조립하고, 센 문자열을 그대로 모델에 보낸다
         situation = [f"모드: {'시험' if self._ctx.is_exam else '학습'}"]
         if self._deps.unit_title:
             situation.append(f"현재 단원: {self._deps.unit_title}")
-        by_id = {c["chunk_id"]: c for c in chunks}
-        requests = [
-            (query, [by_id[i] for i in group if i in by_id])
-            for query, group in zip(state.get("tasks", []), state.get("groups", []), strict=False)
-        ]
-        tasks = state.get("tasks", [])
-        if not requests and self._deps.history and len(tasks) == 1:
-            requests = [(tasks[0], state.get("chunks", []))]  # 답변 모델은 지난 대화를 보지 않으므로 고쳐 쓴 문장을 알린다
-        prompt = build_tutor_prompt(question, chunks, situation=situation, requests=requests)
+        requests = []
+        # 작업이 하나여도 앞 대화를 가리키거나 안내할 것이 섞였으면, 답할 것이 무엇인지 고쳐 쓴 문장으로 알린다
+        if len(results) > 1 or (state.get("tasks") and (self._deps.history or notices)):
+            requests = [(result["query"], result["chunks"]) for result in results]
+        prompt = build_tutor_prompt(
+            question, chunks, situation=situation, requests=requests,
+            previous=fit_last_turn(self._deps.history, cfg.answer_history_token_budget),
+        )
         permit = self._hooks.before_model(estimate_input_tokens(prompt, cfg.token_margin), cfg.max_output_tokens)
         try:
             reply = self._deps.llm.generate(
@@ -291,17 +320,14 @@ class TutorNodes:
         verified = verify_citations(reply.cited_chunk_ids, chunks)
         if not verified or not reply.answer.strip():
             # 근거를 대지 못하면 답으로 내보내지 않는다 (R-2)
-            return {"status": "not_found", "answer": NOT_FOUND_MESSAGE, "citations": [], "model": reply.model}
+            answer = "\n\n".join([NOT_FOUND_MESSAGE, *suffix])
+            return {"status": "not_found", "answer": answer, "citations": [], "model": reply.model}
         return {
             "status": "answered",
-            "answer": reply.answer,
+            "answer": "\n\n".join([reply.answer, *suffix]),
             "citations": [_citation(c) for c in verified],
             "model": reply.model,
         }
-
-    def not_found(self, state: TutorState) -> TutorState:
-        self._hooks.before_step()
-        return {"status": "not_found", "answer": NOT_FOUND_MESSAGE, "citations": []}
 
     def check_output(self, state: TutorState) -> TutorState:
         self._hooks.before_step()

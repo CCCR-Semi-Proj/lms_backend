@@ -457,7 +457,7 @@ def assemble_tutor(
     deps = TutorDeps(
         unit_title=masked(unit["title"]) if unit else None,
         course_title=masked(course["title"]) if course else None,
-        history=_recent_turns(db, ctx, masked) if rewriter is not None and cfg.plan_history_token_budget else (),
+        history=_recent_turns(db, ctx, masked) if rewriter is not None and (cfg.plan_history_token_budget or cfg.answer_history_token_budget) else (),
         retriever=DocumentRetriever(
             db, guarded.embedder, names, limit=cfg.rerank_candidates if reranker else cfg.top_k,
             keyword=cfg.keyword_search, min_score=cfg.min_score,
