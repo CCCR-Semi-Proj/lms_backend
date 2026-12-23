@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, StrictBool, StringConstraints, field_validator, with_config
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, StrictBool, StringConstraints, field_validator, model_validator, with_config
 from typing_extensions import TypedDict
 
 from app.backend.auth.accounts import User, UserRole
@@ -235,3 +235,41 @@ class ImportSections(BaseModel):
 class ImportResult(BaseModel):
     created: int
     updated: int
+
+
+class QuestionInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    question_id: RequiredText
+    question_type: Literal["mcq", "essay"]
+    prompt: RequiredText
+    difficulty: Literal["easy", "medium", "hard"] | None = None
+    is_active: StrictBool = True
+    max_score: Annotated[float, Field(gt=0, allow_inf_nan=False)]
+    explanation: str | None = None
+    private_grading_material: JsonValue = None
+    choices: list[RequiredText] | None = None
+    correct_choice: Annotated[int, Field(strict=True, ge=0)] | None = None
+    rubric: list[dict] | None = None
+    source_refs: list[dict] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def validate_question(self):
+        from decimal import Decimal
+        from app.backend.assessment.schemas import SourceRef
+        from app.backend.assessment.submission import KEYWORD_RUBRIC
+
+        for ref in self.source_refs:
+            SourceRef.model_validate(ref)
+        if self.question_type == "mcq":
+            if (self.choices is None or len(self.choices) < 2 or self.correct_choice is None
+                or self.correct_choice >= len(self.choices) or not self.explanation
+                or self.rubric is not None or self.max_score != 1):
+                raise ValueError("Invalid multiple-choice question")
+        else:
+            if self.choices is not None or self.correct_choice is not None or not self.rubric:
+                raise ValueError("Invalid essay question")
+            rubric = KEYWORD_RUBRIC.validate_python(self.rubric)
+            if len({r.rubricId for r in rubric}) != len(rubric) or sum(r.points for r in rubric) != Decimal(str(self.max_score)):
+                raise ValueError("Invalid rubric points or duplicate rubric ID")
+        return self
