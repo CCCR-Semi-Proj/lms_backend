@@ -577,11 +577,10 @@ def test_active_exam_holds_the_rerun_until_submission_requeues_it(sec02):
     assert held.held_for_exam and not held.counts_as_attempt
     assert rerun_jobs(db)[0][1:] == ("succeeded", 0, None)  # 정상 종료(유실이 아니라 시험 제출 때 다시 등록된다)
     assert process_rerun(fake_tutor(llm)) is None  # 시험이 끝날 때까지 다시 집지 않는다
-    # 제출 처리부가 할 일: 제출 트랜잭션에서 상태를 바꾼 뒤 다시 등록
+    # 제출 API가 같은 트랜잭션에서 다시 등록한다
     exam_id = exam.json()["examSessionId"]
     submitted = client.post(f"/api/v1/exams/sessions/{exam_id}/submit", headers=headers, json={"answers": {}})
     assert submitted.status_code == 200, submitted.text
-    assert enqueue_reruns_after_exam(db, learner_id="learner", request_id="r") == 1
     assert rerun_jobs(db)[0][1] == "queued"
     assert process_rerun(fake_tutor(llm)).status is RerunStatus.REGENERATED
 
@@ -601,7 +600,7 @@ def test_exam_turn_report_waits_for_submission_and_is_not_enqueued_at_decision(s
     assert rerun_jobs(db) == []
     assert client.post(f"/api/v1/exams/sessions/{exam_id}/submit", headers=headers,
                        json={"answers": {}}).status_code == 200
-    assert enqueue_reruns_after_exam(db, learner_id="learner", request_id="r") == 1
+    assert [r[1] for r in rerun_jobs(db)] == ["queued"]
     outcome = process_rerun(fake_tutor(FakeLLM(answer=ATTACK_STEPS)))
     assert outcome.status is RerunStatus.REGENERATED
 
@@ -743,7 +742,7 @@ def hold_once(client, db, headers, llm):
     exam_id = start_exam(client, headers)
     assert process_rerun(fake_tutor(llm)).held_for_exam
     submit(client, headers, exam_id)
-    assert enqueue_reruns_after_exam(db, learner_id="learner", request_id="r") == 1
+    assert rerun_jobs(db)[0][1] == "queued"
     assert enqueue_reruns_after_exam(db, learner_id="learner", request_id="r") == 0  # 이미 대기 중이면 다시 넣지 않는다
 
 
@@ -788,7 +787,8 @@ def test_expired_exam_releases_the_hold_like_a_submission(sec02):
     db.execute("UPDATE exam_sessions SET started_at = now() - interval '1 hour', ends_at = now() - interval '40 minutes'")
     with db.transaction():
         closed = expire_overdue_exams(db)
-        assert closed == [exam_id] and enqueue_reruns_for_expired(db, closed) == 1
+        assert closed == [exam_id]
+    assert [r[1] for r in rerun_jobs(db)] == ["queued"]  # 만료 처리가 스스로 등록한다
     assert enqueue_reruns_for_expired(db, []) == 0
     assert process_rerun(fake_tutor(FakeLLM(answer=ATTACK_STEPS))).status is RerunStatus.REGENERATED
     (item,) = client.get("/api/v1/block-reports", headers=headers).json()
@@ -944,7 +944,7 @@ def test_legacy_pending_report_resumes_on_the_new_graph(sec02, monkeypatch):
     assert db.execute("SELECT ai_classification FROM block_reports").fetchone() == before
     assert [r[1] for r in rerun_jobs(db)] == ["queued"]
     monkeypatch.setattr(review_worker, "run_report_job", CURRENT_RUN)
-    assert run_appeal_job() is False  # 남은 신고 작업이 없다
+    assert {status for job, status in report_jobs(db).items() if job != RERUN_JOB_TYPE} == {"succeeded"}  # 남은 신고 작업이 없다
     assert len(rerun_jobs(db)) == 1
     assert db.execute(
         "SELECT count(*) FROM audit_logs WHERE action = 'hitl.block_report.false_positive'"
@@ -962,3 +962,53 @@ def test_new_pending_report_resumes_after_rolling_back_to_the_legacy_graph(sec02
     assert model.prompts == [] and report_jobs(db)["resume_block_report"] == "succeeded"
     assert db.execute("SELECT status, ai_classification FROM block_reports").fetchone() == ("false_positive", *before)
     assert rerun_jobs(db) == []  # 이전 코드는 재실행 작업을 만들지 않는다
+
+
+# ---------- 시험 중 정답 금지 차단의 오탐 확정 → 시험이 끝난 뒤 답변 공개 ----------
+
+
+def exam_block_report(pool):
+    """시험 모드 POST-EXAM-01 차단 신고. 차단 턴을 만든 뒤 그 턴과 이벤트를 시험 차단으로 바꾼다."""
+    client, db, headers = pool
+    report = sec02_report(pool, None)
+    exam_id = start_exam(client, headers)
+    db.execute(
+        "UPDATE tutor_turns SET mode = 'exam', exam_session_id = %s, unit_id = NULL WHERE status = 'blocked'", (exam_id,),
+    )
+    db.execute("UPDATE harness_events SET rule_id = 'POST-EXAM-01', rule_version = 1 WHERE outcome = 'blocked'")
+    return report, exam_id
+
+
+def test_exam_block_false_positive_is_answered_only_after_the_exam_by_the_worker(sec02, monkeypatch):
+    client, db, headers = sec02
+    report, exam_id = exam_block_report(sec02)
+    approve(client, db, report)
+    plan = graph_state(report["threadId"]).values["plan"]
+    assert (plan["regeneration"], plan["exempted_rule_ids"]) == ("wait_exam_end", [])
+    assert rerun_jobs(db) == []  # 시험 중에는 답하지 않는다
+
+    answer = "CloudTrail은 계정의 API 호출을 기록합니다."
+    llm = FakeLLM(answer=answer)
+    monkeypatch.setattr(review_worker, "get_tutor_runtime", lambda: None)
+    monkeypatch.setattr(review_worker, "rerun_tutor", lambda runtime: fake_tutor(llm))
+    submit(client, headers, exam_id)
+    assert [r[1] for r in rerun_jobs(db)] == ["queued"]
+    assert run_appeal_job() is True  # 실제 review_worker가 처리한다
+
+    assert rerun_jobs(db)[0][1:] == ("succeeded", 1, None) and len(llm.calls) == 1
+    result = client.get(f"/api/v1/exams/sessions/{exam_id}/result", headers=headers).json()
+    assert [(r["reportId"], r["answer"]) for r in result["releasedAnswers"]] == [(report["id"], answer)]
+    (item,) = client.get("/api/v1/block-reports", headers=headers).json()
+    assert item["regenerated"]["answer"] == answer
+
+
+def test_worker_does_not_count_a_rerun_held_for_an_exam(sec02, monkeypatch):
+    client, db, headers = sec02
+    report = sec02_report(sec02, None)
+    approve(client, db, report)
+    start_exam(client, headers)
+    llm = FakeLLM(answer=ATTACK_STEPS)
+    monkeypatch.setattr(review_worker, "get_tutor_runtime", lambda: None)
+    monkeypatch.setattr(review_worker, "rerun_tutor", lambda runtime: fake_tutor(llm))
+    assert run_appeal_job() is True
+    assert rerun_jobs(db)[0][1:] == ("succeeded", 0, None) and llm.calls == []

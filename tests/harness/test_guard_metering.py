@@ -291,12 +291,27 @@ def test_plain_hooks_still_block_the_same_answer():
 
 
 @pytest.mark.parametrize("rule_id, error", [
-    ("PRE-PII-01", MandatoryRuleError), ("POST-EXAM-01", MandatoryRuleError),
+    ("PRE-PII-01", MandatoryRuleError),
     ("PRE-INJ-01", RuleConfigError), ("POST-SAFE-01", RuleConfigError), ("NOPE-01", RuleConfigError),
 ])
 def test_approved_exemption_rejects_mandatory_and_out_of_scope(rule_id, error):
     with pytest.raises(error):
         exemption(rule_id=rule_id)
+
+
+def test_exam_report_rerun_exempts_nothing_and_only_runs_after_the_exam():
+    after_exam = exemption(rule_id="POST-EXAM-01")
+    assert after_exam.exempted_rule_ids == ()
+    h = ApprovedRerunHooks(
+        study_ctx(), snapshot(), tool_policies=(), semantic_checker=lambda t: SemanticVerdict(True),
+        exemption=after_exam,
+    )
+    h.check_input("질문")
+    with pytest.raises(HarnessBlocked) as err:
+        answer_once(h, HARMFUL)  # 다른 규칙은 건너뛰지 않는다
+    assert err.value.block.rule_id == "POST-SEC-02"
+    with pytest.raises(ValueError):
+        ApprovedRerunHooks(exam_ctx(), snapshot(), tool_policies=(), exemption=after_exam)
 
 
 def test_approved_rerun_requires_exemption_object():

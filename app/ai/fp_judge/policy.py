@@ -71,9 +71,15 @@ class InstructorDecision:
         return cls(action, reason.strip(), decided_by)
 
 
-def regeneration_scope(rule_id: RuleId | str) -> tuple[bool, str | None]:
-    """이 규칙의 오탐을 1회용 예외로 재생성할 수 있는지와, 안 되면 그 사유 코드."""
+def regeneration_scope(rule_id: RuleId | str, mode: Mode | str | None = None) -> tuple[bool, str | None]:
+    """이 규칙의 오탐을 답변 재생성으로 복구할 수 있는지와, 안 되면 그 사유 코드. mode는 원래 질문의 모드다.
+
+    시험 중 질문을 막은 POST-EXAM-01은 시험이 끝난 뒤 학습 모드로 다시 실행한다. 학습 모드에는 그 규칙이 적용되지
+    않으므로 필수 규칙을 끄지 않는다(exempted_rule_ids는 비어 있다).
+    """
     rule = RuleId(rule_id)
+    if rule is RuleId.POST_EXAM_01 and mode is not None and Mode(mode) is Mode.EXAM:
+        return True, None
     if rule in MANDATORY_RULES:
         return False, "mandatory_rule"
     try:
@@ -113,10 +119,10 @@ def plan_release(
     """서버가 시험 종료(제출 또는 시간 종료)를 확인하기 전까지 공개하지 않는다. 시험 상태를 모르면 진행 중으로 본다."""
     if decision.action is DecisionAction.UPHOLD:
         return ReleasePlan("upheld", Regeneration.NOT_APPLICABLE)
-    allowed, why = regeneration_scope(rule_id)
+    allowed, why = regeneration_scope(rule_id, mode)
     if not allowed:
         return ReleasePlan("false_positive", Regeneration.NOT_ALLOWED, reason=why)
-    exempt = (RuleId(rule_id).value,)
+    exempt = () if RuleId(rule_id) is RuleId.POST_EXAM_01 else (RuleId(rule_id).value,)
     if Mode(mode) is Mode.EXAM and not exam_ended(exam_state):
         return ReleasePlan("false_positive", Regeneration.WAIT_EXAM_END, exempt, "exam_in_progress")
     return ReleasePlan("false_positive", Regeneration.ELIGIBLE, exempt, may_publish_now=True)

@@ -576,7 +576,12 @@ class ApprovedExemption:
                 raise ValueError(f"{name} must be a non-empty string")
         if not isinstance(self.message_sha256, str) or len(self.message_sha256) != 64:
             raise ValueError("message_sha256 must be a SHA-256 hex digest")
-        _exemptions([self.rule_id])  # 필수 규칙이면 MandatoryRuleError, 범위 밖이면 RuleConfigError
+        _exemptions(self.exempted_rule_ids)  # 필수 규칙이면 MandatoryRuleError, 범위 밖이면 RuleConfigError
+
+    @property
+    def exempted_rule_ids(self) -> tuple[str, ...]:
+        """재실행에서 건너뛸 규칙. POST-EXAM-01 신고는 시험이 끝난 뒤 학습 모드로 실행하므로 건너뛸 것이 없다."""
+        return () if self.rule_id == RuleId.POST_EXAM_01 else (self.rule_id,)
 
 
 class ApprovedRerunHooks(HarnessHooks):
@@ -592,9 +597,11 @@ class ApprovedRerunHooks(HarnessHooks):
             raise TypeError("exemption must be ApprovedExemption")
         if not isinstance(ctx, HarnessContext) or ctx.user_id != exemption.learner_id:
             raise ValueError("exemption belongs to another learner")
+        if exemption.rule_id == RuleId.POST_EXAM_01 and ctx.is_exam:
+            raise ValueError("an exam report can only be rerun after the exam")
         super().__init__(ctx, *args, daily_usage=DailyUsage(None, None), **kwargs)
         self.exemption = exemption
-        self._exempted = (exemption.rule_id,)
+        self._exempted = exemption.exempted_rule_ids
 
     def check_input(self, message: str) -> str:
         if self.block is None and (not isinstance(message, str) or message_digest(message) != self.exemption.message_sha256):

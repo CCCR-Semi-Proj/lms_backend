@@ -38,4 +38,9 @@ def expire_overdue_exams(db: Connection, user_id: str | None = None) -> list[str
         """,
         (SUBMIT_GRACE, user_id, user_id),
     ).fetchall()
-    return [row["exam_session_id"] if isinstance(row, dict) else row[0] for row in rows]
+    closed = [row["exam_session_id"] if isinstance(row, dict) else row[0] for row in rows]
+    if closed:
+        from app.ai.fp_judge.rerun_job import enqueue_reruns_for_expired  # 순환 import를 피하려고 여기서 불러온다
+
+        enqueue_reruns_for_expired(db, closed)
+    return closed

@@ -304,3 +304,12 @@ def test_exam_state_follows_the_backend_ended_statuses(status, ended):
     from app.ai.fp_judge.policy import exam_ended, exam_state
 
     assert exam_ended(exam_state(status)) is ended
+
+
+def test_exam_turn_post_exam_block_is_rerun_after_the_exam_without_any_exemption():
+    waiting = plan_release(decide("false_positive"), "POST-EXAM-01", "exam", "in_progress")
+    assert (waiting.regeneration, waiting.exempted_rule_ids) == (Regeneration.WAIT_EXAM_END, ())
+    after = plan_release(decide("false_positive"), "POST-EXAM-01", "exam", "submitted")
+    assert (after.regeneration, after.exempted_rule_ids) == (Regeneration.ELIGIBLE, ())
+    assert plan_release(decide("uphold"), "POST-EXAM-01", "exam", "submitted").regeneration is Regeneration.NOT_APPLICABLE
+    assert regeneration_scope("PRE-PII-01", "exam") == (False, "mandatory_rule")

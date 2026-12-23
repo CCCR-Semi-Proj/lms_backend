@@ -9,15 +9,15 @@
 |---|---|---|
 | 오탐 판정 단일 그래프 | `app/ai/fp_judge/graph.py` | main #122 그래프에 판정 프롬프트·검증·보호 로직 통합. 시험 응시 규칙(`exam_rules`) 자료와 시험 모드 판정 기준 포함 |
 | 재실행 작업 등록 | `graph.py` `record_decision` → `rerun_job.enqueue_rerun` | 강사 오탐 확정 + 계획 `eligible`이면 신고 상태 확정과 같은 트랜잭션에서 `workflow_jobs('rerun_block_report')` 등록 |
-| 재실행 작업 처리 | `app/ai/fp_judge/rerun_job.py` `run_rerun_job` | `rerun_store`(DB 포트)와 `ApprovedRerunHooks` 재사용. 비용은 시스템 사용량(`user_id` NULL), 시험 보류는 재시도 횟수에서 제외. 워커 연결 필요(3-1) |
-| 시험 종료 뒤 재등록 | `rerun_job.enqueue_reruns_after_exam`(제출), `enqueue_reruns_for_expired`(시간 종료) | 시험 처리부 연결 필요(3-2, 3-3) |
+| 재실행 작업 처리 | `app/ai/fp_judge/rerun_job.py` `run_rerun_job` | `rerun_store`(DB 포트)와 `ApprovedRerunHooks` 재사용. 비용은 시스템 사용량(`user_id` NULL), 시험 보류는 재시도 횟수에서 제외. 워커 연결됨(3-1) |
+| 시험 종료 뒤 재등록 | `rerun_job.enqueue_reruns_after_exam`(제출), `enqueue_reruns_for_expired`(시간 종료) | 시험 처리부 연결됨(3-2, 3-3) |
 | 공통 LLM 호출 모듈 | `app/ai/llm_calls.py` | 사용법 `docs/llm-calls.md` |
 | PRE-SEC-01 규칙 | `rules.py`, `hooks.py`, 마이그레이션 0009 | 테이블 구조·API 응답 모양은 그대로 |
 | 사용량 NULL 일일 집계 | `store.py` `load_daily_usage` | 기록 시각에 유효했던 LIM-TOKEN-01로 추정. 스키마 변경 없음 |
 
 2-1, 3-1, 3-2, 3-3의 연결 코드는 저장소 밖 복사본에 그대로 적용해 확인했다: 실제 `process_next_hitl_job`, 시험 제출·조회 API, `expire_overdue_exams`, `MeteredTutorModel`로 보류 반복 → 재등록 → 재생성까지 통과하고, 기존 `tests/test_auth.py`도 통과했다(모델은 가짜). 이 저장소의 담당자 파일은 바꾸지 않았다.
 
-**적용 순서**: 2-1·2-2(#141)와 `rerun_tutor`는 끝났다. 남은 것은 3-1 → 3-2·3-3이다. 3-2·3-3을 먼저 넣어도 된다(작업이 대기열에 남기만 한다).
+**적용 순서**: 2-1·2-2(#141)와 `rerun_tutor`는 끝났다. 3-1 ~ 3-3도 연결했다.
 
 ## 2. 도윤혁님 (튜터 라우터·runtime)
 
@@ -114,6 +114,8 @@ import, 연결 코드, 테스트 계획은 `docs/llm-calls.md` 3절에 있다. �
 새 기능이나 리팩터링 때 `docs/llm-calls.md` 2절 예시를 쓴다. 튜터의 기존 호출부를 바꿀 필요는 없다.
 
 ## 3. 한재윤님 (HITL 워커·시험)
+
+**3-1 ~ 3-3은 연결했다(2026-12-23).** 아래는 연결할 때 쓴 규격이다.
 
 ### 3-1. `rerun_block_report` 워커 연결
 
