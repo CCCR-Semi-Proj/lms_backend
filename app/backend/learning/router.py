@@ -96,7 +96,7 @@ def read_unit_summaries(db: AuthDatabase, user_id: str, course_id: str, unit_id:
             ) AS "completedSectionIds",
             count(s.section_id) > 0 AND count(sc.section_id) = count(s.section_id) AS completed
         FROM course_memberships m
-        LEFT JOIN units u ON u.course_id = m.course_id
+        LEFT JOIN units u ON u.course_id = m.course_id AND u.is_active
             AND (%s::text IS NULL OR u.unit_id = %s)
         LEFT JOIN sections s ON s.unit_id = u.unit_id
         LEFT JOIN section_completions sc ON sc.section_id = s.section_id AND sc.user_id = m.user_id
@@ -131,7 +131,7 @@ def get_unit(
         LEFT JOIN course_memberships m ON m.course_id = u.course_id AND m.user_id = %s
         LEFT JOIN sections s ON s.unit_id = u.unit_id AND m.user_id IS NOT NULL
         LEFT JOIN section_completions sc ON sc.section_id = s.section_id AND sc.user_id = m.user_id
-        WHERE u.unit_id = %s
+        WHERE u.unit_id = %s AND u.is_active
         ORDER BY s.sort_order, s.section_id
         """,
         (learner.id, unit_id),
@@ -167,7 +167,7 @@ def complete_section(
     db: AuthDatabase,
     request: Request,
 ) -> UnitSummary:
-    unit = db.execute("SELECT course_id FROM units WHERE unit_id = %s FOR SHARE", (unit_id,)).fetchone()
+    unit = db.execute("SELECT course_id FROM units WHERE unit_id = %s AND is_active FOR SHARE", (unit_id,)).fetchone()
     if unit is None:
         raise ApiError(404, "NOT_FOUND", "단원을 찾을 수 없습니다.")
 

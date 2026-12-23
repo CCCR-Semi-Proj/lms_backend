@@ -35,6 +35,7 @@ class AdminUnit(BaseModel):
     sectionCount: int
     docCount: int
     questionCount: int
+    isActive: bool
 
 
 class AdminQuestion(BaseModel):

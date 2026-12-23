@@ -17,7 +17,7 @@ def read_quiz_stats(db: AuthDatabase, user_id: str, course_id: str) -> dict:
         JOIN units ON units.unit_id = sessions.unit_id
         LEFT JOIN quiz_attempts attempts
             ON attempts.session_id = sessions.session_id AND attempts.user_id = sessions.user_id
-        WHERE sessions.user_id = %s AND units.course_id = %s
+        WHERE sessions.user_id = %s AND units.course_id = %s AND units.is_active
         GROUP BY GROUPING SETS ((sessions.unit_id), ())
         """,
         (user_id, course_id),

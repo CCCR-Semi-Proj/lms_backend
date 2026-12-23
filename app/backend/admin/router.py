@@ -343,7 +343,7 @@ def read_admin_units(db: AuthDatabase, unit_id: str | None = None):
     return db.execute(
         """
         SELECT u.unit_id AS id, u.course_id AS "courseId", u.sort_order AS "sortOrder",
-            u.title, coalesce(u.summary, '') AS summary,
+            u.title, coalesce(u.summary, '') AS summary, u.is_active AS "isActive",
             (SELECT count(*) FROM sections WHERE unit_id = u.unit_id) AS "sectionCount",
             (SELECT count(*) FROM documents WHERE unit_id = u.unit_id) AS "docCount",
             (SELECT count(*) FROM questions WHERE unit_id = u.unit_id AND is_active) AS "questionCount"
@@ -381,7 +381,7 @@ def create_unit(body: CreateUnit, admin: Admin, db: AuthDatabase, request: Reque
     )
     unit = AdminUnit(
         id=unit_id, courseId=body.courseId, sortOrder=body.sortOrder,
-        title=body.title, summary=summary, sectionCount=0, docCount=0, questionCount=0,
+        title=body.title, summary=summary, sectionCount=0, docCount=0, questionCount=0, isActive=True,
     )
     audit_change(db, admin, request, "unit.create", unit_id, None, unit.model_dump())
     return unit
@@ -413,6 +413,19 @@ def update_unit(unit_id: str, body: UpdateUnit, admin: Admin, db: AuthDatabase, 
     result = AdminUnit.model_validate(row)
     db.commit()
     return result
+
+
+@router.delete("/units/{unit_id}", status_code=204)
+def deactivate_unit(unit_id: str, admin: Admin, db: AuthDatabase, request: Request):
+    with db.transaction():
+        unit = db.execute("SELECT is_active FROM units WHERE unit_id = %s FOR UPDATE", (unit_id,)).fetchone()
+        if unit is None:
+            raise ApiError(404, "NOT_FOUND", "단원이 없습니다.")
+        if unit["is_active"]:
+            db.execute("UPDATE units SET is_active = false WHERE unit_id = %s", (unit_id,))
+            audit_change(db, admin, request, "unit.deactivate", unit_id,
+                         {"isActive": True}, {"isActive": False})
+    db.commit()
 
 
 def read_sections(db: AuthDatabase, unit_id: str):

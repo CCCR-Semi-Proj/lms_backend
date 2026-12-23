@@ -2283,7 +2283,7 @@ def test_admin_updates_unit_metadata_and_preserves_learning_records(completion_u
     assert response.status_code == 200, response.text
     updated = {
         "id": "unit-1", "courseId": "saa", "sortOrder": 1, "title": "Updated title", "summary": "Original outline",
-        "sectionCount": 2, "docCount": 1, "questionCount": 0,
+        "sectionCount": 2, "docCount": 1, "questionCount": 0, "isActive": True,
     }
     assert response.json() == updated
     assert client.patch(admin_url, headers=headers, json={}).json() == updated
@@ -4087,3 +4087,40 @@ def test_deactivation_preserves_started_exam(exam_course_pool):
     assert db.execute("""
         SELECT count(*) FROM exam_session_questions WHERE exam_session_id = %s AND question_id = %s
     """, (next_exam["examSessionId"], question_id)).fetchone() == (0,)
+
+
+def test_admin_deactivates_unit_preserving_quiz_and_exam(exam_course_pool):
+    client, db, learner = exam_course_pool
+    db.execute("""
+        INSERT INTO users (user_id, email, name, role, password_hash)
+        SELECT 'admin', 'admin@lms.test', 'Administrator', 'admin', password_hash
+        FROM users WHERE user_id = 'learner'
+    """)
+    admin = bearer(issue_access_token("admin"))
+    quiz = client.post("/api/v1/units/unit-1/quiz-sessions", headers=learner).json()
+    mcq = next(item["question"]["id"] for item in quiz["items"] if item["question"]["questionType"] == "mcq")
+    exams = "/api/v1/exams/sessions"
+    exam = client.post(exams, headers=learner, json={"courseId": "saa", "camera": {"ready": True}}).json()
+    url = "/api/v1/admin/units/unit-1"
+    assert client.delete(url).status_code == 401
+    assert client.delete(url, headers=learner).status_code == 403
+    assert client.delete(url.replace("unit-1", "missing"), headers=admin).status_code == 404
+    assert client.delete(url, headers=admin).status_code == 204
+    assert client.delete(url, headers=admin).status_code == 204
+    assert db.execute("SELECT count(*) FROM audit_logs WHERE action = 'unit.deactivate'").fetchone() == (1,)
+    assert next(u for u in client.get('/api/v1/admin/units', headers=admin).json() if u["id"] == "unit-1")["isActive"] is False
+    assert [u["id"] for u in client.get('/api/v1/courses/saa/units', headers=learner).json()] == ["unit-2"]
+    assert client.get('/api/v1/units/unit-1', headers=learner).status_code == 404
+    assert client.post('/api/v1/units/unit-1/sections/intro/complete', headers=learner).status_code == 404
+    assert client.post('/api/v1/units/unit-1/quiz-sessions', headers=learner).status_code == 404
+    assert client.get(f"{exams}/current", headers=learner).json() == exam
+    assert client.post(f"{exams}/{exam['examSessionId']}/submit", headers=learner, json={"answers": {}}).status_code == 200
+    response = client.post(f"/api/v1/quiz-sessions/{quiz['id']}/submit", headers=learner,
+                           json={"answers": [{"questionId": mcq, "chosenChoice": 0}]})
+    assert response.status_code == 200
+    assert client.get(f"/api/v1/quiz-sessions/{quiz['id']}", headers=learner).status_code == 200
+    next_exam = client.post(exams, headers=learner, json={"courseId": "saa", "camera": {"ready": True}}).json()
+    assert db.execute("""SELECT count(*) FROM exam_session_questions i JOIN questions q USING (question_id)
+                         WHERE i.exam_session_id = %s AND q.unit_id = 'unit-1'""",
+                      (next_exam["examSessionId"],)).fetchone() == (0,)
+    assert db.execute("SELECT count(*) FROM section_completions WHERE user_id = 'learner'").fetchone() == (2,)
