@@ -185,14 +185,19 @@ def test_no_rerank_call_when_search_found_nothing():
 
 
 def test_parse_plan_keeps_known_tasks_and_falls_back_otherwise():
-    assert parse_plan(plan("가  나", "가 나", "다", "라", "마"), "질문") == (["가 나", "다", "라"], [])
-    assert parse_plan(plan(guide="greeting"), "질문") == ([], ["greeting"])
-    assert parse_plan(plan(guide="엉뚱한 값"), "질문") == ([], ["out_of_scope"])
-    assert parse_plan(plan("검색", guide="progress"), "질문") == (["검색"], ["progress"])
-    assert parse_plan(plan(""), "질문") == (["질문"], [])
-    assert len(parse_plan(plan("가" * 1000), "질문")[0][0]) == 300
+    def read(text):
+        return [(task["type"], task["query"]) for task in parse_plan(text, "질문")]
+
+    assert read(plan("가  나", "가 나", "다", "라", "마")) == [("search", "가 나"), ("search", "다"), ("search", "라")]
+    assert read(plan(guide="greeting")) == [("greeting", "질문")]
+    assert read(plan(guide="엉뚱한 값")) == [("out_of_scope", "질문")]
+    assert read(plan("검색", guide="progress")) == [("search", "검색"), ("progress", "질문")]
+    assert read(guides("progress", "progress", queries=("검색",))) == [("search", "검색"), ("progress", "질문")]
+    assert read(plan("")) == [("search", "질문")]
+    assert [task["id"] for task in parse_plan(plan("가", "나", guide="progress"), "질문")] == ["t1", "t2", "t3"]
+    assert len(parse_plan(plan("가" * 1000), "질문")[0]["query"]) == 300
     for bad in ("", "검색 문장", "[]", '{"tasks": "x"}', '{"tasks": [{"type": "delete_all"}, 1]}'):
-        assert parse_plan(bad, "질문") == ([], [])
+        assert parse_plan(bad, "질문") == []
 
 
 def test_guide_answers_without_search_or_other_models_and_still_checks_the_output():
