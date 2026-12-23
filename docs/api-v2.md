@@ -832,7 +832,7 @@ v1은 계정을 DB 초기화로 넣고, 계정 생성 API는 두지 않는다.
 
 계정 역할은 생성할 때 지정하며, 이후 변경 요청은 `400 INVALID_USER`로 거부한다. 관리자가 자신의 계정을 비활성화하려 하면 `403 SELF_ADMIN_LOCKOUT`을 반환한다.
 
-권한표의 `apis`는 등록된 인증 API를 `메서드 /경로` 형식으로 보여 준다. 본인·수강·담당 과목 검사는 실제 API가 수행한다. `mcpTools`는 역할에 직접 공개된 도구를 표시하며 현재는 빈 배열을 반환한다. AWS 공식 문서 검색은 튜터 API 내부에서 호출된다.
+권한표의 `apis`는 등록된 인증 API를 `메서드 /경로` 형식으로 보여 준다. `mcpTools`는 역할에 허용된 자체 MCP 도구 이름을 표시한다. 수강생은 `learning_history_get_completed_units`, `learning_history_get_recent_attempts`, `question_bank_get_questions`, `grade_get_appeal_attempt`를, 강사는 `grade_get_appeal_attempt`, `grade_apply_appeal_correction`을 사용할 수 있다. 관리자에게 허용된 자체 MCP 도구는 없다. 본인·수강·담당 과목·시험 상태와 승인 여부 등은 실제 API와 도구가 검사한다. AWS 공식 문서 검색은 튜터 API 내부에서 호출된다.
 
 ### 10.2 콘텐츠 (UNITS, DOCUMENTS, DOCUMENT_VERSIONS, DOCUMENT_CHUNKS)
 
