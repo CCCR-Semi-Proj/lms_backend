@@ -2768,7 +2768,16 @@ def test_admin_permission_table_lists_registered_role_apis(managed_users):
     assert response.status_code == 200
     table = response.json()
     assert [row["role"] for row in table] == ["learner", "instructor", "admin"]
-    assert all(row["mcpTools"] == [] for row in table)
+    assert {row["role"]: row["mcpTools"] for row in table} == {
+        "learner": [
+            "grade_get_appeal_attempt",
+            "learning_history_get_completed_units",
+            "learning_history_get_recent_attempts",
+            "question_bank_get_questions",
+        ],
+        "instructor": ["grade_apply_appeal_correction", "grade_get_appeal_attempt"],
+        "admin": [],
+    }
     assert all(row["apis"] == sorted(set(row["apis"])) for row in table)
     permissions = {row["role"]: set(row["apis"]) for row in table}
     assert permissions["learner"] & permissions["instructor"] == {"GET /auth/me"}

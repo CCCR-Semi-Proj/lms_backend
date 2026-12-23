@@ -4,6 +4,16 @@ from app.backend.auth.accounts import UserRole
 API_PREFIX = "/api"
 HTTP_METHODS = ("delete", "get", "head", "options", "patch", "post", "put", "trace")
 ROLES: tuple[UserRole, ...] = ("learner", "instructor", "admin")
+MCP_TOOLS_BY_ROLE: dict[UserRole, tuple[str, ...]] = {
+    "learner": (
+        "grade_get_appeal_attempt",
+        "learning_history_get_completed_units",
+        "learning_history_get_recent_attempts",
+        "question_bank_get_questions",
+    ),
+    "instructor": ("grade_apply_appeal_correction", "grade_get_appeal_attempt"),
+    "admin": (),
+}
 ROLE_BY_TAG: dict[str, UserRole] = {
     "learning": "learner",
     "assessment": "learner",
@@ -34,5 +44,5 @@ def read_role_permissions(paths: dict) -> list[RolePermission]:
             for role in roles_for_operation(path, operation.get("tags", [])):
                 apis[role].add(f"{method.upper()} {path}")
 
-    # This table lists tools exposed directly to a role. Tutor tools run inside its API.
-    return [RolePermission(role=role, apis=sorted(apis[role]), mcpTools=[]) for role in ROLES]
+    # Display only: each MCP tool still enforces its own role and resource restrictions.
+    return [RolePermission(role=role, apis=sorted(apis[role]), mcpTools=list(MCP_TOOLS_BY_ROLE[role])) for role in ROLES]
