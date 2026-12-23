@@ -3992,3 +3992,33 @@ def test_assembled_tutor_records_every_call_under_the_given_owner(exam_course_po
     db.row_factory = previous
     rows = usage_rows(db)
     assert len(rows) == 2 and all(row[0] is None for row in rows)
+
+
+def test_admin_question_import_validates_and_is_atomic(managed_users):
+    client, db, admin, learner = managed_users
+    db.execute("INSERT INTO units (unit_id, course_id, sort_order, title) VALUES ('questions-unit', 'saa', 1, 'Questions')")
+    url = "/api/v1/admin/units/questions-unit/questions:import"
+    question = {"question_id": "test-q1", "question_type": "mcq", "prompt": "Question?",
+                "difficulty": "easy", "is_active": True, "max_score": 1, "explanation": "Explanation",
+                "private_grading_material": None, "choices": ["A", "B"], "correct_choice": 1,
+                "rubric": None, "source_refs": []}
+    assert client.post(url, json=[question]).status_code == 401
+    assert client.post(url, headers=learner, json=[question]).status_code == 403
+    assert client.post(url.replace("questions-unit", "missing"), headers=admin, json=[question]).status_code == 404
+    assert client.post(url, headers=admin, json=[question, question]).json()["code"] == "DUPLICATE_QUESTION_ID"
+    assert client.post(url, headers=admin, json=[{**question, "correct_choice": 2}]).json()["code"] == "INVALID_QUESTION"
+    assert client.post(url, headers=admin, json=[question]).json() == {"created": 1, "updated": 0}
+    response = client.post(url, headers=admin, json=[{**question, "question_id": "new-q"}, question])
+    assert response.status_code == 409
+    assert db.execute("SELECT question_id, unit_id, correct_choice FROM questions ORDER BY question_id").fetchall() == [("test-q1", "questions-unit", 1)]
+    assert db.execute("SELECT count(*) FROM audit_logs WHERE action = 'question.import'").fetchone() == (1,)
+
+
+def test_admin_question_import_essay_rubric(managed_users):
+    client, db, admin, _ = managed_users
+    db.execute("INSERT INTO units (unit_id, course_id, sort_order, title) VALUES ('questions-unit', 'saa', 1, 'Questions')")
+    url = "/api/v1/admin/units/questions-unit/questions:import"
+    question = {"question_id": "essay-1", "question_type": "essay", "prompt": "Explain", "max_score": 2,
+                "rubric": [{"rubricId": "r1", "criterion": "Explain", "points": 2, "strict": ["term"]}]}
+    assert client.post(url, headers=admin, json=[{**question, "max_score": 3}]).status_code == 400
+    assert client.post(url, headers=admin, json=[question]).json()["created"] == 1
