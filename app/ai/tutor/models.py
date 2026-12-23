@@ -142,6 +142,8 @@ class TutorDeps:
     unit_title: str | None = None  # 지금 보고 있는 단원 제목(개인정보를 가린 값)
     course_title: str | None = None
     history: tuple["PlanTurn", ...] = ()  # 같은 대화의 최근 문답(오래된 것부터, 학습 모드만)
+    # 과목 ID를 받아 학습자 본인의 진도 안내 문구를 돌려준다. 없으면 progress 작업은 고정 문구로 안내한다
+    progress: Callable[[str], str] | None = None
 
 
 class TutorModelError(RuntimeError):

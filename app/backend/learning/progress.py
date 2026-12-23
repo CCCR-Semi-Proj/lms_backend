@@ -5,6 +5,7 @@ from app.backend.learning.schemas import CoachSuggestion, ProgressReport, UnitPr
 
 KOREA_TIME = timezone(timedelta(hours=9))
 ONE_DAY = timedelta(days=1)
+WEAK_ACCURACY = 0.7  # 단원 문제 정답률이 이보다 낮으면 약점 단원
 
 
 def read_quiz_stats(db: AuthDatabase, user_id: str, course_id: str) -> dict:
@@ -84,7 +85,7 @@ def build_progress(
             quizAccuracy=quiz.get("accuracy"), quizAttempts=quiz.get("rounds", 0), completed=summary.completed,
         ))
 
-    weak_units = [unit for unit in units if unit.quizAccuracy is not None and unit.quizAccuracy < 0.7]
+    weak_units = [unit for unit in units if unit.quizAccuracy is not None and unit.quizAccuracy < WEAK_ACCURACY]
     section_count = sum(summary.sectionCount for summary in summaries)
     completed_sections = sum(len(summary.completedSectionIds) for summary in summaries)
     now = datetime.now(timezone.utc)

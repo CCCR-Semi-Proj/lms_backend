@@ -7,6 +7,7 @@ from app.ai.prompts import PLAN_PROMPT, RERANK_PROMPT, TUTOR_PROMPT, Prompt
 from app.ai.tokens import count_tokens, truncate_tokens
 from app.ai.tutor.models import PlanContext, PlanTurn
 from app.ai.tutor.ports import Chunk
+from app.ai.tutor.state import Task, TaskType
 
 
 def _chunk_lines(chunks: Sequence[Chunk]) -> list[str]:
@@ -104,33 +105,35 @@ def build_plan_prompt(context: PlanContext, history_budget: int, prompt: Prompt 
     return "\n".join(lines) + "\n"
 
 
-def parse_plan(text: str, question: str) -> tuple[list[str], list[str]]:
-    """(검색 문장 목록, 안내 이유 목록)을 돌려준다.
+def parse_plan(text: str, question: str) -> list[Task]:
+    """모델 응답을 작업 목록으로 바꾼다. 순서를 지키며 같은 검색 문장과 같은 안내 이유는 한 번만 둔다.
 
-    읽을 수 없거나 쓸 작업이 없으면 ([], [])이고, 호출한 쪽은 원래 질문 하나로 검색한다. 모르는 작업 종류는 버린다.
+    읽을 수 없거나 쓸 작업이 없으면 []이고, 호출한 쪽은 원래 질문 하나로 검색한다. 모르는 작업 종류는 버린다.
     """
     try:
-        tasks = json.loads(text or "")["tasks"]
-        if not isinstance(tasks, list):
+        items = json.loads(text or "")["tasks"]
+        if not isinstance(items, list):
             raise TypeError
     except (ValueError, KeyError, TypeError):
-        return [], []
-    queries: list[str] = []
-    reasons: list[str] = []
-    for task in tasks:
-        if not isinstance(task, dict):
+        return []
+    wanted: list[tuple[TaskType, str]] = []
+    searches = 0
+    for item in items:
+        if not isinstance(item, dict):
             continue
-        if task.get("type") == "concept_search":
-            query = task.get("query")
+        if item.get("type") == "concept_search":
+            query = item.get("query")
             line = " ".join(query.split())[:MAX_QUERY_CHARS].strip() if isinstance(query, str) else ""
-            line = line or question.strip()
-            if line not in queries:
-                queries.append(line)
-        elif task.get("type") == "guide":
-            reason = task.get("reason") if task.get("reason") in GUIDE_REASONS else "out_of_scope"
-            if reason not in reasons:
-                reasons.append(reason)
-    return queries[:MAX_TASKS], reasons
+            task = ("search", line or question.strip())
+            if task not in wanted and searches < MAX_TASKS:
+                wanted.append(task)
+                searches += 1
+        elif item.get("type") == "guide":
+            reason = item.get("reason") if item.get("reason") in GUIDE_REASONS else "out_of_scope"
+            task = (reason, question.strip())
+            if task not in wanted:
+                wanted.append(task)
+    return [{"id": f"t{number}", "type": kind, "query": query} for number, (kind, query) in enumerate(wanted, start=1)]
 
 
 def build_rerank_prompt(question: str, chunks: Sequence[Chunk], top_k: int, prompt: Prompt = RERANK_PROMPT) -> str:

@@ -16,9 +16,11 @@ from app.ai.tutor.models import (
 )
 from app.ai.tutor.nodes import SEARCH_TOOL_POLICY
 from app.ai.tutor.ports import Chunk, make_chunk_id
+from app.ai.tutor.progress import PROGRESS_POLICY, progress_message
 from app.ai.tutor.prompting import build_plan_prompt, build_rerank_prompt, fit_history, parse_plan, parse_ranking
 from app.ai.tutor.service import run_tutor
-from app.safety.harness.context import build_context
+from app.backend.learning.schemas import ProgressReport, UnitProgress
+from app.safety.harness.context import ActiveExam, build_context
 from app.safety.harness.hooks import DailyUsage, HarnessHooks
 from app.safety.harness.output_checks import SemanticVerdict
 from app.safety.harness.rules import INITIAL_RULE_VERSIONS, RuleId, RuleSnapshot
@@ -75,7 +77,7 @@ def make(*, rewriter=None, reranker=None, llm=None, token_limit=8000, config=Non
 
     def hooks_factory(context):
         hooks = RecordingHooks(
-            context, snapshot(token_limit), daily_usage=DailyUsage(0, 100_000), tool_policies=(SEARCH_TOOL_POLICY,),
+            context, snapshot(token_limit), daily_usage=DailyUsage(0, 100_000), tool_policies=(SEARCH_TOOL_POLICY, PROGRESS_POLICY),
             semantic_checker=lambda text: SemanticVerdict(True), clock=lambda: datetime(2026, 12, 21, tzinfo=UTC),
         )
         box.append(hooks)
@@ -185,14 +187,19 @@ def test_no_rerank_call_when_search_found_nothing():
 
 
 def test_parse_plan_keeps_known_tasks_and_falls_back_otherwise():
-    assert parse_plan(plan("가  나", "가 나", "다", "라", "마"), "질문") == (["가 나", "다", "라"], [])
-    assert parse_plan(plan(guide="greeting"), "질문") == ([], ["greeting"])
-    assert parse_plan(plan(guide="엉뚱한 값"), "질문") == ([], ["out_of_scope"])
-    assert parse_plan(plan("검색", guide="progress"), "질문") == (["검색"], ["progress"])
-    assert parse_plan(plan(""), "질문") == (["질문"], [])
-    assert len(parse_plan(plan("가" * 1000), "질문")[0][0]) == 300
+    def read(text):
+        return [(task["type"], task["query"]) for task in parse_plan(text, "질문")]
+
+    assert read(plan("가  나", "가 나", "다", "라", "마")) == [("search", "가 나"), ("search", "다"), ("search", "라")]
+    assert read(plan(guide="greeting")) == [("greeting", "질문")]
+    assert read(plan(guide="엉뚱한 값")) == [("out_of_scope", "질문")]
+    assert read(plan("검색", guide="progress")) == [("search", "검색"), ("progress", "질문")]
+    assert read(guides("progress", "progress", queries=("검색",))) == [("search", "검색"), ("progress", "질문")]
+    assert read(plan("")) == [("search", "질문")]
+    assert [task["id"] for task in parse_plan(plan("가", "나", guide="progress"), "질문")] == ["t1", "t2", "t3"]
+    assert len(parse_plan(plan("가" * 1000), "질문")[0]["query"]) == 300
     for bad in ("", "검색 문장", "[]", '{"tasks": "x"}', '{"tasks": [{"type": "delete_all"}, 1]}'):
-        assert parse_plan(bad, "질문") == ([], [])
+        assert parse_plan(bad, "질문") == []
 
 
 def test_guide_answers_without_search_or_other_models_and_still_checks_the_output():
@@ -300,6 +307,23 @@ def test_a_greeting_next_to_a_concept_adds_nothing():
     deps, _, llm, _ = make(rewriter=FakeAux(guides("greeting", queries=("보안 그룹",))))
     result = ask(deps)
     assert result.answer == llm.answer and "[요청 1]" not in llm.calls[0]["prompt"].split("[근거]\n")[-1]
+
+
+@pytest.mark.parametrize("greeting", [(), ("greeting",)])
+def test_a_question_judged_out_of_scope_is_still_searched_and_answered_when_there_is_evidence(greeting):
+    deps, retriever, llm, box = make(rewriter=FakeAux(guides("out_of_scope", *greeting)))
+    result = ask(deps)
+    assert result.status == "answered" and result.citations and result.answer == llm.answer
+    assert len(retriever.calls) == 1 and len(llm.calls) == 1
+    assert "[요청 1]" not in llm.calls[0]["prompt"].split("[근거]\n")[-1]
+
+
+def test_a_question_judged_out_of_scope_without_evidence_gets_the_out_of_scope_guide():
+    deps, retriever, llm, box = make(rewriter=FakeAux(guides("out_of_scope")), retriever=FakeRetriever([]))
+    result = ask(deps)
+    assert result.status == "answered" and result.citations == ()
+    assert result.answer == GUIDE_MESSAGES["out_of_scope"]
+    assert len(retriever.calls) == 1 and llm.calls == [] and box[0].calls[-1] == "check_output"
 
 
 def test_guides_alone_answer_each_request_except_a_greeting():
@@ -429,3 +453,90 @@ def test_rerank_input_is_cut_to_its_budget_instead_of_blocking():
     assert result.status == "answered"
     prompt = reranker.calls[0]["prompt"]
     assert "[1] " in prompt and "[20] " not in prompt
+
+
+# ---------- 진도 작업 ----------
+
+PROGRESS_TEXT = "약점 단원은 「네트워크」 40%입니다."
+
+
+def with_progress(deps):
+    seen = []
+
+    def lookup(course_id):
+        seen.append(course_id)
+        return PROGRESS_TEXT
+
+    return replace(deps, progress=lookup), seen
+
+
+def test_a_progress_request_is_answered_from_the_lookup_without_the_answer_model():
+    deps, retriever, llm, box = make(rewriter=FakeAux(guides("progress")))
+    deps, seen = with_progress(deps)
+    result = ask(deps)
+
+    assert (result.status, result.answer, result.citations) == ("answered", PROGRESS_TEXT, ())
+    assert seen == ["saa"] and retriever.calls == [] and llm.calls == []
+    assert box[0].calls.count("before_tool") == 1
+
+
+def test_progress_text_follows_the_answer_of_a_concept_question():
+    deps, _, llm, _ = make(rewriter=FakeAux(guides("progress", queries=("보안 그룹",))))
+    deps, seen = with_progress(deps)
+
+    assert ask(deps).answer == f"{llm.answer}\n\n{PROGRESS_TEXT}"
+    assert seen == ["saa"] and PROGRESS_TEXT not in llm.calls[0]["prompt"]
+    # 안내할 부분은 답변 모델의 질문에 넣지 않는다
+    assert llm.calls[0]["question"] == "보안 그룹" and QUESTION not in llm.calls[0]["prompt"]
+
+
+def test_progress_is_not_looked_up_unless_it_was_asked():
+    deps, _, _, _ = make(rewriter=FakeAux(guides(queries=("보안 그룹",))))
+    deps, seen = with_progress(deps)
+    ask(deps)
+
+    assert seen == []
+
+
+def test_progress_is_not_looked_up_during_an_exam():
+    deps, _, _, box = make(rewriter=FakeAux(guides("progress")))
+    deps, seen = with_progress(deps)
+    exam = build_context(
+        user_id="u-1", course_id="saa", feature="tutor", requested_mode="exam", request_id="req_1", trace_id="t-1",
+        completed_unit_ids={"u1"}, active_exam=ActiveExam("ex-1", None), current_unit_id="u1", thread_id="th-1",
+    )
+    run_tutor(TutorRequest(QUESTION, exam), deps)
+
+    assert seen == [] and "before_tool" not in box[0].calls
+
+
+def report(accuracy, *units):
+    rows = [
+        UnitProgress(
+            unitId=f"u{n}", title=title, sortOrder=n, progressRate=1, quizAccuracy=value, quizAttempts=1,
+            completed=True,
+        )
+        for n, (title, value) in enumerate(units, start=1)
+    ]
+    return ProgressReport(
+        userId="u-1", courseId="saa", overallProgress=0.5, completedUnits=len(rows), totalUnits=4,
+        quizAccuracy=accuracy, studyStreakDays=0, units=rows,
+        weakUnitIds=[r.unitId for r in rows if r.quizAccuracy is not None and r.quizAccuracy < 0.7],
+        coach=[], updatedAt=datetime(2026, 12, 21, tzinfo=UTC),
+    )
+
+
+def test_progress_message_lists_weak_units_from_the_lowest_accuracy():
+    text = progress_message(report(0.6, ("스토리지", 0.65), ("네트워크", 0.4), ("보안", 0.9)))
+
+    assert "전체 진도는 50%입니다(단원 4개 중 3개 완료)." in text
+    assert "약점 단원(정답률 70% 미만)은 「네트워크」 40%, 「스토리지」 65%입니다." in text
+    assert "보안" not in text
+
+
+def test_progress_message_without_weak_units_or_quiz_results():
+    assert "약점 단원은 없습니다" in progress_message(report(0.9, ("보안", 0.9)))
+    assert "아직 채점된 단원 문제가 없어" in progress_message(report(None))
+    many = progress_message(report(0.1, *((f"단원{n}", 0.1) for n in range(7))))
+    assert "외 2개" in many and "「단원5」" not in many
+

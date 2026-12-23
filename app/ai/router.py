@@ -12,6 +12,7 @@ from app.ai.llm_calls import estimate_input_tokens
 from app.ai.tutor.aws_documentation import AWS_DOCUMENTATION_POLICY
 from app.ai.tutor.models import Status, TutorModelError, TutorRequest, TutorResult
 from app.ai.tutor.nodes import SEARCH_TOOL_POLICY
+from app.ai.tutor.progress import PROGRESS_POLICY, progress_message
 from app.ai.tutor.runtime import (
     TutorRuntime, assemble_tutor, get_tutor_runtime,
 )
@@ -21,6 +22,8 @@ from app.backend.auth.accounts import AuthDatabase
 from app.backend.auth.router import unauthorized
 from app.backend.errors import ApiError, ApiErrorBody, ApiRoute, get_request_id
 from app.backend.learning.router import Learner, read_unit_summaries, reject_unenrolled
+from app.backend.learning.progress import build_progress
+from app.backend.learning.schemas import UnitSummary
 from app.safety.harness.context import ActiveExam, Feature, HarnessContext, build_context
 from app.safety.harness.hooks import USAGE_UNKNOWN, HarnessHooks
 from app.safety.harness.input_checks import mask_pii
@@ -248,8 +251,14 @@ def ask_tutor(
         # 설정 누락은 정책 차단이 아니라 장애다. 대화와 차단 기록을 남기지 않는다
         raise ApiError(503, "TUTOR_UNAVAILABLE", "현재 AI 튜터를 사용할 수 없습니다.")
     runtime, model, guard_failures, checkers = built.runtime, built.model, built.guard_failures, built.hook_runtime
-    deps = replace(built.deps, hooks_factory=lambda context: meter.bind(HarnessHooks(
-        context, snapshot, daily_usage=daily_usage, tool_policies=(SEARCH_TOOL_POLICY, AWS_DOCUMENTATION_POLICY),
+
+    def own_progress(course_id: str) -> str:
+        rows = read_unit_summaries(db, learner.id, course_id)
+        summaries = [UnitSummary.model_validate(row) for row in rows if row["id"] is not None]
+        return progress_message(build_progress(db, learner.id, course_id, summaries))
+
+    deps = replace(built.deps, progress=own_progress, hooks_factory=lambda context: meter.bind(HarnessHooks(
+        context, snapshot, daily_usage=daily_usage, tool_policies=(SEARCH_TOOL_POLICY, AWS_DOCUMENTATION_POLICY, PROGRESS_POLICY),
         registered_names=names, input_policy=checkers.input_policy, semantic_checker=checkers.semantic_checker,
         exam_semantic_checker=checkers.exam_semantic_checker, exam_question=question,
     )))
