@@ -47,6 +47,13 @@ class AdminQuestion(BaseModel):
     maxScore: float
 
 
+class AdminQuestionDetail(AdminQuestion):
+    choices: list[str] | None
+    correctChoice: int | None
+    explanation: str | None
+    rubric: list[JsonValue] | None
+
+
 class ContentDocument(BaseModel):
     docId: str
     fileName: str

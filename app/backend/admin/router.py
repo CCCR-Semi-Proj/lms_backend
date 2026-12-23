@@ -21,6 +21,7 @@ from app.backend.admin.permissions import read_role_permissions
 from app.backend.admin.schemas import (
     AdminSection,
     AdminQuestion,
+    AdminQuestionDetail,
     AdminUnit,
     AdminUser,
     AuditLog,
@@ -517,6 +518,20 @@ def list_questions(unit_id: str, admin: Admin, db: AuthDatabase):
            FROM questions WHERE unit_id = %s ORDER BY is_active DESC, question_id''',
         (unit_id,),
     ).fetchall()
+
+
+@router.get("/units/{unit_id}/questions/{question_id}", response_model=AdminQuestionDetail)
+def get_question(unit_id: str, question_id: str, admin: Admin, db: AuthDatabase):
+    question = db.execute(
+        '''SELECT question_id AS id, question_type AS "questionType", prompt, difficulty,
+                  is_active AS "isActive", max_score AS "maxScore", choices,
+                  correct_choice AS "correctChoice", explanation, rubric
+           FROM questions WHERE unit_id = %s AND question_id = %s''',
+        (unit_id, question_id),
+    ).fetchone()
+    if question is None:
+        raise ApiError(404, "NOT_FOUND", "문제를 찾을 수 없습니다.")
+    return question
 
 
 @router.delete("/units/{unit_id}/questions/{question_id}", status_code=204)
