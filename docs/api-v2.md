@@ -357,7 +357,7 @@ LMS_AWS_DOCS_SCOPE_FILE=./config/aws-docs-scope.json
 - 상대 경로는 API 실행 디렉터리를 기준으로 읽는다. API 이미지에도 이 파일이 포함되므로 `/app/config/aws-docs-scope.json`을 사용할 수 있다.
 - EKS에서 파일을 별도로 관리하려면 ConfigMap의 `aws-docs-scope.json` 키를 `/etc/lms`에 읽기 전용으로 마운트하고, API 컨테이너에 `LMS_AWS_DOCS_SCOPE_FILE=/etc/lms/aws-docs-scope.json`을 설정한다.
 - 기존 인라인 JSON 환경변수인 `LMS_AWS_DOCS_SCOPE`도 지원한다. 두 변수를 지정하면 파일 설정을 우선한다. 파일을 읽을 수 없거나 형식이 잘못되면 설정 오류를 기록하고 저장 자료 검색을 사용한다.
-- 저장 자료를 먼저 검색한다. 마스킹된 질문에서 허용 단원에 등록된 서비스 이름을 찾으면 등록된 이름으로 AWS 문서를 조회한다. AWS에는 서비스 검색어와 문서 URL만 전달한다.
+- 저장 자료 검색과 별개로 조회하고, 근거 토큰 예산도 따로 둔다(500). 마스킹된 질문에서 허용 단원에 등록된 서비스 이름을 찾으면 등록된 이름으로 AWS 문서를 조회한다. AWS에는 서비스 검색어와 문서 URL만 전달한다.
 - 검색 결과와 읽은 최종 문서 모두 `https://docs.aws.amazon.com`의 등록된 안내서 디렉터리 안에 있어야 한다. 검색 결과에 해당 안내서가 없으면 등록한 시작 페이지를 읽는다.
 - AWS MCP 조회가 실패하면 확보된 근거로 답변하고, 근거가 없으면 `not_found`를 반환한다. 설정이 비어 있으면 기존 저장 자료 검색을 사용한다.
 - AWS 공식 문서가 답변에 인용되면 발췌와 검증된 공식 URL이 `citations[].sourceUrl`로 반환되고 튜터 기록에 저장된다. `docId`는 외부 문서 URL에서 생성한 식별자다.

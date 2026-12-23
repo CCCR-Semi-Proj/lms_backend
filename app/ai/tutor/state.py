@@ -23,6 +23,7 @@ class TutorState(TypedDict, total=False):
     tasks: list[str]  # plan이 정리한 검색 문장. 없으면 원래 질문만 검색한다
     guide: str  # 검색 없이 안내할 이유(greeting, progress, out_of_scope)
     groups: list[list[str]]  # 작업이 여러 개일 때 작업별 근거 청크 ID
+    external: list[Chunk]  # AWS 공식 문서 근거. 재정렬하지 않고 학습 자료 뒤에 붙인다
     chunks: list[Chunk]  # 모델에 줄 근거 후보
     status: str  # answered | not_found
     answer: str

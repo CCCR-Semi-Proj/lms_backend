@@ -33,6 +33,7 @@ class TutorConfig:
     top_k: int = 6
     keyword_search: bool = False  # True면 벡터 검색에 키워드 검색을 더해 순위를 합친다(검색기가 정한 순서를 그대로 쓴다)
     min_score: float = 0.0  # 키워드 검색을 켜면: 가장 높은 벡터 점수가 이보다 낮을 때 근거 없음. 끄면: 이보다 낮은 청크를 뺀다
+    aws_context_token_budget: int = 500  # AWS 공식 문서 몫. 학습 자료 예산과 별개다
     context_token_budget: int = 1000  # 모델에 주는 근거 본문의 총 토큰 수 상한
     max_output_tokens: int = 2000
     guard_max_output_tokens: int = 1000  # 입력 정책, 안전성, 시험 정답 검사기

@@ -1,6 +1,6 @@
 """튜터 LangGraph.
 
-    START → check_input → plan → retrieve → rerank → retrieve_aws → generate or not_found → check_output → END
+    START → check_input → plan → retrieve → rerank → generate or not_found → check_output → END
                               └→ guide ───────────────────────────────────────────────────↗
 
 plan은 발화를 작업으로 정리한다. 검색할 것이 없으면 guide로 간다. plan과 rerank는 보조 모델이 설정돼 있을 때만 동작하고, 없으면 아무것도 하지 않고 지나간다(단계 수도 늘지 않는다).
@@ -38,7 +38,6 @@ def build_graph(deps: TutorDeps, hooks: HarnessHooks, ctx: HarnessContext):
     graph.add_node("guide", _traced(nodes.guide))
     graph.add_node("retrieve", _traced(nodes.retrieve))
     graph.add_node("rerank", _traced(nodes.rerank))
-    graph.add_node("retrieve_aws", _traced(nodes.retrieve_aws))
     graph.add_node("generate", _traced(nodes.generate))
     graph.add_node("not_found", _traced(nodes.not_found))
     graph.add_node("check_output", _traced(nodes.check_output))
@@ -48,8 +47,7 @@ def build_graph(deps: TutorDeps, hooks: HarnessHooks, ctx: HarnessContext):
     graph.add_conditional_edges("plan", nodes.route_after_plan, {"guide": "guide", "retrieve": "retrieve"})
     graph.add_edge("guide", "check_output")
     graph.add_edge("retrieve", "rerank")
-    graph.add_edge("rerank", "retrieve_aws")
-    graph.add_conditional_edges("retrieve_aws", nodes.route_after_retrieve, {"generate": "generate", "not_found": "not_found"})
+    graph.add_conditional_edges("rerank", nodes.route_after_retrieve, {"generate": "generate", "not_found": "not_found"})
     graph.add_edge("generate", "check_output")
     graph.add_edge("not_found", "check_output")
     graph.add_edge("check_output", END)

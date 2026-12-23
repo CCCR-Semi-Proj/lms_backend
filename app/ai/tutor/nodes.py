@@ -172,6 +172,21 @@ class TutorNodes:
         cfg = self._deps.config
         return max(1, cfg.top_k // count), max(1, cfg.context_token_budget // count)
 
+    def _aws_documents(self, question: str) -> list[Chunk]:
+        """허용 단원의 AWS 공식 문서를 찾는다. 학습 자료와 예산이 따로이고 재정렬하지 않는다."""
+        docs = self._deps.aws_documentation
+        if docs is None or not docs.topics_for(question, self._ctx.course_id, sorted(self._ctx.allowed_unit_ids)):
+            return []
+        checked = self._hooks.before_tool(AWS_DOCUMENTATION_POLICY.name, {})
+        topics = docs.topics_for(question, checked["course_id"], checked["unit_ids"])
+        external = docs.search(topics, self._deps.registered_names)
+        if not external:
+            return []
+        budget = self._deps.config.aws_context_token_budget
+        external = external[:budget]
+        per_page = budget // len(external)
+        return [{**chunk, "text": truncate_tokens(chunk["text"], per_page)} for chunk in external]
+
     def retrieve(self, state: TutorState) -> TutorState:
         self._hooks.before_step()
         if not self._ctx.allowed_unit_ids:
@@ -182,7 +197,8 @@ class TutorNodes:
             # 작업이 하나면 원래 질문과 검색 문장을 함께 써서 찾는다
             cfg = self._deps.config
             found = self._search(question, [query for query in tasks if query != question])
-            return {"chunks": self._candidates(found, cfg.top_k, cfg.context_token_budget)}
+            chunks = self._candidates(found, cfg.top_k, cfg.context_token_budget)
+            return {"chunks": chunks, "external": self._aws_documents(question)}
         top_k, budget = self._share(len(tasks))
         chunks: list[Chunk] = []
         groups: list[list[str]] = []
@@ -196,7 +212,7 @@ class TutorNodes:
             chunks += [c for c in picked if c["chunk_id"] not in seen]
             seen.update(c["chunk_id"] for c in picked)
             groups.append([c["chunk_id"] for c in picked])
-        return {"chunks": chunks, "groups": groups}
+        return {"chunks": chunks, "groups": groups, "external": self._aws_documents(question)}
 
     def _rank(self, question: str, chunks: Sequence[Chunk], top_k: int, token_budget: int) -> list[Chunk]:
         cfg = self._deps.config
@@ -233,41 +249,13 @@ class TutorNodes:
             ids.append([c["chunk_id"] for c in picked])
         return {"chunks": ranked, "groups": ids}
 
-    def retrieve_aws(self, state: TutorState) -> TutorState:
-        docs = self._deps.aws_documentation
-        if docs is None or not self._ctx.allowed_unit_ids:
-            return {}
-        cfg = self._deps.config
-        local = state.get("chunks", [])
-        slots = cfg.top_k - bool(local)
-        if slots < 1 or cfg.context_token_budget <= bool(local):
-            return {}
-        units = sorted(self._ctx.allowed_unit_ids)
-        if not docs.topics_for(state["safe_message"], self._ctx.course_id, units):
-            return {}
-        self._hooks.before_step()
-        checked = self._hooks.before_tool(AWS_DOCUMENTATION_POLICY.name, {})
-        topics = docs.topics_for(state["safe_message"], checked["course_id"], checked["unit_ids"])
-        external = docs.search(topics[:slots], self._deps.registered_names)
-        if not external:
-            return {}
-
-        # Reserve room for each official page while retaining the best local evidence.
-        aws_budget = cfg.context_token_budget // 2 if local else cfg.context_token_budget
-        external = external[:aws_budget]
-        per_page = aws_budget // len(external)
-        external = [{**chunk, "text": truncate_tokens(chunk["text"], per_page)} for chunk in external]
-        remaining = cfg.context_token_budget - sum(count_tokens(chunk["text"]) for chunk in external)
-        local = select_ranked_context(local, top_k=cfg.top_k - len(external), token_budget=remaining)
-        return {"chunks": [*local, *external]}
-
     def route_after_retrieve(self, state: TutorState) -> str:
-        return "generate" if state.get("chunks") else "not_found"
+        return "generate" if state.get("chunks") or state.get("external") else "not_found"
 
     def generate(self, state: TutorState) -> TutorState:
         self._hooks.before_step()
         cfg = self._deps.config
-        chunks = state["chunks"]
+        chunks = [*state.get("chunks", []), *state.get("external", [])]
         question = state["safe_message"]
         # 먼저 조립하고, 센 문자열을 그대로 모델에 보낸다
         situation = [f"모드: {'시험' if self._ctx.is_exam else '학습'}"]
