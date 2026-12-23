@@ -33,6 +33,7 @@ def run_tutor(request: TutorRequest, deps: TutorDeps) -> TutorResult:
         status=final["status"],
         answer=final["answer"],
         citations=tuple(Citation(**c) for c in final["citations"]),
+        references=tuple(Citation(**c) for c in final.get("references", [])),
         safe_message=final["safe_message"],
         usage=_usage(hooks, final.get("model")),
     )

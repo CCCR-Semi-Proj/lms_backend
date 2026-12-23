@@ -32,4 +32,5 @@ class TutorState(TypedDict, total=False):
     status: str  # answered | not_found
     answer: str
     citations: list[CitationDict]
+    references: list[CitationDict]
     model: str | None

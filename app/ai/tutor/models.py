@@ -108,6 +108,7 @@ class TutorResult:
     usage: Usage = field(default_factory=lambda: Usage(0, 0, 0))
     block: BlockInfo | None = None
     event: HarnessEvent | None = None  # 차단 이벤트 후보. 저장은 백엔드가 한다
+    references: tuple[Citation, ...] = ()  # 모델에 제공했지만 인용하지 않은 AWS 문서
 
 
 @dataclass(frozen=True)

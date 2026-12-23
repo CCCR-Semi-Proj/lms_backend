@@ -326,6 +326,7 @@ class TutorNodes:
             "status": "answered",
             "answer": "\n\n".join([reply.answer, *suffix]),
             "citations": [_citation(c) for c in verified],
+            "references": [_citation(c) for c in state.get("external", []) if c["chunk_id"] not in {v["chunk_id"] for v in verified}],
             "model": reply.model,
         }
 
