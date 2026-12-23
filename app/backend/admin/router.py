@@ -20,6 +20,7 @@ from app.backend.admin.operations import EvalDashboard, TraceDetail, TraceSummar
 from app.backend.admin.permissions import read_role_permissions
 from app.backend.admin.schemas import (
     AdminSection,
+    AdminQuestion,
     AdminUnit,
     AdminUser,
     AuditLog,
@@ -344,7 +345,8 @@ def read_admin_units(db: AuthDatabase, unit_id: str | None = None):
         SELECT u.unit_id AS id, u.course_id AS "courseId", u.sort_order AS "sortOrder",
             u.title, coalesce(u.summary, '') AS summary,
             (SELECT count(*) FROM sections WHERE unit_id = u.unit_id) AS "sectionCount",
-            (SELECT count(*) FROM documents WHERE unit_id = u.unit_id) AS "docCount"
+            (SELECT count(*) FROM documents WHERE unit_id = u.unit_id) AS "docCount",
+            (SELECT count(*) FROM questions WHERE unit_id = u.unit_id AND is_active) AS "questionCount"
         FROM units u
         WHERE (%s::text IS NULL OR u.unit_id = %s)
         ORDER BY u.course_id, u.sort_order, u.unit_id
@@ -379,7 +381,7 @@ def create_unit(body: CreateUnit, admin: Admin, db: AuthDatabase, request: Reque
     )
     unit = AdminUnit(
         id=unit_id, courseId=body.courseId, sortOrder=body.sortOrder,
-        title=body.title, summary=summary, sectionCount=0, docCount=0,
+        title=body.title, summary=summary, sectionCount=0, docCount=0, questionCount=0,
     )
     audit_change(db, admin, request, "unit.create", unit_id, None, unit.model_dump())
     return unit
@@ -490,6 +492,34 @@ def import_sections(unit_id: str, body: ImportSections, admin: Admin, db: AuthDa
         {"sections": before}, {"sections": after, **result.model_dump()},
     )
     return result
+
+
+@router.get("/units/{unit_id}/questions", response_model=list[AdminQuestion])
+def list_questions(unit_id: str, admin: Admin, db: AuthDatabase):
+    if db.execute("SELECT 1 FROM units WHERE unit_id = %s", (unit_id,)).fetchone() is None:
+        raise ApiError(404, "NOT_FOUND", "단원이 없습니다.")
+    return db.execute(
+        '''SELECT question_id AS id, question_type AS "questionType", prompt, difficulty,
+                  is_active AS "isActive", max_score AS "maxScore"
+           FROM questions WHERE unit_id = %s ORDER BY is_active DESC, question_id''',
+        (unit_id,),
+    ).fetchall()
+
+
+@router.delete("/units/{unit_id}/questions/{question_id}", status_code=204)
+def deactivate_question(unit_id: str, question_id: str, admin: Admin, db: AuthDatabase, request: Request):
+    with db.transaction():
+        question = db.execute(
+            "SELECT is_active FROM questions WHERE unit_id = %s AND question_id = %s FOR UPDATE",
+            (unit_id, question_id),
+        ).fetchone()
+        if question is None:
+            raise ApiError(404, "NOT_FOUND", "문제를 찾을 수 없습니다.")
+        if question["is_active"]:
+            db.execute("UPDATE questions SET is_active = false WHERE question_id = %s", (question_id,))
+            audit_change(db, admin, request, "question.deactivate", question_id,
+                         {"isActive": True}, {"isActive": False, "unitId": unit_id}, target_type="question")
+    db.commit()
 
 
 @router.post("/units/{unit_id}/questions:import", response_model=ImportResult)

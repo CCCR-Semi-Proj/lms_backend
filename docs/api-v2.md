@@ -1082,3 +1082,5 @@ GET `/admin/vision/board` — 프론트는 `refreshSec`(5초)마다 부른다.
 객관식은 2개 이상의 문자열 `choices`, 0부터 시작하는 `correct_choice`, `explanation`, `max_score: 1`, `rubric: null`이 필요하다. 서술형은 `choices`, `correct_choice`가 null이어야 하며, `rubric`에 `rubricId`, `criterion`, 양수 `points`, 비어 있지 않은 키워드 배열 `strict`가 필요하다. 채점 기준 ID는 고유해야 하고 배점의 합은 `max_score`와 같아야 한다. `private_grading_material`은 선택 항목이다.
 
 문제 ID는 전체 문제은행에서 고유해야 한다. 배열 내 중복은 400, 이미 존재하는 ID는 409를 반환하며 어느 경우에도 일부만 저장하지 않는다. 성공 응답은 `{"created": 등록한 개수, "updated": 0}`이다. 기존 문항을 덮어쓰거나 삭제하지 않는다. 활성 객관식은 같은 과목의 모의시험에도 사용될 수 있다.
+
+`GET /api/v1/admin/units/{unit_id}/questions`는 활성·비활성 문제의 ID, 유형, 문제, 난이도, 활성 상태, 배점을 반환한다. 단원 목록의 `questionCount`는 활성 문제 수다. `DELETE /api/v1/admin/units/{unit_id}/questions/{question_id}`는 문제를 비활성화하며 성공 시 204를 반환한다. 이미 비활성인 문제에도 204를 반환한다. 문제와 기존 풀이·시험 기록은 보존되며, 이후 생성되는 단원 문제와 모의시험의 출제 대상에서 제외된다. 이미 생성된 회차와 시험은 그대로 제출할 수 있다.
