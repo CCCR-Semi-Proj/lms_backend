@@ -4168,7 +4168,8 @@ def test_tutor_plan_gets_the_unit_title_and_a_guide_reply_is_saved(exam_course_p
 def test_tutor_plan_sees_recent_study_turns_of_the_same_thread_only(exam_course_pool, monkeypatch):
     client, db, headers = exam_course_pool
     planner = FakeAux('{"tasks": [{"type": "concept_search", "query": "라우트 테이블 경로"}]}')
-    aux_runtime(monkeypatch, rewriter=planner, reranker=FakeAux('{"ranked": [1]}'), llm=FakeLLM())
+    llm = FakeLLM()
+    aux_runtime(monkeypatch, rewriter=planner, reranker=FakeAux('{"ranked": [1]}'), llm=llm)
     seed_tutor_policy(db)
     seed_aux_models(db, "tutor_rewrite")
     seed_tutor_documents(db)
@@ -4176,8 +4177,11 @@ def test_tutor_plan_sees_recent_study_turns_of_the_same_thread_only(exam_course_
     first = client.post(TUTOR_ASK, headers=headers, json=ROUTING_QUESTION)
     assert first.status_code == 200 and first.json()["citations"], first.text
     assert f"[과목] {course}" in planner.calls[0]["prompt"] and "[최근 대화]\n" not in planner.calls[0]["prompt"]
-    follow = {**ROUTING_QUESTION, "message": "그건 왜 필요해?", "threadId": first.json()["thread_id"]}
+    # 테스트용 임베딩은 아는 단어가 없는 질문을 검색하지 못해 앞 질문의 단어를 함께 넣는다
+    follow = {**ROUTING_QUESTION, "message": f"{ROUTING_QUESTION['message']} 그건 왜 필요해?", "threadId": first.json()["thread_id"]}
     assert client.post(TUTOR_ASK, headers=headers, json=follow).status_code == 200
     assert f"1. 질문: {ROUTING_QUESTION['message']}" in planner.calls[1]["prompt"]
+    assert f"\n[직전 대화]\n질문: {ROUTING_QUESTION['message']}\n" in llm.calls[1]["prompt"]
+    assert "\n[직전 대화]\n" not in llm.calls[0]["prompt"]
     assert client.post(TUTOR_ASK, headers=headers, json=ROUTING_QUESTION).status_code == 200
     assert "1. 질문:" not in planner.calls[2]["prompt"]

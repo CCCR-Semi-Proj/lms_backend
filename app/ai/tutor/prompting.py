@@ -19,8 +19,9 @@ def _chunk_lines(chunks: Sequence[Chunk]) -> list[str]:
 def build_tutor_prompt(
     question: str, chunks: Sequence[Chunk], prompt: Prompt = TUTOR_PROMPT, *,
     situation: Sequence[str] = (), requests: Sequence[tuple[str, Sequence[Chunk]]] = (),
+    previous: tuple[str, str] | None = None,
 ) -> str:
-    """지시문 + [상황] + [질문] + [근거]. 근거마다 `[청크 ID] 문서 제목` 줄이 앞에 붙는다(모델이 인용할 때 쓰는 키).
+    """지시문 + [상황] + [직전 대화] + [질문] + [근거]. 근거마다 `[청크 ID] 문서 제목` 줄이 앞에 붙는다(모델이 인용할 때 쓰는 키).
 
     question은 하네스가 개인정보를 가린 safe_message여야 한다. prompt를 바꿔 끼워 다른 프롬프트를 시험할 수 있다.
     requests를 주면 근거를 요청별로 나눠 적고, 어느 요청에도 속하지 않는 chunks(외부 문서)는 [공통 근거]에 둔다.
@@ -28,6 +29,8 @@ def build_tutor_prompt(
     parts = [prompt.text, ""]
     if situation:
         parts += ["[상황]", *situation, ""]
+    if previous:
+        parts += ["[직전 대화]", f"질문: {previous[0]}", f"답변: {previous[1]}", ""]
     parts += ["[질문]", question.strip(), "", "[근거]"]
     if not requests:
         return "\n".join(parts + _chunk_lines(chunks)).rstrip() + "\n"
@@ -74,6 +77,15 @@ def fit_history(history: Sequence[PlanTurn], budget: int) -> list[tuple[str, str
     return fitted[::-1]
 
 
+def fit_last_turn(history: Sequence[PlanTurn], budget: int) -> tuple[str, str] | None:
+    """답변 모델에 줄 직전 (질문, 답변). 질문을 먼저 담고 남는 예산을 답변에 쓴다."""
+    if not history or budget <= 0:
+        return None
+    question = truncate_tokens(_one_line(history[-1].question), min(HISTORY_QUESTION_TOKENS, budget))
+    answer = truncate_tokens(_one_line(history[-1].answer), max(0, budget - count_tokens(question)))
+    return (question, answer) if question and answer else None
+
+
 def build_plan_prompt(context: PlanContext, history_budget: int, prompt: Prompt = PLAN_PROMPT) -> str:
     """지시문 + [과목] + [현재 단원] + [최근 대화] + [말]. 고정된 것을 앞에, 요청마다 바뀌는 것을 뒤에 둔다."""
     lines = [prompt.text, ""]
@@ -92,19 +104,19 @@ def build_plan_prompt(context: PlanContext, history_budget: int, prompt: Prompt 
     return "\n".join(lines) + "\n"
 
 
-def parse_plan(text: str, question: str) -> tuple[list[str], str | None]:
-    """(검색 문장 목록, 안내 이유)를 돌려준다. 안내 이유는 모든 작업이 guide일 때만 있다.
+def parse_plan(text: str, question: str) -> tuple[list[str], list[str]]:
+    """(검색 문장 목록, 안내 이유 목록)을 돌려준다.
 
-    읽을 수 없거나 쓸 작업이 없으면 ([], None)이고, 호출한 쪽은 원래 질문 하나로 검색한다. 모르는 작업 종류는 버린다.
+    읽을 수 없거나 쓸 작업이 없으면 ([], [])이고, 호출한 쪽은 원래 질문 하나로 검색한다. 모르는 작업 종류는 버린다.
     """
     try:
         tasks = json.loads(text or "")["tasks"]
         if not isinstance(tasks, list):
             raise TypeError
     except (ValueError, KeyError, TypeError):
-        return [], None
+        return [], []
     queries: list[str] = []
-    reason = None
+    reasons: list[str] = []
     for task in tasks:
         if not isinstance(task, dict):
             continue
@@ -114,9 +126,11 @@ def parse_plan(text: str, question: str) -> tuple[list[str], str | None]:
             line = line or question.strip()
             if line not in queries:
                 queries.append(line)
-        elif task.get("type") == "guide" and reason is None:
+        elif task.get("type") == "guide":
             reason = task.get("reason") if task.get("reason") in GUIDE_REASONS else "out_of_scope"
-    return queries[:MAX_TASKS], None if queries else reason
+            if reason not in reasons:
+                reasons.append(reason)
+    return queries[:MAX_TASKS], reasons
 
 
 def build_rerank_prompt(question: str, chunks: Sequence[Chunk], top_k: int, prompt: Prompt = RERANK_PROMPT) -> str:

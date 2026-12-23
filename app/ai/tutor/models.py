@@ -19,6 +19,11 @@ GUIDE_MESSAGES = {
     "out_of_scope": "학습 자료에서 다루는 내용이 아닙니다. 지금 공부하는 과목에 관해 질문해 주세요.",
 }
 
+# 교재 질문과 섞여 답 뒤에 붙일 때 문구가 달라지는 것
+MIXED_GUIDE_MESSAGES = {
+    "out_of_scope": "함께 물으신 내용 중 지금 공부하는 과목과 관계없는 것은 답하지 않았습니다.",
+}
+
 Status = Literal["answered", "not_found", "blocked"]
 
 
@@ -34,6 +39,7 @@ class TutorConfig:
     keyword_search: bool = False  # True면 벡터 검색에 키워드 검색을 더해 순위를 합친다(검색기가 정한 순서를 그대로 쓴다)
     min_score: float = 0.0  # 키워드 검색을 켜면: 가장 높은 벡터 점수가 이보다 낮을 때 근거 없음. 끄면: 이보다 낮은 청크를 뺀다
     plan_history_token_budget: int = 400  # plan에 넣는 최근 대화의 몫. 0이면 넣지 않는다
+    answer_history_token_budget: int = 400  # 답변 모델에 주는 직전 대화의 몫. 0이면 넣지 않는다
     aws_context_token_budget: int = 500  # AWS 공식 문서 몫. 학습 자료 예산과 별개다
     context_token_budget: int = 1000  # 모델에 주는 근거 본문의 총 토큰 수 상한
     max_output_tokens: int = 2000

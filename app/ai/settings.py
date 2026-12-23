@@ -95,6 +95,9 @@ def load_tutor_config() -> TutorConfig:
         plan_history_token_budget=_number(
             "LMS_PLAN_HISTORY_TOKEN_BUDGET", defaults.plan_history_token_budget, int, minimum=0,
         ),
+        answer_history_token_budget=_number(
+            "LMS_ANSWER_HISTORY_TOKEN_BUDGET", defaults.answer_history_token_budget, int, minimum=0,
+        ),
         rerank_effort=_effort("LMS_RERANK_EFFORT", "low"),
         **{
             field: _number(name, getattr(defaults, field), int, minimum=1)
