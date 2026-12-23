@@ -198,6 +198,45 @@ def test_tutor_publishes_and_persists_an_aws_documentation_citation(exam_course_
     ]
 
 
+@pytest.mark.parametrize("safe", [True, False])
+def test_tutor_returns_uncited_aws_document_as_reference(exam_course_pool, tutor_provider, monkeypatch, safe):
+    client, db, headers = exam_course_pool
+    model, _ = tutor_provider
+    seed_tutor_policy(db)
+    seed_tutor_documents(db)
+    url = "https://docs.aws.amazon.com/vpc/latest/userguide/VPC_Route_Tables.html"
+    docs = AwsDocumentation({"saa": [Topic("unit-2", "VPC", url.removeprefix("https://docs.aws.amazon.com"))]})
+
+    def read_page(topics, names):
+        return [{
+            "chunk_id": "aws-vpc:1:0", "unit_id": "unit-2", "doc_id": "aws-vpc", "doc_version": 1,
+            "chunk_no": 0, "title": "Route tables" if safe else "Unsafe citation marker", "text": "A route table contains routes.",
+            "score": 0.0, "source_url": url,
+        }]
+
+    generate = model.generate
+
+    def cite_local_only(**kwargs):
+        reply = generate(**kwargs)
+        return replace(reply, cited_chunk_ids=tuple(c["chunk_id"] for c in kwargs["chunks"] if c["doc_id"] != "aws-vpc"))
+
+    monkeypatch.setattr(model, "generate", cite_local_only)
+    monkeypatch.setattr(docs, "search", read_page)
+    runtime = app.dependency_overrides[get_tutor_runtime]()
+    monkeypatch.setitem(app.dependency_overrides, get_tutor_runtime, lambda: replace(runtime, aws_documentation=docs))
+    response = client.post(
+        TUTOR_ASK, headers=headers,
+        json={"courseId": "saa", "mode": "study", "unitId": "unit-2", "message": "VPC Routing table"},
+    )
+    assert response.status_code == 200, response.text
+    turn = response.json()
+    assert turn["status"] == "answered"
+    assert "aws-vpc:1:0" in model.calls[0]["chunk_ids"]
+    assert all(c["docId"] != "aws-vpc" for c in turn["citations"])
+    assert [c["sourceUrl"] for c in turn["references"]] == ([url] if safe else [])
+    assert db.execute("SELECT citations FROM tutor_turns WHERE turn_id = %s", (turn["turnId"],)).fetchone()[0] == turn["citations"]
+
+
 def test_tutor_study_searches_authorized_versions_and_persists_public_turn(exam_course_pool, tutor_provider):
     client, db, headers = exam_course_pool
     model, _ = tutor_provider

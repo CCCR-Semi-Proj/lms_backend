@@ -85,6 +85,7 @@ class TutorResponse(BaseModel):
     safeMessage: str
     answer: str | None
     citations: list[TutorCitation]
+    references: list[TutorCitation] = Field(default_factory=list)
     block: TutorBlock | None
     request_id: str
     trace_id: str
@@ -267,6 +268,7 @@ def ask_tutor(
         db.commit()
         raise ApiError(503, "TUTOR_UNAVAILABLE", "현재 AI 튜터를 사용할 수 없습니다.")
     citations = public_citations(result, ctx, snapshot, runtime, titles, names, question)
+    references = public_citations(replace(result, citations=result.references), ctx, snapshot, runtime, titles, names, question)
     created_at = datetime.now(UTC)
     turn_id = f"turn-{token_hex(16)}"
     safe_message = result.safe_message or ""
@@ -292,7 +294,7 @@ def ask_tutor(
     db.commit()
     return TutorResponse(
         turnId=turn_id, status=result.status, safeMessage=safe_message,
-        answer=BLOCK_MESSAGE if block else result.answer, citations=citations, block=block,
+        answer=BLOCK_MESSAGE if block else result.answer, citations=citations, references=references, block=block,
         request_id=ctx.request_id, trace_id=ctx.trace_id, thread_id=thread_id, exam_session_id=ctx.exam_session_id,
         createdAt=created_at, usage=TutorUsage.model_validate(model.usage) if model.usage else None,
     )
