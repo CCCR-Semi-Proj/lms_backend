@@ -743,53 +743,26 @@ def demo_seed_passwords(monkeypatch):
     return passwords
 
 
-def test_demo_seed_cli_is_repeatable_and_supports_login_and_quiz(auth, demo_seed_passwords, monkeypatch):
+def test_demo_seed_cli_is_repeatable_and_creates_only_accounts(auth, demo_seed_passwords, monkeypatch):
     client, db, _ = auth
+    tables = ("courses", "units", "sections", "questions", "course_memberships", "section_completions")
+    counts = lambda: [db.execute(f"SELECT count(*) FROM {table}").fetchone()[0] for table in tables]
+    before = counts()
     seed_demo.main()
     accounts_sql = "SELECT user_id, password_hash FROM users WHERE user_id LIKE 'demo-%' ORDER BY user_id"
-    progress_sql = "SELECT * FROM section_completions ORDER BY user_id, section_id"
     original_accounts = db.execute(accounts_sql).fetchall()
-    original_progress = db.execute(progress_sql).fetchall()
-    assert len(original_accounts) == 5 and len(original_progress) == 3
+    assert len(original_accounts) == 5
 
     monkeypatch.setenv("LMS_DEMO_PASSWORDS", json.dumps({user_id: token_urlsafe(18) for user_id in _DEMO_ROLES}))
     seed_demo.main()
     assert db.execute(accounts_sql).fetchall() == original_accounts
-    assert db.execute(progress_sql).fetchall() == original_progress
-    assert db.execute("SELECT count(*) FROM courses WHERE course_id = 'demo-aws-basics'").fetchone() == (1,)
-    assert db.execute("SELECT count(*) FROM units WHERE course_id = 'demo-aws-basics'").fetchone() == (2,)
-    assert db.execute("SELECT count(*) FROM sections WHERE section_id LIKE 'demo-%'").fetchone() == (4,)
-    assert db.execute("SELECT count(*) FROM questions WHERE question_id LIKE 'demo-%'").fetchone() == (4,)
-    assert db.execute("SELECT count(*) FROM course_memberships WHERE course_id = 'demo-aws-basics'").fetchone() == (4,)
+    assert counts() == before  # 과목, 단원, 문제, 수강 등록, 진도는 넣지 않는다
 
-    tokens = {}
     for user_id, role in _DEMO_ROLES.items():
         response = client.post(LOGIN, json={"email": f"{user_id}@lms.test", "password": demo_seed_passwords[user_id]})
         assert response.status_code == 200
         data = response.json()
-        assert (data["user"]["id"], data["user"]["role"]) == (user_id, role)
-        assert data["user"]["courseIds"] == ([] if role == "admin" else ["demo-aws-basics"])
-        tokens[user_id] = bearer(data["token"])
-
-    headers = tokens["demo-learner-1"]
-    courses = client.get("/api/v1/courses", headers=headers)
-    assert courses.json() == [{"id": "demo-aws-basics", "title": "AWS 기초 데모"}]
-    unit_url = "/api/v1/units/demo-aws-s3"
-    unit = client.get(unit_url, headers=headers).json()
-    assert unit["completed"] is True and len(unit["sections"]) == 2
-    assert client.post(f"{unit_url}/quiz-sessions", headers=tokens["demo-learner-2"]).status_code == 409
-    quiz = client.post(f"{unit_url}/quiz-sessions", headers=headers)
-    assert quiz.status_code == 200, quiz.text
-    session = quiz.json()
-    assert len(session["items"]) == 3
-    submitted = client.post(f"/api/v1/quiz-sessions/{session['id']}/submit", headers=headers, json={
-        "answers": [
-            {"questionId": "demo-aws-s3-mcq-1", "chosenChoice": 0},
-            {"questionId": "demo-aws-s3-essay-1", "answer": "이전 버전은 보존됩니다."},
-        ],
-    })
-    assert submitted.status_code == 200, submitted.text
-    assert submitted.json()["result"]["essay"] == {"total": 1, "score": 2, "maxScore": 2}
+        assert (data["user"]["id"], data["user"]["role"], data["user"]["courseIds"]) == (user_id, role, [])
 
 
 def test_demo_seed_cli_rolls_back_on_existing_email_conflict(auth, demo_seed_passwords, capsys):
