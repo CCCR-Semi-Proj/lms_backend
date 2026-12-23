@@ -33,9 +33,10 @@ def test_study_ready_and_missing():
 
 
 def test_exam_needs_exam_checker_and_question():
-    assert missing_checkers(ctx(True), input_policy=POLICY, semantic_checker=SAFE) == ("exam", "exam_question")
+    assert missing_checkers(ctx(True), input_policy=POLICY, semantic_checker=SAFE) == ("exam_request", "exam", "exam_question")
     assert missing_checkers(
         ctx(True), input_policy=POLICY, semantic_checker=SAFE, exam_semantic_checker=EXAM_SAFE, exam_question=FACTS,
+        exam_request_policy=POLICY,
     ) == ()
 
 
@@ -46,7 +47,7 @@ def test_not_found_path_without_checkers_is_what_the_readiness_check_prevents(ex
     assert missing_checkers(context, input_policy=None, semantic_checker=None)
     h = HarnessHooks(
         context, RuleSnapshot({v.rule_id: v for v in INITIAL_RULE_VERSIONS}), daily_usage=DailyUsage(0, 50_000),
-        tool_policies=(SEARCH_TOOL_POLICY,), semantic_checker=None, exam_question=FACTS if exam else None,
+        tool_policies=(SEARCH_TOOL_POLICY,), semantic_checker=None, exam_question=FACTS if exam else None, exam_request_policy=POLICY,
         clock=lambda: datetime(2026, 12, 22, tzinfo=UTC),
     )
     h.check_input("질문")

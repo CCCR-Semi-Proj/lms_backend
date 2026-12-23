@@ -5,6 +5,7 @@ from typing import Annotated, Literal
 from fastapi import APIRouter, Path, Query, Request
 from pydantic import BaseModel, StrictBool, StringConstraints
 
+from app.ai.fp_judge.rerun_job import enqueue_reruns_after_exam
 from app.backend.assessment.exam_results import (
     ENDED_STATUSES,
     ExamResult,
@@ -18,7 +19,7 @@ from app.backend.assessment.exam_results import (
 from app.backend.assessment.expiry import EXAM_DURATION, expire_overdue_exams
 from app.backend.auth.accounts import AuthDatabase, User
 from app.backend.auth.router import unauthorized
-from app.backend.errors import ApiError, ApiErrorBody, ApiRoute
+from app.backend.errors import ApiError, ApiErrorBody, ApiRoute, get_request_id
 from app.backend.learning.router import Learner, reject_unenrolled
 
 EXAM_RULES = (
@@ -207,6 +208,8 @@ def submit_exam(
         raise ApiError(409, "EXAM_NOT_ACTIVE", "진행 중인 시험만 제출할 수 있습니다.")
 
     save_exam_submission(db, exam_id, body.answers)
+    # 시험 중이라 미룬 오탐 확정 신고의 답변 재생성을 같은 트랜잭션에서 등록한다(상태를 바꾼 뒤에 부른다)
+    enqueue_reruns_after_exam(db, learner_id=learner.id, request_id=get_request_id(request))
     result = read_exam_result(db, exam_id, learner.id)
     db.commit()
     return result

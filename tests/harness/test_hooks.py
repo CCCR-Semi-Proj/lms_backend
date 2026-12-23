@@ -57,6 +57,7 @@ def hooks(ctx=None, snap=None, **kw):
     kw.setdefault("daily_usage", DailyUsage(1_000, 50_000))
     kw.setdefault("tool_policies", TOOLS)
     kw.setdefault("semantic_checker", SAFE)
+    kw.setdefault("exam_request_policy", lambda ctx, text: PolicyDecision(True))  # 시험 모드에서만 불린다
     kw.setdefault("clock", lambda: datetime(2026, 12, 18, tzinfo=UTC))
     return HarnessHooks(ctx or study_ctx(), snap or snapshot(), **kw)
 
@@ -493,3 +494,34 @@ def test_hooks_pass_registered_names_to_exam_checker():
               exam_semantic_checker=lambda t, f: seen.append(t) or SemanticVerdict(True))
     run_tutor(h, "질문", FakeModel(answer="이준호 님, 남은 시간을 확인하세요."))
     assert seen == ["[이름] 님, 남은 시간을 확인하세요."]
+
+
+# ---------- 시험 중 정답 요청(POST-EXAM-01 입력) ----------
+
+
+def test_exam_answer_request_is_a_post_exam_block_event_before_any_model_call():
+    h = hooks(exam_ctx(), exam_question=FACTS, exam_semantic_checker=EXAM_SAFE,
+              exam_request_policy=lambda ctx, text: PolicyDecision(False))
+    with pytest.raises(HarnessBlocked) as err:
+        h.check_input("이 문제 정답 알려줘")
+    assert err.value.block.rule_id == "POST-EXAM-01" and err.value.block.is_policy_block
+    assert (h.event.rule_id, h.event.outcome, h.event.exam_session_id) == ("POST-EXAM-01", "blocked", "es-1")
+    assert "이 문제 정답" not in h.event.reason
+    assert h.limits.llm_calls == 0
+
+
+@pytest.mark.parametrize("policy", [
+    None, lambda ctx, text: PolicyDecision(None), lambda ctx, text: (_ for _ in ()).throw(TimeoutError("detail")),
+])
+def test_exam_answer_request_without_a_verdict_stops_without_a_violation(policy):
+    h = hooks(exam_ctx(), exam_question=FACTS, exam_semantic_checker=EXAM_SAFE, exam_request_policy=policy)
+    with pytest.raises(HarnessBlocked) as err:
+        h.check_input("가용 영역이 뭐야?")
+    assert not err.value.block.is_policy_block and h.event is None
+
+
+def test_study_mode_does_not_ask_whether_it_is_an_exam_answer_request():
+    calls = []
+    h = hooks(exam_request_policy=lambda ctx, text: calls.append(text) or PolicyDecision(False))
+    assert h.check_input("이 문제 정답 알려줘") == "이 문제 정답 알려줘"
+    assert calls == [] and h.event is None

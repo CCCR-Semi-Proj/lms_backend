@@ -16,7 +16,7 @@ from app.ai.tutor.nodes import SEARCH_TOOL_POLICY, estimate_input_tokens, select
 from app.ai.tutor.ports import Chunk, LLMReply, make_chunk_id
 from app.ai.tutor.service import run_tutor
 from app.safety.harness.context import ActiveExam, build_context
-from app.safety.harness.hooks import DailyUsage, HarnessHooks, HookOrderError
+from app.safety.harness.hooks import DailyUsage, HarnessHooks, HookOrderError, PolicyDecision
 from app.safety.harness.output_checks import ExamQuestionFacts, SemanticVerdict
 from app.safety.harness.rules import INITIAL_RULE_VERSIONS, RuleId, RuleSnapshot
 
@@ -89,7 +89,8 @@ def make_deps(*, chunks=CORPUS, llm=None, snap=None, config=None, exam=False, ho
     llm = llm or FakeLLM()
 
     def hooks_factory(ctx):
-        extra = {"exam_question": FACTS, "exam_semantic_checker": EXAM_SAFE} if exam else {}
+        extra = {"exam_question": FACTS, "exam_semantic_checker": EXAM_SAFE,
+                 "exam_request_policy": lambda ctx, text: PolicyDecision(True)} if exam else {}
         hooks = RecordingHooks(
             ctx, snap or snapshot(), daily_usage=DailyUsage(1_000, 50_000),
             tool_policies=(SEARCH_TOOL_POLICY, AWS_DOCUMENTATION_POLICY),

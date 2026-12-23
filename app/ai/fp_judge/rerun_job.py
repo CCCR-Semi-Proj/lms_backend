@@ -2,8 +2,8 @@
 
 - 등록(enqueue_rerun): 강사가 오탐을 확정하고 재생성 계획이 eligible이면 오탐 판정 그래프의 record_decision이
   신고 상태 확정과 같은 트랜잭션에서 등록한다. 시험 중이라 미룬 건은 시험 종료 처리부가 종료 트랜잭션 안에서
-  enqueue_reruns_after_exam(제출) 또는 enqueue_reruns_for_expired(시간 종료)를 부른다(시험 담당 코드에 연결 필요).
-- 처리(run_rerun_job): 작업 워커가 부른다(review_worker에 연결 필요). rerun_store(PostgresRerunPorts)와
+  enqueue_reruns_after_exam(제출) 또는 enqueue_reruns_for_expired(시간 종료)를 부른다(submit_exam, expire_overdue_exams).
+- 처리(run_rerun_job): 작업 워커(review_worker)가 부른다. rerun_store(PostgresRerunPorts)와
   ApprovedRerunHooks를 그대로 쓰고, 튜터 의존성은 조립 함수(TutorAssembly)로 받는다. 운영 조립은 rerun_tutor이며
   라우터와 같은 assemble_tutor를 쓴다.
 
@@ -56,7 +56,7 @@ from app.ai.tutor.service import run_tutor
 from app.backend.auth import accounts
 from app.backend.hitl.rule_review import ReviewDataError
 from app.backend.learning.router import read_unit_summaries
-from app.safety.harness.context import HarnessContext
+from app.safety.harness.context import HarnessContext, Mode
 from app.safety.harness.hooks import (
     ApprovedRerunHooks,
     HarnessBlocked,
@@ -164,15 +164,15 @@ def enqueue_rerun(
     return row is not None
 
 
-def _exemptable_rule_ids() -> list[str]:
-    """재생성 범위 판단(policy.regeneration_scope)을 그대로 따른다. 현재는 POST-SEC-02 하나다."""
-    return [rule.value for rule in RuleId if regeneration_scope(rule)[0]]
+def _rerunnable_rule_ids() -> list[str]:
+    """재생성 범위 판단(policy.regeneration_scope)을 그대로 따른다. 시험 질문의 POST-EXAM-01과 POST-SEC-02다."""
+    return [rule.value for rule in RuleId if regeneration_scope(rule, Mode.EXAM)[0]]
 
 
 def enqueue_reruns_after_exam(db: Connection, *, learner_id: str, request_id: str) -> int:
     """시험 종료 트랜잭션 안에서, exam_sessions를 submitted(또는 expired)로 바꾼 **뒤에** 부른다. 등록한 건수를 돌려준다.
 
-    그 학습자의 오탐 확정·미소비·예외 가능 규칙 신고를 모두 다시 등록한다. 시험 중이라 미룬 신고(원래 시험 턴)와,
+    그 학습자의 오탐 확정·미소비·재생성 가능 규칙 신고를 모두 다시 등록한다. 시험 중이라 미룬 신고(원래 시험 턴)와,
     학습 중 신고였지만 실행 시점에 진행 중인 시험이 있어 거부된 건을 함께 처리한다.
     """
     # 호출하는 쪽 연결의 행 형식(dict_row 등)과 관계없이 읽는다
@@ -187,7 +187,7 @@ def enqueue_reruns_after_exam(db: Connection, *, learner_id: str, request_id: st
             AND r.regenerated_turn_id IS NULL AND r.exception_consumed_at IS NULL
         ORDER BY r.report_id
         """,
-        (learner_id, APPROVED_STATUS, _exemptable_rule_ids()),
+        (learner_id, APPROVED_STATUS, _rerunnable_rule_ids()),
     ).fetchall()
     return sum(
         enqueue_rerun(db, report_id=report_id, thread_id=thread_id, request_id=request_id, requeue_finished=True)
@@ -289,7 +289,7 @@ def _run(
                 with hooks.citation_check():
                     citations = public_citations(
                         result, ctx, snapshot, built.citation_runtime, titles, learner["names"], None,
-                        exempted_rule_ids=(hooks.exemption.rule_id,),
+                        exempted_rule_ids=hooks.exemption.exempted_rule_ids,
                     )
                 ports.citations = [citation.model_dump() for citation in citations]
             except HarnessBlocked as exc:

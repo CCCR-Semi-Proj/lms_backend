@@ -260,6 +260,7 @@ def ask_tutor(
     deps = replace(built.deps, progress=own_progress, hooks_factory=lambda context: meter.bind(HarnessHooks(
         context, snapshot, daily_usage=daily_usage, tool_policies=(SEARCH_TOOL_POLICY, AWS_DOCUMENTATION_POLICY, PROGRESS_POLICY),
         registered_names=names, input_policy=checkers.input_policy, semantic_checker=checkers.semantic_checker,
+        exam_request_policy=checkers.exam_request_policy,
         exam_semantic_checker=checkers.exam_semantic_checker, exam_question=question,
     )))
     try:

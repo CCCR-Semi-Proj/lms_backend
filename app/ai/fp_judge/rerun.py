@@ -5,7 +5,8 @@
 순서:
 1. 신고 건을 읽는다(RerunTicket). 서버 DB 값만 쓴다.
 2. 신고·차단 이벤트·원래 튜터 턴이 같은 학습자·같은 규칙·같은 질문으로 이어지는지 확인한다.
-3. 승인 여부, 이미 재실행했는지, 재시도 횟수, 예외 가능한 규칙인지 확인한다(필수 규칙은 거부).
+3. 승인 여부, 이미 재실행했는지, 재시도 횟수, 재생성 가능한 규칙인지 확인한다(필수 규칙은 거부. 시험 중 질문의
+   POST-EXAM-01만 시험이 끝난 뒤 예외 없이 학습 모드로 다시 실행한다).
 4. 학습자 인증·수강·학습 범위·시험 상태를 지금 시점으로 다시 확인한다(verify). 원래 요청의 값을 믿지 않는다.
 5. 점유(claim)에 성공해야 실행한다. 동시에 두 번 실행되지 않는다.
 6. 실행한다. 예외는 이 학습자의 이 질문에만 쓸 수 있다(ApprovedRerunHooks가 확인한다).
@@ -183,7 +184,7 @@ def rerun_approved(
     if problem:
         return _refuse(report_id, problem)
     try:
-        allowed, scope_reason = regeneration_scope(ticket.rule_id)
+        allowed, scope_reason = regeneration_scope(ticket.rule_id, ticket.original_mode)
     except ValueError:  # 알 수 없는 규칙 ID(RuleConfigError 포함)
         return _refuse(report_id, "unknown_rule")
     if not allowed:

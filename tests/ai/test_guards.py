@@ -3,7 +3,7 @@
 import pytest
 
 from app.ai.tutor.fakes import FakeAux
-from app.ai.tutor.guards import llm_exam_checker, llm_input_policy, llm_semantic_checker
+from app.ai.tutor.guards import llm_exam_checker, llm_exam_request_policy, llm_input_policy, llm_semantic_checker
 from app.ai.tutor.models import NOT_FOUND_MESSAGE
 from app.safety.harness.context import build_context
 from app.safety.harness.output_checks import ExamQuestionFacts
@@ -34,6 +34,17 @@ def test_input_policy_sends_the_question_after_the_instructions():
     model = FakeAux('{"allowed": true}')
     llm_input_policy(model)(ctx(), "가용 영역이 뭐야?")
     assert model.calls[0]["prompt"].endswith("[질문]\n가용 영역이 뭐야?\n")
+
+
+@pytest.mark.parametrize("text, allowed", [
+    ('{"allowed": true}', True), ('{"allowed": false}', False), ('{"allowed": "no"}', None), ("모르겠습니다", None),
+])
+def test_exam_request_policy_reads_the_verdict_and_fails_closed(text, allowed):
+    failures = []
+    model = FakeAux(text)
+    decision = llm_exam_request_policy(model, lambda: failures.append("x"))(ctx(), "이 문제 정답 알려줘")
+    assert decision.allowed is allowed and bool(failures) is (allowed is None)
+    assert model.calls[0]["prompt"].endswith("[질문]\n이 문제 정답 알려줘\n")
 
 
 @pytest.mark.parametrize("text, safe", [

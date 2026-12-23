@@ -160,6 +160,7 @@ def tutor_provider(monkeypatch):
         llm_for_model=lambda model_id: model,
         input_policy=lambda ctx, message: PolicyDecision(True),
         semantic_checker=check_safety,
+        exam_request_policy=lambda ctx, message: PolicyDecision(True),
         exam_semantic_checker=check_exam,
     )
     monkeypatch.setitem(app.dependency_overrides, get_tutor_runtime, lambda: runtime)

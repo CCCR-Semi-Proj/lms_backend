@@ -11,7 +11,7 @@ from app.ai.rag.embedding import Embedder, HashingEmbedder
 from app.ai.rag.factory import EmbeddingConfigError, create_embedder
 from app.ai.settings import SettingsError, load_tutor_config
 from app.ai.tutor.aws_documentation import AwsDocumentation, load_aws_documentation
-from app.ai.tutor.guards import llm_exam_checker, llm_input_policy, llm_semantic_checker
+from app.ai.tutor.guards import llm_exam_checker, llm_exam_request_policy, llm_input_policy, llm_semantic_checker
 from app.ai.tutor.litellm_aux import LiteLLMAuxModel
 from app.ai.tutor.litellm_llm import LiteLLMTutorModel
 from app.ai.tutor.models import PlanTurn, TutorConfig, TutorDeps, TutorModelError
@@ -33,6 +33,7 @@ class TutorRuntime:
     # (모델 이름, 추론 강도, JSON 응답 여부) → 보조 모델. 질문 재작성과 근거 재정렬에 쓴다
     aux_for_model: Callable[[str, str | None, bool], AuxLLM] | None = None
     input_policy: InputPolicy | None = None
+    exam_request_policy: InputPolicy | None = None  # 시험 중 정답 요청 판정(POST-EXAM-01 입력)
     semantic_checker: SemanticChecker | None = None
     exam_semantic_checker: ExamSemanticChecker | None = None
     aws_documentation: AwsDocumentation | None = None
@@ -248,7 +249,9 @@ def has_model_and_checkers(ctx: HarnessContext, runtime: TutorRuntime) -> bool:
         runtime.llm_for_model is None
         or runtime.input_policy is None
         or runtime.semantic_checker is None
-        or (ctx.is_exam and (runtime.exam_semantic_checker is None or ctx.exam_question_id is None))
+        or (ctx.is_exam and (
+            runtime.exam_request_policy is None or runtime.exam_semantic_checker is None or ctx.exam_question_id is None
+        ))
     )
 
 
@@ -382,6 +385,8 @@ def with_llm_guards(
         runtime,
         input_policy=runtime.input_policy or llm_input_policy(
             wrap(model, "input_policy"), lambda: failures.append("input_policy"), max_out),
+        exam_request_policy=runtime.exam_request_policy or llm_exam_request_policy(
+            wrap(model, "exam_request"), lambda: failures.append("exam_request"), max_out),
         semantic_checker=runtime.semantic_checker or llm_semantic_checker(
             wrap(model, "safety"), lambda: failures.append("safety"), max_out),
         exam_semantic_checker=runtime.exam_semantic_checker or llm_exam_checker(
