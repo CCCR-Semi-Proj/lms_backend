@@ -1,12 +1,12 @@
 import logging
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
-from secrets import token_hex
-from time import monotonic
 
 import numpy as np
 from psycopg import Connection, sql
 
+from app.ai import llm_calls
+from app.ai.llm_calls import CallOwner, CallResult, FeatureModel
 from app.ai.rag.embedding import Embedder, HashingEmbedder
 from app.ai.rag.factory import EmbeddingConfigError, create_embedder
 from app.ai.settings import SettingsError, load_tutor_config
@@ -14,12 +14,13 @@ from app.ai.tutor.aws_documentation import AwsDocumentation, load_aws_documentat
 from app.ai.tutor.guards import llm_exam_checker, llm_input_policy, llm_semantic_checker
 from app.ai.tutor.litellm_aux import LiteLLMAuxModel
 from app.ai.tutor.litellm_llm import LiteLLMTutorModel
-from app.ai.tutor.models import TutorConfig, TutorModelError
+from app.ai.tutor.models import TutorConfig, TutorDeps, TutorModelError
 from app.ai.tutor.ports import LLM, AuxLLM, AuxReply, Chunk, LLMReply, make_chunk_id
 from app.backend.errors import ApiError
 from app.safety.harness.context import HarnessContext
 from app.safety.harness.hooks import InputPolicy
 from app.safety.harness.input_checks import mask_pii
+from app.safety.harness.metering import GuardMeter
 from app.safety.harness.output_checks import ExamSemanticChecker, SemanticChecker, mask_secrets
 
 
@@ -232,47 +233,12 @@ class DocumentRetriever:
         return mask_secrets(mask_pii(text, self.registered_names).text)[0]
 
 
-def _feature_model(db: Connection, feature: str) -> dict | None:
-    """관리자가 이 기능에 고른 모델(최신 설정 버전)과 단가. 고르지 않았으면 None."""
-    return db.execute(
-        """
-        SELECT f.config_version, m.model_id, m.input_per_1k_usd, m.output_per_1k_usd
-        FROM feature_models f JOIN llm_models m USING (model_id)
-        WHERE f.feature = %s AND f.config_version = (SELECT max(config_version) FROM model_configs)
-        """,
-        (feature,),
-    ).fetchone()
-
-
 def configured_features(db: Connection) -> set[str]:
     """최신 설정 버전에서 모델이 정해진 기능 목록."""
     rows = db.execute(
         "SELECT feature FROM feature_models WHERE config_version = (SELECT max(config_version) FROM model_configs)"
     ).fetchall()
     return {row["feature"] for row in rows}
-
-
-def _record_usage(
-    db: Connection, ctx: HarnessContext, feature: str, config: dict, input_tokens: int | None, output_tokens: int | None,
-    latency_ms: int,
-):
-    """모델 호출 한 건을 llm_usage에 남기고 비용을 돌려준다. 사용량을 모르면 비용은 None이다."""
-    cost = None
-    if input_tokens is not None and output_tokens is not None:
-        cost = (input_tokens * config["input_per_1k_usd"] + output_tokens * config["output_per_1k_usd"]) / 1000
-    db.execute(
-        """
-        INSERT INTO llm_usage (
-            usage_id, user_id, model_id, feature, config_version, request_id, trace_id,
-            input_tokens, output_tokens, latency_ms, cost_usd, created_at
-        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, clock_timestamp())
-        """,
-        (
-            f"usage-{token_hex(16)}", ctx.user_id, config["model_id"], feature, config["config_version"],
-            ctx.request_id, ctx.trace_id, input_tokens, output_tokens, latency_ms, cost,
-        ),
-    )
-    return cost
 
 
 def has_model_and_checkers(ctx: HarnessContext, runtime: TutorRuntime) -> bool:
@@ -294,39 +260,80 @@ def tutor_ready(db: Connection, ctx: HarnessContext, runtime: TutorRuntime) -> b
     return has_model_and_checkers(ctx, runtime) and "tutor" in configured_features(db)
 
 
+def _learner(ctx: HarnessContext) -> CallOwner:
+    return CallOwner.learner(ctx.user_id, ctx.request_id, ctx.trace_id)
+
+
+class _AnswerCall:
+    """답변 모델(generate)을 공통 호출 모듈이 부르는 complete 모양으로 감싼다."""
+
+    def __init__(self, model: LLM, question: str, chunks: Sequence[Chunk]) -> None:
+        self.model, self.question, self.chunks = model, question, chunks
+
+    def complete(self, *, prompt: str, max_output_tokens: int) -> LLMReply:
+        return self.model.generate(
+            prompt=prompt, question=self.question, chunks=self.chunks, max_output_tokens=max_output_tokens,
+        )
+
+
+def _call(
+    db: Connection, owner: CallOwner, model: FeatureModel, client, prompt: str, max_output_tokens: int,
+) -> CallResult:
+    """모델을 한 번 부르고 사용량을 남긴다. 요청 토큰 예약은 Hook이 하므로 budget을 넘기지 않는다."""
+    try:
+        result = llm_calls.call_model(model, owner, prompt, max_output_tokens, client=_Logged(client, model))
+    except llm_calls.LLMCallError as error:
+        raise TutorModelError("Model call failed") from error
+    result.record(db)
+    return result
+
+
+class _Logged:
+    """공통 모듈은 공급자 예외를 ProviderError로 바꾸며 버린다. 503의 원인을 알 수 있게 종류만 먼저 남긴다."""
+
+    def __init__(self, client, model: FeatureModel) -> None:
+        self.client, self.model = client, model
+
+    def complete(self, *, prompt: str, max_output_tokens: int):
+        try:
+            return self.client.complete(prompt=prompt, max_output_tokens=max_output_tokens)
+        except Exception as error:
+            logging.getLogger(__name__).error(
+                "tutor model call failed: feature=%s model=%s error=%s",
+                self.model.feature, self.model.model_id, type(error).__name__,
+            )
+            raise
+
+
 class MeteredTutorModel:
-    def __init__(self, db: Connection, ctx: HarnessContext, runtime: TutorRuntime) -> None:
+    def __init__(
+        self, db: Connection, ctx: HarnessContext, runtime: TutorRuntime, *, owner: CallOwner | None = None,
+    ) -> None:
         self.db = db
         self.ctx = ctx
         self.runtime = runtime
+        self.owner = owner or _learner(ctx)
         self.usage: dict | None = None
 
     def generate(self, *, prompt: str, question: str, chunks: Sequence[Chunk], max_output_tokens: int) -> LLMReply:
         runtime = self.runtime
         if not has_model_and_checkers(self.ctx, runtime):
             raise TutorModelError("Tutor model or policy unavailable")
-        config = _feature_model(self.db, "tutor")
+        config = llm_calls.load_feature_model(self.db, "tutor")
         if config is None:
             raise TutorModelError("Tutor model is not configured")
-        model_id = config["model_id"]
-        model = runtime.llm_for_model(model_id)
-        started = monotonic()
-        reply = model.generate(prompt=prompt, question=question, chunks=chunks, max_output_tokens=max_output_tokens)
-        latency_ms = round((monotonic() - started) * 1000)
-        input_tokens, output_tokens = reply.input_tokens, reply.output_tokens
-        if any(value is not None and (type(value) is not int or value < 0) for value in (input_tokens, output_tokens)):
-            raise TutorModelError("Invalid tutor usage")
-        cost = _record_usage(self.db, self.ctx, "tutor", config, input_tokens, output_tokens, latency_ms)
+        client = _AnswerCall(runtime.llm_for_model(config.model_id), question, chunks)
+        result = _call(self.db, self.owner, config, client, prompt, max_output_tokens)
+        usage, reply = result.usage, result.reply
         self.usage = {
-            "model": model_id, "inputTokens": input_tokens, "outputTokens": output_tokens,
-            "latencyMs": latency_ms, "costUsd": float(cost) if cost is not None else None,
+            "model": usage.model_id, "inputTokens": usage.input_tokens, "outputTokens": usage.output_tokens,
+            "latencyMs": usage.latency_ms,
+            "costUsd": float(usage.cost_usd) if usage.cost_usd is not None else None,
         }
         if reply.truncated:
-            # 사용량을 남긴 뒤 올린다. 잘린 답은 '근거 없음'이 아니라 장애다
-            logging.getLogger(__name__).error(
-                "tutor answer truncated at %d output tokens (LMS_ANSWER_MAX_OUTPUT_TOKENS)", max_output_tokens,
-            )
-            raise TutorModelError("Tutor answer was truncated")
+            # 사용량은 남겼다. 답을 못 읽었으므로 '자료에 없음'이 아니라 장애로 알린다
+            logging.getLogger(__name__).error("tutor answer truncated at %d output tokens (LMS_ANSWER_MAX_OUTPUT_TOKENS)", max_output_tokens)
+            raise TutorModelError("Tutor answer was cut off")
         return reply
 
 
@@ -335,46 +342,102 @@ class MeteredAuxModel:
 
     def __init__(
         self, db: Connection, ctx: HarnessContext, runtime: TutorRuntime, feature: str, *,
-        effort: str | None = None, json_output: bool = False,
+        effort: str | None = None, json_output: bool = False, owner: CallOwner | None = None,
     ) -> None:
         self.db, self.ctx, self.runtime, self.feature = db, ctx, runtime, feature
         self.effort, self.json_output = effort, json_output
+        self.owner = owner or _learner(ctx)
 
     def complete(self, *, prompt: str, max_output_tokens: int) -> AuxReply:
         if self.runtime.aux_for_model is None:
             raise TutorModelError("Auxiliary model unavailable")
-        config = _feature_model(self.db, self.feature)
+        config = llm_calls.load_feature_model(self.db, self.feature)
         if config is None:
             raise TutorModelError("Auxiliary model is not configured")
-        model = self.runtime.aux_for_model(config["model_id"], self.effort, self.json_output)
-        started = monotonic()
-        reply = model.complete(prompt=prompt, max_output_tokens=max_output_tokens)
-        latency_ms = round((monotonic() - started) * 1000)
-        if any(v is not None and (type(v) is not int or v < 0) for v in (reply.input_tokens, reply.output_tokens)):
-            raise TutorModelError("Invalid auxiliary usage")
-        _record_usage(self.db, self.ctx, self.feature, config, reply.input_tokens, reply.output_tokens, latency_ms)
-        return reply
+        client = self.runtime.aux_for_model(config.model_id, self.effort, self.json_output)
+        return _call(self.db, self.owner, config, client, prompt, max_output_tokens).reply
 
 
-def with_llm_guards(db: Connection, ctx: HarnessContext, runtime: TutorRuntime) -> tuple[TutorRuntime, list[str]]:
+def with_llm_guards(
+    db: Connection, ctx: HarnessContext, runtime: TutorRuntime, *,
+    owner: CallOwner | None = None, meter: GuardMeter | None = None,
+) -> tuple[TutorRuntime, list[str]]:
     """입력 정책과 안전성 검사기를 채운 runtime. 이미 끼운 검사기는 그대로 둔다.
 
     튜터 모델이 설정돼 있지 않으면 채우지 않는다. 그러면 지금처럼 503이 된다(설정 누락이 '차단'으로 보이지 않게).
-    검사 호출은 llm_usage에 feature='tutor'로 남아 일일 사용량에 합산된다. 입력 검사와 출력 검사 시점에는 하네스의
-    요청 토큰 예약을 쓸 수 없어 LIM-TOKEN-01에는 들어가지 않는다.
+    검사 호출은 llm_usage에 feature='tutor'로 남아 일일 사용량에 합산된다. meter를 주면 요청 Hook의
+    LIM-TOKEN-01에도 들어가며, 그 검사기는 meter에 묶인 Hook의 검사 단계에서만 부를 수 있다.
 
-    두 번째 값은 판정을 받지 못한 검사 목록이다. 비어 있지 않으면 하네스는 답을 막은 상태이고, 호출한 쪽은 이것을
-    정책 차단이 아니라 장애(503)로 응답해야 한다(학습자에게 신고할 '차단'으로 보이면 안 된다).
+    두 번째 값은 판정을 받지 못한 검사 목록이다. 비어 있지 않으면 하네스는 답을 막은 상태이고, 호출한 쪽은 요청 토큰
+    상한 위반이 아닌 한 정책 차단이 아니라 장애(503)로 응답해야 한다(학습자에게 신고할 '차단'으로 보이면 안 된다).
     """
     if not runtime.llm_guards or runtime.aux_for_model is None or "tutor" not in configured_features(db):
         return runtime, []
-    model = MeteredAuxModel(db, ctx, runtime, "tutor", json_output=True)
+    model = MeteredAuxModel(db, ctx, runtime, "tutor", json_output=True, owner=owner)
+    wrap = meter.wrap if meter else lambda checked, purpose: checked
+    max_out = runtime.config.guard_max_output_tokens
     failures: list[str] = []
-    limit = runtime.config.guard_max_output_tokens
     guarded = replace(
         runtime,
-        input_policy=runtime.input_policy or llm_input_policy(model, lambda: failures.append("input_policy"), limit),
-        semantic_checker=runtime.semantic_checker or llm_semantic_checker(model, lambda: failures.append("safety"), limit),
-        exam_semantic_checker=runtime.exam_semantic_checker or llm_exam_checker(model, lambda: failures.append("exam"), limit),
+        input_policy=runtime.input_policy or llm_input_policy(
+            wrap(model, "input_policy"), lambda: failures.append("input_policy"), max_out),
+        semantic_checker=runtime.semantic_checker or llm_semantic_checker(
+            wrap(model, "safety"), lambda: failures.append("safety"), max_out),
+        exam_semantic_checker=runtime.exam_semantic_checker or llm_exam_checker(
+            wrap(model, "exam"), lambda: failures.append("exam"), max_out),
     )
     return guarded, failures
+
+
+@dataclass(frozen=True)
+class AssembledTutor:
+    """요청 하나의 튜터 구성. 라우터와 오탐 승인 후 재실행이 같은 조립을 쓴다.
+
+    deps.hooks_factory는 비어 있다. 호출한 쪽이 replace로 자기 Hook을 넣는다.
+    """
+
+    deps: TutorDeps
+    model: MeteredTutorModel  # usage가 있으면 답변 호출의 사용량을 남긴 것이다
+    runtime: TutorRuntime  # 검사기를 채운 runtime. 요청 토큰 예산과 무관해 Hook 밖(인용 재검사)에서도 부를 수 있다
+    hook_runtime: TutorRuntime  # Hook에 줄 검사기. meter를 줬으면 요청 토큰에 합산된다
+    guard_failures: list[str]
+
+
+def assemble_tutor(
+    db: Connection, ctx: HarnessContext, runtime: TutorRuntime, names: tuple[str, ...], *,
+    owner: CallOwner | None = None, meter: GuardMeter | None = None,
+) -> AssembledTutor | None:
+    """준비되지 않았으면(모델이나 검사기 없음) None. owner를 주지 않으면 학습자 사용량으로 남는다."""
+    guarded, failures = with_llm_guards(db, ctx, runtime, owner=owner)
+    if not tutor_ready(db, ctx, guarded):
+        return None
+    hook_runtime = guarded
+    if meter is not None:
+        hook_runtime, metered_failures = with_llm_guards(db, ctx, runtime, owner=owner, meter=meter)
+        failures = metered_failures
+    model = MeteredTutorModel(db, ctx, guarded, owner=owner)
+    cfg = guarded.config
+    # 관리자가 기능별 모델을 고른 경우에만 질문 재작성과 근거 재정렬을 쓴다(고르지 않으면 건너뛴다)
+    features = configured_features(db) if guarded.aux_for_model is not None and (cfg.rewrite or cfg.rerank) else set()
+    rewriter = (
+        MeteredAuxModel(db, ctx, guarded, "tutor_rewrite", owner=owner)
+        if cfg.rewrite and cfg.keyword_search and "tutor_rewrite" in features else None
+    )
+    reranker = (
+        MeteredAuxModel(db, ctx, guarded, "tutor_rerank", effort=cfg.rerank_effort, json_output=True, owner=owner)
+        if cfg.rerank and "tutor_rerank" in features else None
+    )
+    deps = TutorDeps(
+        retriever=DocumentRetriever(
+            db, guarded.embedder, names, limit=cfg.rerank_candidates if reranker else cfg.top_k,
+            keyword=cfg.keyword_search, min_score=cfg.min_score,
+        ),
+        llm=model,
+        rewriter=rewriter,
+        reranker=reranker,
+        aws_documentation=guarded.aws_documentation,
+        registered_names=names,
+        config=cfg,
+        hooks_factory=lambda context: None,
+    )
+    return AssembledTutor(deps, model, guarded, hook_runtime, failures)

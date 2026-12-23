@@ -1,3 +1,5 @@
+from collections.abc import Iterable
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta, timezone
 from secrets import token_hex
 from typing import Annotated, Literal
@@ -6,12 +8,12 @@ from fastapi import APIRouter, Depends, Request
 from psycopg.types.json import Jsonb
 from pydantic import BaseModel, Field, StringConstraints
 
+from app.ai.llm_calls import estimate_input_tokens
 from app.ai.tutor.aws_documentation import AWS_DOCUMENTATION_POLICY
-from app.ai.tutor.models import Status, TutorDeps, TutorModelError, TutorRequest, TutorResult
+from app.ai.tutor.models import Status, TutorModelError, TutorRequest, TutorResult
 from app.ai.tutor.nodes import SEARCH_TOOL_POLICY
 from app.ai.tutor.runtime import (
-    DocumentRetriever, MeteredAuxModel, MeteredTutorModel, TutorRuntime, configured_features, get_tutor_runtime,
-    tutor_ready, with_llm_guards,
+    TutorRuntime, assemble_tutor, get_tutor_runtime,
 )
 from app.ai.tutor.service import run_tutor
 from app.backend.assessment.expiry import expire_overdue_exams
@@ -20,8 +22,9 @@ from app.backend.auth.router import unauthorized
 from app.backend.errors import ApiError, ApiErrorBody, ApiRoute, get_request_id
 from app.backend.learning.router import Learner, read_unit_summaries, reject_unenrolled
 from app.safety.harness.context import ActiveExam, Feature, HarnessContext, build_context
-from app.safety.harness.hooks import HarnessHooks
+from app.safety.harness.hooks import USAGE_UNKNOWN, HarnessHooks
 from app.safety.harness.input_checks import mask_pii
+from app.safety.harness.metering import GuardMeter
 from app.safety.harness.output_checks import ExamQuestionFacts, check_output, mask_secrets
 from app.safety.harness.rules import RuleConfigError, RuleId, RuleSnapshot
 from app.safety.harness.store import load_daily_usage, load_rule_snapshot, save_event
@@ -149,9 +152,10 @@ def _exam_context(
     )
 
 
-def _public_citations(
+def public_citations(
     result: TutorResult, ctx: HarnessContext, snapshot: RuleSnapshot, runtime: TutorRuntime,
-    unit_titles: dict[str, str], names: tuple[str, ...], question: ExamQuestionFacts | None,
+    unit_titles: dict[str, str], names: tuple[str, ...], question: ExamQuestionFacts | None, *,
+    exempted_rule_ids: Iterable[str] = (),
 ) -> list[TutorCitation]:
     if not result.citations:
         return []
@@ -168,6 +172,7 @@ def _public_citations(
     checked = check_output(
         ctx, snapshot, text, exam_question=question, registered_names=names,
         semantic_checker=runtime.semantic_checker, exam_semantic_checker=runtime.exam_semantic_checker,
+        exempted_rule_ids=exempted_rule_ids,
     )
     return citations if checked.may_publish and checked.public_answer == text else []
 
@@ -236,39 +241,17 @@ def ask_tutor(
     day_start = datetime.now(KST).replace(hour=0, minute=0, second=0, microsecond=0)
     daily_usage = load_daily_usage(db, learner.id, day_start=day_start, day_end=day_start + timedelta(days=1))
     names = (learner.name,)
-    runtime, guard_failures = with_llm_guards(db, ctx, runtime)
-    if not tutor_ready(db, ctx, runtime):
+    meter = GuardMeter(estimate_input_tokens)
+    built = assemble_tutor(db, ctx, runtime, names, meter=meter)
+    if built is None:
         # 설정 누락은 정책 차단이 아니라 장애다. 대화와 차단 기록을 남기지 않는다
         raise ApiError(503, "TUTOR_UNAVAILABLE", "현재 AI 튜터를 사용할 수 없습니다.")
-    model = MeteredTutorModel(db, ctx, runtime)
-    cfg = runtime.config
-    # 관리자가 기능별 모델을 고른 경우에만 질문 재작성과 근거 재정렬을 쓴다(고르지 않으면 건너뛴다)
-    features = configured_features(db) if runtime.aux_for_model is not None and (cfg.rewrite or cfg.rerank) else set()
-    rewriter = (
-        MeteredAuxModel(db, ctx, runtime, "tutor_rewrite")
-        if cfg.rewrite and cfg.keyword_search and "tutor_rewrite" in features else None
-    )
-    reranker = (
-        MeteredAuxModel(db, ctx, runtime, "tutor_rerank", effort=cfg.rerank_effort, json_output=True)
-        if cfg.rerank and "tutor_rerank" in features else None
-    )
-    deps = TutorDeps(
-        retriever=DocumentRetriever(
-            db, runtime.embedder, names, limit=cfg.rerank_candidates if reranker else cfg.top_k,
-            keyword=cfg.keyword_search, min_score=cfg.min_score,
-        ),
-        llm=model,
-        rewriter=rewriter,
-        reranker=reranker,
-        aws_documentation=runtime.aws_documentation,
-        registered_names=names,
-        config=runtime.config,
-        hooks_factory=lambda context: HarnessHooks(
-            context, snapshot, daily_usage=daily_usage, tool_policies=(SEARCH_TOOL_POLICY, AWS_DOCUMENTATION_POLICY),
-            registered_names=names, input_policy=runtime.input_policy, semantic_checker=runtime.semantic_checker,
-            exam_semantic_checker=runtime.exam_semantic_checker, exam_question=question,
-        ),
-    )
+    runtime, model, guard_failures, checkers = built.runtime, built.model, built.guard_failures, built.hook_runtime
+    deps = replace(built.deps, hooks_factory=lambda context: meter.bind(HarnessHooks(
+        context, snapshot, daily_usage=daily_usage, tool_policies=(SEARCH_TOOL_POLICY, AWS_DOCUMENTATION_POLICY),
+        registered_names=names, input_policy=checkers.input_policy, semantic_checker=checkers.semantic_checker,
+        exam_semantic_checker=checkers.exam_semantic_checker, exam_question=question,
+    )))
     try:
         result = run_tutor(TutorRequest(body.message, ctx), deps)
     except TutorModelError:
@@ -276,11 +259,14 @@ def ask_tutor(
         if model.usage is not None:
             db.commit()
         raise ApiError(503, "TUTOR_UNAVAILABLE", "현재 AI 튜터를 사용할 수 없습니다.") from None
-    if guard_failures:
-        # 검사 모델이 판정하지 못했다. 답은 나가지 않으며, 차단 기록이 아니라 장애로 알린다
+    # 요청 토큰 상한을 실제로 넘긴 것은 검사기가 함께 실패했어도 위반으로 남긴다
+    over_limit = result.event is not None and result.event.rule_id == RuleId.LIM_TOKEN_01
+    usage_unknown = result.block is not None and result.block.source == USAGE_UNKNOWN
+    if not over_limit and (guard_failures or usage_unknown):
+        # 검사 모델이 판정하지 못했거나 사용량을 확인하지 못했다. 답은 나가지 않으며, 차단 기록이 아니라 장애로 알린다
         db.commit()
         raise ApiError(503, "TUTOR_UNAVAILABLE", "현재 AI 튜터를 사용할 수 없습니다.")
-    citations = _public_citations(result, ctx, snapshot, runtime, titles, names, question)
+    citations = public_citations(result, ctx, snapshot, runtime, titles, names, question)
     created_at = datetime.now(UTC)
     turn_id = f"turn-{token_hex(16)}"
     safe_message = result.safe_message or ""

@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 import os
 import socket
 import subprocess
@@ -3878,7 +3879,8 @@ def test_content_worker_preserves_legacy_db_source_processing(content_processing
     assert db.execute("SELECT status, attempts FROM document_versions").fetchone() == ("completed", 1)
 
 
-def test_truncated_tutor_answer_is_an_outage_and_keeps_the_usage(exam_course_pool):
+def test_truncated_tutor_answer_is_an_outage_and_keeps_the_usage(exam_course_pool, caplog, monkeypatch):
+    monkeypatch.setattr(logging.getLogger("app.ai.tutor.runtime"), "disabled", False)
     client, db, headers = exam_course_pool
     with db.transaction():
         seed_initial_rules(db, now=datetime.now(timezone.utc), request_id="req-truncated")
@@ -3907,4 +3909,86 @@ def test_truncated_tutor_answer_is_an_outage_and_keeps_the_usage(exam_course_poo
 
     assert (response.status_code, response.json()["code"]) == (503, "TUTOR_UNAVAILABLE")
     assert db.execute("SELECT output_tokens FROM llm_usage").fetchall() == [(2000,)]
+    assert "tutor answer truncated" in caplog.text
     assert db.execute("SELECT count(*) FROM tutor_turns").fetchone() == (0,)
+
+
+def usage_rows(db):
+    return db.execute("SELECT user_id, feature, input_tokens, output_tokens FROM llm_usage ORDER BY created_at").fetchall()
+
+
+ROUTING_QUESTION = {"courseId": "saa", "mode": "study", "unitId": "unit-2", "message": "Routing table"}
+
+
+def test_tutor_counts_guard_calls_toward_the_request_token_limit(exam_course_pool, monkeypatch):
+    client, db, headers = exam_course_pool
+    guard, llm = GuardModel(), FakeLLM(answer="Routing tables describe network routes.")
+    guarded_runtime(monkeypatch, guard, llm)
+    seed_tutor_policy(db)
+    seed_tutor_documents(db)
+    db.execute("UPDATE harness_rule_versions SET threshold_value = 1000 WHERE rule_id = 'LIM-TOKEN-01'")
+    # 첫 검사(입력 정책)가 출력 1,000을 예약하면 상한을 넘는다. 모델은 부르지 않고 규칙 위반으로 남긴다
+    response = client.post(TUTOR_ASK, headers=headers, json=ROUTING_QUESTION)
+    assert response.status_code == 200, response.text
+    turn = response.json()
+    assert turn["status"] == "blocked" and turn["block"]["ruleId"] == "LIM-TOKEN-01" and turn["block"]["eventId"]
+    assert guard.prompts == [] and llm.calls == []
+
+
+def test_tutor_answer_without_usage_is_an_outage_not_a_block(exam_course_pool, monkeypatch):
+    client, db, headers = exam_course_pool
+
+    class NoUsage:
+        def generate(self, **_):
+            from app.ai.tutor.ports import LLMReply
+
+            return LLMReply("Routing tables describe network routes.", (), None, None, "fake-model")
+
+    guarded_runtime(monkeypatch, GuardModel(), NoUsage())
+    seed_tutor_policy(db)
+    seed_tutor_documents(db)
+    response = client.post(TUTOR_ASK, headers=headers, json=ROUTING_QUESTION)
+    assert response.status_code == 503, response.text
+    assert db.execute("SELECT count(*) FROM harness_events").fetchone() == (0,)
+    assert db.execute("SELECT count(*) FROM tutor_turns").fetchone() == (0,)
+    assert [row[2:] for row in usage_rows(db)][-1] == (None, None)  # 모르는 사용량은 0이 아니다
+
+
+def test_tutor_logs_the_provider_error_kind_without_its_message(exam_course_pool, monkeypatch, caplog):
+    client, db, headers = exam_course_pool
+    # 다른 테스트의 Alembic 로그 설정이 기존 로거를 꺼 둔다
+    monkeypatch.setattr(logging.getLogger("app.ai.tutor.runtime"), "disabled", False)
+
+    class Failing:
+        def generate(self, **_):
+            raise TimeoutError("provider said something private")
+
+    guarded_runtime(monkeypatch, GuardModel(), Failing())
+    seed_tutor_policy(db)
+    seed_tutor_documents(db)
+    response = client.post(TUTOR_ASK, headers=headers, json=ROUTING_QUESTION)
+    assert response.status_code == 503, response.text
+    assert "error=TimeoutError" in caplog.text and "private" not in caplog.text
+
+
+def test_assembled_tutor_records_every_call_under_the_given_owner(exam_course_pool):
+    from app.ai.llm_calls import CallOwner
+    from app.ai.tutor.runtime import assemble_tutor
+    from app.safety.harness.context import build_context
+
+    _, db, _ = exam_course_pool
+    seed_tutor_policy(db)
+    ctx = build_context(
+        user_id="u-learner", course_id="saa", feature="tutor", requested_mode="study", request_id="req-rerun",
+        trace_id="trace-rerun", completed_unit_ids={"unit-1"}, active_exam=None, thread_id="th-rerun",
+    )
+    runtime = TutorRuntime(
+        llm_for_model=lambda model_id: FakeLLM(), aux_for_model=lambda *args: GuardModel(), llm_guards=True,
+    )
+    previous, db.row_factory = db.row_factory, dict_row
+    built = assemble_tutor(db, ctx, runtime, ("수강생",), owner=CallOwner.system("req-rerun", "trace-rerun"))
+    built.runtime.semantic_checker("답변")  # Hook 밖에서도 부를 수 있다
+    built.deps.llm.generate(prompt="p", question="q", chunks=(), max_output_tokens=10)
+    db.row_factory = previous
+    rows = usage_rows(db)
+    assert len(rows) == 2 and all(row[0] is None for row in rows)

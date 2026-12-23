@@ -27,7 +27,7 @@ LLM 입력 정책의 차단은 작업 브랜치부터 PRE-SEC-01 이벤트로 �
 - 사용량을 확인하지 못한 경우(응답에 usage 없음, 실패 응답에 사용량 없음)는 이후 호출과 답변 공개를 막지만 LIM-TOKEN-01 위반 이벤트로 남기지 않는다(`block.source == "usage_unknown"`). 실제로 쓴 토큰이 상한을 넘은 경우만 위반이다.
 - 일일 사용량(LIM-USER-01)에서 토큰이 NULL인 `llm_usage` 기록은 0으로 세지 않는다(1-2).
 - 호출별 사용량 기록(`RequestLimits.calls`)과 측정 집계(`app/safety/harness/usage_report.py`)를 준비했다. 실제 LLM 측정은 아직 하지 않았다.
-- **아직 튜터 라우터에 연결하지 않았다.** 연결하려면 `app/ai/router.py`, `app/ai/tutor/runtime.py`의 `with_llm_guards`를 바꿔야 해서 담당자와 합의가 필요하다. 그 전까지 main과 같이 검사기 호출은 일일 사용량에만 들어가고 요청당 토큰에는 들어가지 않는다.
+- 튜터 라우터는 `GuardMeter`를 연결해 검사기 호출을 요청당 토큰에 합산하고, `usage_unknown`은 503으로 알린다. 인용 재검사와 오탐 승인 후 재실행의 검사기 호출은 일일·전체 사용량에만 들어간다.
 
 ### 1-2. 사용량 NULL 기록의 일일 집계 (작업 브랜치)
 
