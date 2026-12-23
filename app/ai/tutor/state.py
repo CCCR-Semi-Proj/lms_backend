@@ -20,7 +20,9 @@ class CitationDict(TypedDict):
 class TutorState(TypedDict, total=False):
     message: str  # 질문 원문. 모델·검색에는 쓰지 않는다
     safe_message: str  # 하네스가 개인정보를 가린 질문. 이후 노드는 이것만 쓴다
-    search_query: str  # 질문을 검색용 문장으로 바꾼 것. 없으면 원래 질문만 검색한다
+    tasks: list[str]  # plan이 정리한 검색 문장. 없으면 원래 질문만 검색한다
+    guide: str  # 검색 없이 안내할 이유(greeting, progress, out_of_scope)
+    groups: list[list[str]]  # 작업이 여러 개일 때 작업별 근거 청크 ID
     chunks: list[Chunk]  # 모델에 줄 근거 후보
     status: str  # answered | not_found
     answer: str

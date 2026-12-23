@@ -4022,3 +4022,20 @@ def test_admin_question_import_essay_rubric(managed_users):
                 "rubric": [{"rubricId": "r1", "criterion": "Explain", "points": 2, "strict": ["term"]}]}
     assert client.post(url, headers=admin, json=[{**question, "max_score": 3}]).status_code == 400
     assert client.post(url, headers=admin, json=[question]).json()["created"] == 1
+
+
+def test_tutor_plan_gets_the_unit_title_and_a_guide_reply_is_saved(exam_course_pool, monkeypatch):
+    client, db, headers = exam_course_pool
+    planner = FakeAux('{"tasks": [{"type": "guide", "reason": "greeting"}]}')
+    llm = FakeLLM()
+    aux_runtime(monkeypatch, rewriter=planner, reranker=FakeAux('{"ranked": [1]}'), llm=llm)
+    seed_tutor_policy(db)
+    seed_aux_models(db, "tutor_rewrite")
+    seed_tutor_documents(db)
+    title = db.execute("SELECT title FROM units WHERE unit_id = 'unit-2'").fetchone()[0]
+    response = client.post(TUTOR_ASK, headers=headers, json={**ROUTING_QUESTION, "message": "안녕"})
+    assert response.status_code == 200, response.text
+    turn = response.json()
+    assert turn["status"] == "answered" and turn["citations"] == [] and turn["usage"] is None and llm.calls == []
+    assert f"[현재 단원] {title}" in planner.calls[0]["prompt"]
+    assert db.execute("SELECT status, answer FROM tutor_turns").fetchone() == ("answered", turn["answer"])

@@ -12,6 +12,12 @@ if TYPE_CHECKING:
     from app.ai.tutor.aws_documentation import AwsDocumentation
 
 NOT_FOUND_MESSAGE = "자료에서 찾지 못했습니다."
+# 검색 없이 끝내는 요청의 고정 문구
+GUIDE_MESSAGES = {
+    "greeting": "학습하다가 궁금한 AWS 개념을 질문하면 학습 자료에서 찾아 설명합니다. 예: S3 버전 관리가 뭐야?",
+    "progress": "진도와 정답률, 약점 단원은 '진도 보기' 화면에서 확인할 수 있습니다.",
+    "out_of_scope": "학습 자료에서 다루는 내용이 아닙니다. AWS 학습에 관해 질문해 주세요.",
+}
 
 Status = Literal["answered", "not_found", "blocked"]
 
@@ -31,7 +37,7 @@ class TutorConfig:
     max_output_tokens: int = 2000
     guard_max_output_tokens: int = 1000  # 입력 정책, 안전성, 시험 정답 검사기
     token_margin: float = 0.15  # 호출 전 입력 토큰 추정에 더하는 비율
-    rewrite: bool = False  # 질문을 검색용 문장으로 바꿔 원래 질문과 함께 검색한다(모델이 설정돼 있을 때만 동작)
+    rewrite: bool = False  # 발화를 작업별 검색 문장으로 정리한다(plan 단계, 모델이 설정돼 있을 때만 동작)
     rerank: bool = False  # 검색 후보를 모델이 다시 정렬해 top_k개만 전달한다(모델이 설정돼 있을 때만 동작)
     rerank_candidates: int = 20  # 재정렬에 넘기는 후보 수
     rerank_input_token_budget: int = 6000  # 재정렬에 넣는 후보 본문의 총 토큰 수. 넘으면 뒤 후보부터 뺀다
@@ -104,10 +110,11 @@ class TutorDeps:
     llm: LLM
     hooks_factory: Callable[[HarnessContext], HarnessHooks]
     config: TutorConfig = field(default_factory=TutorConfig)
-    rewriter: AuxLLM | None = None  # 없으면 질문 재작성을 건너뛴다
+    rewriter: AuxLLM | None = None  # plan 단계 모델. 없으면 원래 질문 하나로 검색한다
     reranker: AuxLLM | None = None  # 없으면 근거 재정렬을 건너뛴다
     aws_documentation: "AwsDocumentation | None" = None
     registered_names: tuple[str, ...] = ()
+    unit_title: str | None = None  # 지금 보고 있는 단원 제목(개인정보를 가린 값)
 
 
 class TutorModelError(RuntimeError):

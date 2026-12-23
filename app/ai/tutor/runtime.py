@@ -420,14 +420,18 @@ def assemble_tutor(
     # 관리자가 기능별 모델을 고른 경우에만 질문 재작성과 근거 재정렬을 쓴다(고르지 않으면 건너뛴다)
     features = configured_features(db) if guarded.aux_for_model is not None and (cfg.rewrite or cfg.rerank) else set()
     rewriter = (
-        MeteredAuxModel(db, ctx, guarded, "tutor_rewrite", owner=owner)
+        MeteredAuxModel(db, ctx, guarded, "tutor_rewrite", json_output=True, owner=owner)
         if cfg.rewrite and cfg.keyword_search and "tutor_rewrite" in features else None
     )
     reranker = (
         MeteredAuxModel(db, ctx, guarded, "tutor_rerank", effort=cfg.rerank_effort, json_output=True, owner=owner)
         if cfg.rerank and "tutor_rerank" in features else None
     )
+    unit = None
+    if ctx.unit_id:
+        unit = db.execute("SELECT title FROM units WHERE unit_id = %s", (ctx.unit_id,)).fetchone()
     deps = TutorDeps(
+        unit_title=mask_secrets(mask_pii(unit["title"], names).text)[0] if unit else None,
         retriever=DocumentRetriever(
             db, guarded.embedder, names, limit=cfg.rerank_candidates if reranker else cfg.top_k,
             keyword=cfg.keyword_search, min_score=cfg.min_score,
