@@ -1,5 +1,5 @@
 {
-  "aws-saa-c03": {
+  "demo-aws-basics": {
     "unit-saa-02": {
       "VPC Peering": "/vpc/latest/peering/what-is-vpc-peering.html",
       "Transit Gateway": "/vpc/latest/tgw/what-is-transit-gateway.html",
