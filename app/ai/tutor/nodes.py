@@ -14,6 +14,7 @@ from app.ai.tutor.models import (
     GUIDE_MESSAGES, MIXED_GUIDE_MESSAGES, NOT_FOUND_MESSAGE, PlanContext, TutorDeps, TutorModelError,
 )
 from app.ai.tutor.ports import AuxLLM, AuxReply, Chunk
+from app.ai.tutor.progress import PROGRESS_POLICY
 from app.ai.tutor.prompting import (
     build_plan_prompt, build_rerank_prompt, build_tutor_prompt, fit_last_turn, parse_plan, parse_ranking,
 )
@@ -278,8 +279,15 @@ class TutorNodes:
             ids.append([c["chunk_id"] for c in picked])
         return {"chunks": ranked, "groups": ids}
 
+    def _progress(self) -> str | None:
+        """학습자 본인의 진도 안내. 조회할 수 없거나 시험 중이면 None이고 고정 문구로 안내한다."""
+        if self._deps.progress is None or self._ctx.is_exam:
+            return None
+        checked = self._hooks.before_tool(PROGRESS_POLICY.name, {})
+        return self._deps.progress(str(checked["course_id"]))
+
     def execute(self, state: TutorState) -> TutorState:
-        """plan이 정한 작업을 실행해 작업마다 결과를 만든다. 인사·진도 안내 작업은 아무것도 찾지 않는다."""
+        """plan이 정한 작업을 실행해 작업마다 결과를 만든다. 진도 작업은 진도를 조회하고 인사는 아무것도 찾지 않는다."""
         question = state["safe_message"]
         planned = state.get("tasks") or []
         tasks = planned or [{"id": "t1", "type": "search", "query": question}]
@@ -291,10 +299,11 @@ class TutorNodes:
             with span("tutor.rerank"):
                 found |= self._rerank(question, planned, found)
         chunks = dict(zip((task["id"] for task in searching), _split(found, len(searching)), strict=True))
-        return {
-            "results": [_result(task, chunks.get(task["id"])) for task in tasks],
-            "external": found.get("external", []),
-        }
+        results = [_result(task, chunks.get(task["id"])) for task in tasks]
+        for result in results:
+            if result["task"]["type"] == "progress" and (message := self._progress()):
+                result["message"] = message
+        return {"results": results, "external": found.get("external", [])}
 
     def compose(self, state: TutorState) -> TutorState:
         """작업 결과를 모아 답 하나를 만든다. 근거가 있을 때만 모델을 부른다. 안내 문구는 모델이 쓰지 않는다."""
@@ -305,17 +314,23 @@ class TutorNodes:
         chunks = [*(chunk for result in searched for chunk in result["chunks"]), *state.get("external", [])]
         notices = _notices([result["task"] for result in results if result["status"] == "notice"])
         planned_search = bool(_search_queries(state.get("tasks") or []))
+        messages = {result["task"]["type"]: result["message"] for result in results if "message" in result}
         if not chunks and not _search_queries(tasks):
             # 교재를 찾는 작업이 없고 근거도 없다. 안내만 한다(인사만 있으면 인사 안내)
             reasons = _notices(tasks) or [task["type"] for task in tasks]
-            answer = "\n".join(GUIDE_MESSAGES[reason] for reason in reasons)
+            answer = "\n".join(messages.get(reason) or GUIDE_MESSAGES[reason] for reason in reasons)
             return {"status": "answered", "answer": answer, "citations": []}
         # 교재 질문과 섞인 안내는 답 뒤에 붙인다
-        suffix = [MIXED_GUIDE_MESSAGES.get(reason, GUIDE_MESSAGES[reason]) for reason in notices]
+        suffix = [
+            messages.get(reason) or MIXED_GUIDE_MESSAGES.get(reason, GUIDE_MESSAGES[reason]) for reason in notices
+        ]
         if not chunks:
             return {"status": "not_found", "answer": "\n\n".join([NOT_FOUND_MESSAGE, *suffix]), "citations": []}
         cfg = self._deps.config
         question = state["safe_message"]
+        if notices and planned_search:
+            # 따로 안내할 부분이 섞인 질문을 그대로 주면 모델이 그 부분까지 "찾지 못했다"고 적는다. 교재 검색 문장만 묻는다
+            question = "\n".join(result["task"]["query"] for result in searched)
         # 먼저 조립하고, 센 문자열을 그대로 모델에 보낸다
         situation = [f"모드: {'시험' if self._ctx.is_exam else '학습'}"]
         if self._deps.unit_title:

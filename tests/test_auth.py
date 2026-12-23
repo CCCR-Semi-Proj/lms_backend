@@ -4197,3 +4197,34 @@ def test_tutor_plan_sees_recent_study_turns_of_the_same_thread_only(exam_course_
     assert "\n[직전 대화]\n" not in llm.calls[0]["prompt"]
     assert client.post(TUTOR_ASK, headers=headers, json=ROUTING_QUESTION).status_code == 200
     assert "1. 질문:" not in planner.calls[2]["prompt"]
+
+
+def test_tutor_answers_a_progress_question_with_the_learners_own_weak_units(exam_course_pool, monkeypatch):
+    client, db, headers = exam_course_pool
+    planner = FakeAux('{"tasks": [{"type": "guide", "reason": "progress"}]}')
+    llm = FakeLLM()
+    aux_runtime(monkeypatch, rewriter=planner, reranker=FakeAux('{"ranked": [1]}'), llm=llm)
+    seed_tutor_policy(db)
+    seed_aux_models(db, "tutor_rewrite")
+    seed_tutor_documents(db)
+    db.execute("""
+        INSERT INTO unit_quiz_sessions VALUES ('weak', 'learner', 'unit-1', 1, now(), now());
+        INSERT INTO unit_quiz_session_items VALUES ('weak', 1, 'mcq-1');
+        INSERT INTO quiz_attempts (
+            attempt_id, session_id, question_id, user_id, answer, total_score, max_score, final_score,
+            status, submitted_at, chosen_choice
+        )
+        VALUES ('weak-attempt', 'weak', 'mcq-1', 'learner', NULL, 0, 1, 0, 'graded', now(), 1);
+    """)
+    screen = client.get("/api/v1/learners/me/progress?courseId=saa", headers=headers).json()
+    weak = [unit for unit in screen["units"] if unit["unitId"] in screen["weakUnitIds"]]
+    assert weak
+    response = client.post(TUTOR_ASK, headers=headers, json={**ROUTING_QUESTION, "message": "내 약한 단원 알려줘"})
+    assert response.status_code == 200, response.text
+    turn = response.json()
+    assert turn["status"] == "answered" and turn["citations"] == [] and llm.calls == []
+    assert f"전체 진도는 {screen['overallProgress']:.0%}입니다" in turn["answer"]
+    for unit in weak:
+        assert f"「{unit['title']}」 {unit['quizAccuracy']:.0%}" in turn["answer"]
+    assert db.execute("SELECT answer FROM tutor_turns").fetchone() == (turn["answer"],)
+

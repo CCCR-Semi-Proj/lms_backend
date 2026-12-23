@@ -32,6 +32,7 @@ class TaskResult(TypedDict):
     # found: 근거를 찾음, no_evidence: 검색했지만 없음, notice: 검색하지 않고 안내
     status: Literal["found", "no_evidence", "notice"]
     chunks: list[Chunk]  # 학습 자료 근거. found가 아니면 비어 있다
+    message: NotRequired[str]  # 조회해서 만든 안내 문구. 없으면 안내 이유의 고정 문구를 쓴다
 
 
 class TutorState(TypedDict, total=False):

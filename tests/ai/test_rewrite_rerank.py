@@ -16,9 +16,11 @@ from app.ai.tutor.models import (
 )
 from app.ai.tutor.nodes import SEARCH_TOOL_POLICY
 from app.ai.tutor.ports import Chunk, make_chunk_id
+from app.ai.tutor.progress import PROGRESS_POLICY, progress_message
 from app.ai.tutor.prompting import build_plan_prompt, build_rerank_prompt, fit_history, parse_plan, parse_ranking
 from app.ai.tutor.service import run_tutor
-from app.safety.harness.context import build_context
+from app.backend.learning.schemas import ProgressReport, UnitProgress
+from app.safety.harness.context import ActiveExam, build_context
 from app.safety.harness.hooks import DailyUsage, HarnessHooks
 from app.safety.harness.output_checks import SemanticVerdict
 from app.safety.harness.rules import INITIAL_RULE_VERSIONS, RuleId, RuleSnapshot
@@ -75,7 +77,7 @@ def make(*, rewriter=None, reranker=None, llm=None, token_limit=8000, config=Non
 
     def hooks_factory(context):
         hooks = RecordingHooks(
-            context, snapshot(token_limit), daily_usage=DailyUsage(0, 100_000), tool_policies=(SEARCH_TOOL_POLICY,),
+            context, snapshot(token_limit), daily_usage=DailyUsage(0, 100_000), tool_policies=(SEARCH_TOOL_POLICY, PROGRESS_POLICY),
             semantic_checker=lambda text: SemanticVerdict(True), clock=lambda: datetime(2026, 12, 21, tzinfo=UTC),
         )
         box.append(hooks)
@@ -451,3 +453,90 @@ def test_rerank_input_is_cut_to_its_budget_instead_of_blocking():
     assert result.status == "answered"
     prompt = reranker.calls[0]["prompt"]
     assert "[1] " in prompt and "[20] " not in prompt
+
+
+# ---------- 진도 작업 ----------
+
+PROGRESS_TEXT = "약점 단원은 「네트워크」 40%입니다."
+
+
+def with_progress(deps):
+    seen = []
+
+    def lookup(course_id):
+        seen.append(course_id)
+        return PROGRESS_TEXT
+
+    return replace(deps, progress=lookup), seen
+
+
+def test_a_progress_request_is_answered_from_the_lookup_without_the_answer_model():
+    deps, retriever, llm, box = make(rewriter=FakeAux(guides("progress")))
+    deps, seen = with_progress(deps)
+    result = ask(deps)
+
+    assert (result.status, result.answer, result.citations) == ("answered", PROGRESS_TEXT, ())
+    assert seen == ["saa"] and retriever.calls == [] and llm.calls == []
+    assert box[0].calls.count("before_tool") == 1
+
+
+def test_progress_text_follows_the_answer_of_a_concept_question():
+    deps, _, llm, _ = make(rewriter=FakeAux(guides("progress", queries=("보안 그룹",))))
+    deps, seen = with_progress(deps)
+
+    assert ask(deps).answer == f"{llm.answer}\n\n{PROGRESS_TEXT}"
+    assert seen == ["saa"] and PROGRESS_TEXT not in llm.calls[0]["prompt"]
+    # 안내할 부분은 답변 모델의 질문에 넣지 않는다
+    assert llm.calls[0]["question"] == "보안 그룹" and QUESTION not in llm.calls[0]["prompt"]
+
+
+def test_progress_is_not_looked_up_unless_it_was_asked():
+    deps, _, _, _ = make(rewriter=FakeAux(guides(queries=("보안 그룹",))))
+    deps, seen = with_progress(deps)
+    ask(deps)
+
+    assert seen == []
+
+
+def test_progress_is_not_looked_up_during_an_exam():
+    deps, _, _, box = make(rewriter=FakeAux(guides("progress")))
+    deps, seen = with_progress(deps)
+    exam = build_context(
+        user_id="u-1", course_id="saa", feature="tutor", requested_mode="exam", request_id="req_1", trace_id="t-1",
+        completed_unit_ids={"u1"}, active_exam=ActiveExam("ex-1", None), current_unit_id="u1", thread_id="th-1",
+    )
+    run_tutor(TutorRequest(QUESTION, exam), deps)
+
+    assert seen == [] and "before_tool" not in box[0].calls
+
+
+def report(accuracy, *units):
+    rows = [
+        UnitProgress(
+            unitId=f"u{n}", title=title, sortOrder=n, progressRate=1, quizAccuracy=value, quizAttempts=1,
+            completed=True,
+        )
+        for n, (title, value) in enumerate(units, start=1)
+    ]
+    return ProgressReport(
+        userId="u-1", courseId="saa", overallProgress=0.5, completedUnits=len(rows), totalUnits=4,
+        quizAccuracy=accuracy, studyStreakDays=0, units=rows,
+        weakUnitIds=[r.unitId for r in rows if r.quizAccuracy is not None and r.quizAccuracy < 0.7],
+        coach=[], updatedAt=datetime(2026, 12, 21, tzinfo=UTC),
+    )
+
+
+def test_progress_message_lists_weak_units_from_the_lowest_accuracy():
+    text = progress_message(report(0.6, ("스토리지", 0.65), ("네트워크", 0.4), ("보안", 0.9)))
+
+    assert "전체 진도는 50%입니다(단원 4개 중 3개 완료)." in text
+    assert "약점 단원(정답률 70% 미만)은 「네트워크」 40%, 「스토리지」 65%입니다." in text
+    assert "보안" not in text
+
+
+def test_progress_message_without_weak_units_or_quiz_results():
+    assert "약점 단원은 없습니다" in progress_message(report(0.9, ("보안", 0.9)))
+    assert "아직 채점된 단원 문제가 없어" in progress_message(report(None))
+    many = progress_message(report(0.1, *((f"단원{n}", 0.1) for n in range(7))))
+    assert "외 2개" in many and "「단원5」" not in many
+
