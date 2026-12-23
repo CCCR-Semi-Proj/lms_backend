@@ -42,9 +42,13 @@ class LiteLLMTutorModel:
             )
             usage = getattr(response, "usage", None)
             record_tokens(current, usage)
-        answer, cited = _parse(response.choices[0].message.content)
+        choice = response.choices[0]
+        answer, cited = _parse(choice.message.content)
+        # 상한에 걸렸어도 JSON이 온전하면 그대로 쓴다
+        truncated = not answer and getattr(choice, "finish_reason", None) == "length"
         return LLMReply(
             answer, cited, getattr(usage, "prompt_tokens", None), getattr(usage, "completion_tokens", None), self.model,
+            truncated,
         )
 
 

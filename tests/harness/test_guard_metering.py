@@ -145,14 +145,14 @@ def test_guard_calls_are_counted_in_request_tokens():
 
 
 def test_guard_reservation_at_exact_limit_passes_and_one_over_blocks_without_calling():
-    # 예약 = 예상 입력 + 최대 출력(600). 1,000 + 3,000 + 0 = 4,000은 통과한다
+    # 예약 = 예상 입력 + 최대 출력(1,000). 3,000 + 1,000 = 4,000은 통과한다
     ok_model = FakeAux(ALLOW, usage=(100, 10))
-    ok = guarded(policy_model=ok_model, limit=4000, estimate=3400)
+    ok = guarded(policy_model=ok_model, limit=4000, estimate=3000)
     ok.check_input("질문")
     assert len(ok_model.calls) == 1
 
     over_model = FakeAux(ALLOW)
-    over = guarded(policy_model=over_model, limit=4000, estimate=3401)  # 3,401 + 600 > 4,000
+    over = guarded(policy_model=over_model, limit=4000, estimate=3001)  # 3,001 + 1,000 > 4,000
     with pytest.raises(HarnessBlocked) as err:
         over.check_input("질문")
     assert over_model.calls == []

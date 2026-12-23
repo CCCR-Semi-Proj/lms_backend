@@ -3876,3 +3876,35 @@ def test_content_worker_preserves_legacy_db_source_processing(content_processing
     assert run_content_job(HashingEmbedder()) is True
     s3.get_object.assert_not_called()
     assert db.execute("SELECT status, attempts FROM document_versions").fetchone() == ("completed", 1)
+
+
+def test_truncated_tutor_answer_is_an_outage_and_keeps_the_usage(exam_course_pool):
+    client, db, headers = exam_course_pool
+    with db.transaction():
+        seed_initial_rules(db, now=datetime.now(timezone.utc), request_id="req-truncated")
+        db.execute("INSERT INTO model_configs VALUES (1, 100000, 30)")
+        db.execute("INSERT INTO llm_models VALUES ('test-model', 'openai', 0.1, 0.2)")
+        db.execute("INSERT INTO feature_models VALUES (1, 'tutor', 'test-model')")
+    seed_tutor_documents(db)
+
+    from app.ai.tutor.ports import LLMReply
+
+    class Truncated:
+        def generate(self, **kwargs):
+            return LLMReply("", (), 100, 2000, "test-model", truncated=True)
+
+    app.dependency_overrides[get_tutor_runtime] = lambda: TutorRuntime(
+        llm_for_model=lambda model_id: Truncated(),
+        input_policy=lambda ctx, message: PolicyDecision(True),
+        semantic_checker=lambda answer: SemanticVerdict(True),
+    )
+    try:
+        response = client.post(TUTOR_ASK, headers=headers, json={
+            "courseId": "saa", "mode": "study", "unitId": "unit-2", "message": "Routing table",
+        })
+    finally:
+        del app.dependency_overrides[get_tutor_runtime]
+
+    assert (response.status_code, response.json()["code"]) == (503, "TUTOR_UNAVAILABLE")
+    assert db.execute("SELECT output_tokens FROM llm_usage").fetchall() == [(2000,)]
+    assert db.execute("SELECT count(*) FROM tutor_turns").fetchone() == (0,)

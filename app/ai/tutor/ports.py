@@ -49,6 +49,7 @@ class LLMReply:
     input_tokens: int | None
     output_tokens: int | None
     model: str | None = None
+    truncated: bool = False  # 출력 상한에 걸려 답을 읽을 수 없다
 
 
 class LLM(Protocol):
