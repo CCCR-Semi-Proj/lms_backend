@@ -5,6 +5,8 @@ from typing import Annotated, Literal
 from psycopg.types.json import Jsonb
 from pydantic import BaseModel, ConfigDict, StringConstraints
 
+from app.ai.fp_judge.policy import regeneration_scope
+from app.backend.assessment.exam_results import ENDED_STATUSES
 from app.backend.auth.accounts import AuthDatabase, User
 from app.backend.errors import ApiError
 from app.backend.hitl.schemas import WorkflowJob
@@ -13,6 +15,8 @@ from app.safety.harness.output_checks import mask_secrets
 
 Reason = Annotated[str, StringConstraints(pattern=r"^[^\x00]*$", max_length=4000)]
 ReportAction = Literal["false_positive", "uphold"]
+# 오탐 확정 뒤 답변 재생성의 현재 상태
+RerunState = Literal["waiting_exam", "running", "released", "not_found", "blocked", "failed", "not_allowed"]
 
 
 class CreateBlockReport(BaseModel):
@@ -84,6 +88,8 @@ class BlockReport(BaseModel):
     exceptionConsumedAt: datetime | None = None
     releasedAt: datetime | None = None
     regenerated: RegeneratedAnswer | None = None
+    rerun: RerunState | None = None
+    rerunJob: WorkflowJob | None = None  # 강사 응답에만 넣는다
 
 
 class ReportDecisionAccepted(BaseModel):
@@ -117,6 +123,19 @@ def read_block_reports(
                 'status', j.status, 'attempts', j.attempts, 'lastError', j.last_error,
                 'createdAt', j.created_at, 'updatedAt', j.updated_at
             ) END AS job,
+            CASE WHEN %s AND rj.job_type IS NOT NULL THEN jsonb_build_object(
+                'jobType', rj.job_type, 'subjectId', rj.subject_id, 'thread_id', rj.thread_id,
+                'status', rj.status, 'attempts', rj.attempts, 'lastError', rj.last_error,
+                'createdAt', rj.created_at, 'updatedAt', rj.updated_at
+            ) END AS "rerunJob",
+            rj.status AS rerun_job_status, rerun_turn.status AS rerun_turn_status,
+            original.mode = 'exam' AND NOT EXISTS (
+                SELECT 1 FROM exam_sessions s WHERE s.exam_session_id = original.exam_session_id
+                    AND s.status = ANY(%s::text[])
+            ) AS original_exam_open,
+            EXISTS (
+                SELECT 1 FROM exam_sessions s WHERE s.user_id = t.user_id AND s.status = 'in_progress'
+            ) AS exam_in_progress,
             released.released_at AS "releasedAt", released.answer AS regenerated
         FROM block_reports r
         JOIN harness_events e ON e.event_id = r.event_id AND e.feature = 'tutor' AND e.outcome = 'blocked'
@@ -127,6 +146,9 @@ def read_block_reports(
         LEFT JOIN users decider ON decider.user_id = r.decided_by
         LEFT JOIN workflow_jobs j ON j.job_type = 'resume_block_report' AND j.subject_id = r.report_id
             AND j.thread_id = r.thread_id
+        LEFT JOIN workflow_jobs rj ON rj.job_type = 'rerun_block_report' AND rj.subject_id = r.report_id
+            AND rj.thread_id = r.thread_id
+        LEFT JOIN tutor_turns rerun_turn ON rerun_turn.turn_id = r.regenerated_turn_id
         LEFT JOIN LATERAL (
             SELECT r.released_at, jsonb_build_object(
                 'turnId', regenerated.turn_id, 'answer', regenerated.answer, 'citations', regenerated.citations,
@@ -151,15 +173,49 @@ def read_block_reports(
             AND (%s::boolean IS NULL OR (r.decided_at IS NOT NULL) = %s)
         ORDER BY r.created_at DESC, r.report_id DESC
         """,
-        (instructor, instructor, user_id, user_id, report_id, report_id, decided, decided),
+        (instructor, instructor, list(ENDED_STATUSES), instructor, user_id, user_id,
+         report_id, report_id, decided, decided),
     ).fetchall()
-    reports = [BlockReport.model_validate(row) for row in rows]
+    reports = []
+    for row in rows:
+        report = BlockReport.model_validate(row)
+        report.rerun = _rerun_state(report, row)
+        reports.append(report)
     if not instructor:
         for report in reports:
             # 시험 문항에 관한 AI 근거는 정답의 실마리가 될 수 있어 수강생에게 보이지 않는다
             if report.context.mode == "exam":
                 report.aiClassification = None
     return reports
+
+
+def _rerun_state(report: BlockReport, row: dict) -> RerunState | None:
+    """오탐 확정이 아니면 None. 재생성 턴이 있으면 그 결과로, 없으면 시험과 작업 상태로 판단한다."""
+    if report.status != "false_positive":
+        return None
+    turn = row["rerun_turn_status"]
+    if turn == "answered":  # 공개 조건을 통과하지 못한 답변은 상태를 말하지 않는다
+        return "released" if report.regenerated is not None else None
+    if turn in ("not_found", "blocked"):
+        return turn
+    try:
+        allowed, _ = regeneration_scope(report.rule.id, report.context.mode)
+    except ValueError:  # 코드가 모르는 규칙은 재생성하지 않는다
+        allowed = False
+    if not allowed:
+        return "not_allowed"
+    if row["original_exam_open"]:
+        return "waiting_exam"
+    status = row["rerun_job_status"]
+    if status == "needs_check":
+        return "failed"
+    # 진행 중인 시험이 있으면 워커가 미루고, 그 시험이 끝날 때 다시 등록한다
+    if row["exam_in_progress"]:
+        return "waiting_exam"
+    if status in ("queued", "running", "retryable_failed"):
+        return "running"
+    # 작업이 결과 없이 끝났거나(계정·수강 확인 실패) 등록되지 않았다. 다시 실행되지 않는다
+    return "failed"
 
 
 def _safe_reason(reason: str, actor: User) -> str:
