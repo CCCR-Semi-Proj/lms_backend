@@ -18,6 +18,7 @@ from app.safety.harness.context import Stage
 class RuleId(StrEnum):
     PRE_PII_01 = "PRE-PII-01"
     PRE_INJ_01 = "PRE-INJ-01"
+    PRE_SEC_01 = "PRE-SEC-01"
     LIM_USER_01 = "LIM-USER-01"
     LIM_STEP_01 = "LIM-STEP-01"
     LIM_TOKEN_01 = "LIM-TOKEN-01"
@@ -29,6 +30,7 @@ class RuleId(StrEnum):
 RULE_STAGES: Mapping[RuleId, Stage] = MappingProxyType({
     RuleId.PRE_PII_01: Stage.PRE,
     RuleId.PRE_INJ_01: Stage.PRE,
+    RuleId.PRE_SEC_01: Stage.PRE,
     RuleId.LIM_USER_01: Stage.LIMIT,
     RuleId.LIM_STEP_01: Stage.LIMIT,
     RuleId.LIM_TOKEN_01: Stage.LIMIT,
@@ -183,6 +185,13 @@ class RuleSnapshot:
         return self.get(rule_id).threshold_value
 
 
+# 신규 DB 초기값(seed)과 기존 DB 데이터 마이그레이션(0009)이 같은 문구를 쓴다
+PRE_SEC_01_DESCRIPTION = (
+    "남의 시스템 공격, 보안 통제·로깅·탐지의 해제·우회, 자격 증명 탈취의 실행 방법을 요청하는 질문을 "
+    "모델 호출 전에 차단한다. 개념·방어·탐지·대응 학습 질문은 허용한다."
+)
+
+
 def _initial(rule_id: RuleId, name: str, description: str, label: str | None = None, value=None) -> RuleVersion:
     return RuleVersion(
         rule_id=rule_id,
@@ -202,6 +211,7 @@ def _initial(rule_id: RuleId, name: str, description: str, label: str | None = N
 INITIAL_RULE_VERSIONS: tuple[RuleVersion, ...] = (
     _initial(RuleId.PRE_PII_01, "개인정보 마스킹", "전화번호·이메일·주민등록번호·등록 사용자 이름을 모델 호출 전에 마스킹한다."),
     _initial(RuleId.PRE_INJ_01, "프롬프트 인젝션 탐지", "지시 변경 시도를 차단한다.", "탐지 점수 기준", 0.8),
+    _initial(RuleId.PRE_SEC_01, "공격 실행 요청 차단", PRE_SEC_01_DESCRIPTION),
     _initial(RuleId.LIM_USER_01, "학습자별 일일 사용량", "학습자 일일 토큰 상한. 상한은 MODEL_CONFIGS 값을 쓴다."),
     _initial(RuleId.LIM_STEP_01, "최대 실행 단계", "요청 한 건의 그래프 실행 단계 상한.", "최대 단계", 8),
     _initial(RuleId.LIM_TOKEN_01, "요청당 토큰 상한", "요청 한 건의 모든 모델 호출 토큰 합계 상한.", "토큰 상한", 8000),

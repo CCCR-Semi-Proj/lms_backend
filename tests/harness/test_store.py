@@ -76,12 +76,12 @@ def count(db, table, where="TRUE", params=()):
     return db.execute(sql.SQL("SELECT count(*) FROM {} WHERE ").format(sql.Identifier(table)) + sql.SQL(where), params).fetchone()[0]
 
 
-def insert_version(db, rule_id, version, *, stage, enabled=True, value=None, label=None):
+def insert_version(db, rule_id, version, *, stage, enabled=True, value=None, label=None, updated_at=NOW):
     db.execute("INSERT INTO harness_rules (rule_id) VALUES (%s) ON CONFLICT DO NOTHING", (rule_id,))
     db.execute(
         "INSERT INTO harness_rule_versions (rule_id, version, stage, name, description, enabled, threshold_value, threshold_label, updated_at)"
         " VALUES (%s, %s, %s, '운영 규칙', '', %s, %s, %s, %s)",
-        (rule_id, version, stage, enabled, value, label, NOW),
+        (rule_id, version, stage, enabled, value, label, updated_at),
     )
 
 
@@ -92,7 +92,7 @@ def test_seed_registers_all_rules_with_one_audit(db):
     inserted = seed_initial_rules(db, now=NOW, request_id="req_seed000000000001")
     db.commit()
     assert inserted == [r.rule_id.value for r in INITIAL_RULE_VERSIONS]
-    assert count(db, "harness_rule_versions", "version = 1") == 8
+    assert count(db, "harness_rule_versions", "version = 1") == 9  # PRE-SEC-01 추가(2026-12-22 확정)
     audit = db.execute("SELECT actor_name, actor_role, action, after_data, request_id FROM audit_logs").fetchall()
     assert len(audit) == 1
     name, role, action, after, request_id = audit[0]
@@ -105,7 +105,7 @@ def test_seed_twice_changes_nothing(db):
     db.commit()
     assert seed_initial_rules(db, now=NOW + timedelta(days=1), request_id="req_b") == []
     db.commit()
-    assert count(db, "harness_rule_versions") == 8 and count(db, "audit_logs") == 1
+    assert count(db, "harness_rule_versions") == 9 and count(db, "audit_logs") == 1
 
 
 def test_seed_keeps_existing_operational_rules(db):
@@ -114,7 +114,7 @@ def test_seed_keeps_existing_operational_rules(db):
     db.commit()
     inserted = seed_initial_rules(db, now=NOW, request_id="req_c")
     db.commit()
-    assert "PRE-INJ-01" not in inserted and len(inserted) == 7
+    assert "PRE-INJ-01" not in inserted and len(inserted) == 8
     rule = load_rule_snapshot(db).get("PRE-INJ-01")
     assert (rule.version, rule.threshold_value, rule.name) == (2, 0.9, "운영 규칙")
     assert json.dumps(db.execute("SELECT after_data FROM audit_logs").fetchone()[0]).count("PRE-INJ-01") == 0
@@ -138,8 +138,8 @@ def test_concurrent_seed_has_no_duplicates(schema, db):
     for t in threads:
         t.join()
     assert errors == []
-    assert sorted(len(r) for r in results) == [0, 0, 0, 8]
-    assert count(db, "harness_rule_versions") == 8 and count(db, "audit_logs") == 1
+    assert sorted(len(r) for r in results) == [0, 0, 0, 9]
+    assert count(db, "harness_rule_versions") == 9 and count(db, "audit_logs") == 1
 
 
 def test_seed_rollback_leaves_no_rules_or_audit(schema, db):

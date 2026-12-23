@@ -115,9 +115,19 @@ def load_daily_usage(db: Connection, user_id: str, *, day_start: datetime, day_e
     """[day_start, day_end) 동안의 학습자 토큰 사용량과 최신 학습자별 일일 상한.
 
     - 사용 기록이 없으면 used_tokens_today=0
-    - 입력·출력 토큰 중 NULL이 한 건이라도 있으면 used_tokens_today=None(확인 불가)
+    - 토큰이 NULL인 기록(공급자가 사용량을 주지 않은 호출)은 0으로 세지 않는다. 그 기록이 남은 시각(created_at)에
+      유효했던 LIM-TOKEN-01 버전(updated_at <= created_at 중 가장 높은 버전)의 요청당 상한으로 보수적으로 추정해
+      더하고 estimated_tokens에 따로 밝힌다. 나중에 관리자가 규칙을 바꿔도 과거 기록의 추정량은 바뀌지 않는다.
+      일부 토큰만 알면 아는 값과 추정 상한 중 큰 쪽을 쓴다.
+    - 추정값은 DB에 쓰지 않는다(llm_usage의 토큰·비용은 NULL 그대로). 실제 토큰 상한을 보장하는 값이 아니다.
+    - 그 시각에 유효한 버전이 없거나, 꺼져 있었거나, 기준값이 없으면 추정 근거가 없으므로
+      used_tokens_today=None(확인 불가)
     - MODEL_CONFIGS가 비어 있으면 daily_limit=None
     호출 시점의 기록을 읽을 뿐 원자적 예약이 아니다. 동시 요청은 각각 같은 값을 볼 수 있다.
+
+    한계: 요청은 시작할 때 읽은 규칙 버전으로 예약하므로, 요청 도중 규칙이 바뀌면 기록 시각의 버전과 다를 수 있다
+    (도중에 상한을 낮췄다면 추정이 실제 예약 상한보다 작다). 입력 토큰은 추정으로 예약하므로 실제 사용량이
+    상한을 넘을 수 있고, 요청 예산에 들어가지 않는 호출(검사기 등)과 기록되지 않는 실패 호출은 이 추정의 근거 밖이다.
     """
     _require_text("user_id", user_id)
     start = _require_aware("day_start", day_start)
@@ -130,17 +140,32 @@ def load_daily_usage(db: Connection, user_id: str, *, day_start: datetime, day_e
         ).fetchone()
         usage = cur.execute(
             """
-            SELECT count(*) AS calls,
-                   count(*) FILTER (WHERE input_tokens IS NULL OR output_tokens IS NULL) AS unknown,
-                   COALESCE(sum(input_tokens), 0) + COALESCE(sum(output_tokens), 0) AS total
-            FROM llm_usage
-            WHERE user_id = %s AND created_at >= %s AND created_at < %s
+            SELECT count(*) FILTER (WHERE unknown) AS unknown,
+                   count(*) FILTER (WHERE unknown AND bound IS NULL) AS unbounded,
+                   COALESCE(sum(input_tokens + output_tokens) FILTER (WHERE NOT unknown), 0) AS known,
+                   COALESCE(sum(GREATEST(COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0), bound))
+                       FILTER (WHERE unknown AND bound IS NOT NULL), 0) AS estimated
+            FROM (
+                SELECT u.input_tokens, u.output_tokens,
+                    (u.input_tokens IS NULL OR u.output_tokens IS NULL) AS unknown,
+                    CASE WHEN v.enabled THEN floor(v.threshold_value)::bigint END AS bound
+                FROM llm_usage u
+                LEFT JOIN LATERAL (
+                    SELECT enabled, threshold_value FROM harness_rule_versions
+                    WHERE rule_id = %s AND updated_at <= u.created_at
+                    ORDER BY version DESC LIMIT 1
+                ) v ON u.input_tokens IS NULL OR u.output_tokens IS NULL
+                WHERE u.user_id = %s AND u.created_at >= %s AND u.created_at < %s
+            ) rows
             """,
-            (user_id, start, end),
+            (RuleId.LIM_TOKEN_01.value, user_id, start, end),
         ).fetchone()
-    used = None if usage["unknown"] else int(usage["total"])
     limit = None if config is None else int(config["per_learner_daily_token_limit"])
-    return DailyUsage(used, limit)
+    unknown = int(usage["unknown"])
+    if usage["unbounded"]:
+        return DailyUsage(None, limit, unknown_calls=unknown)
+    estimated = int(usage["estimated"])
+    return DailyUsage(int(usage["known"]) + estimated, limit, estimated_tokens=estimated, unknown_calls=unknown)
 
 
 # ---------- 이벤트 ----------
