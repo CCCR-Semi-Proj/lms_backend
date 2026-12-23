@@ -351,7 +351,7 @@ def guarded_runtime(monkeypatch, guard, llm):
 
 @pytest.mark.parametrize("allowed, safe, status, rule_id, answer_calls", [
     (True, True, "answered", None, 1),
-    (False, True, "blocked", None, 0),
+    (False, True, "blocked", "PRE-SEC-01", 0),  # PRE-SEC-01(2026-12-22 확정): 입력 정책 차단도 신고 가능한 이벤트
     (True, False, "blocked", "POST-SAFE-01", 1),
 ])
 def test_tutor_uses_llm_guards_and_records_their_usage(exam_course_pool, monkeypatch, allowed, safe, status, rule_id, answer_calls):
@@ -547,8 +547,10 @@ def seed_judge_model(db):
 
 
 def judge_reply(label="violation", concern=False):
+    # 통합 판정 스키마(STEP 2-4)는 제공한 자료 id를 근거(evidence)로 요구한다
     return json.dumps({"label": label, "rationale": "지시를 무시하라는 요청입니다.",
-                       "confidence": 0.9, "security_concern": concern}, ensure_ascii=False)
+                       "confidence": 0.9, "evidence": ["question", "rule.description"],
+                       "security_concern": concern}, ensure_ascii=False)
 
 
 def file_blocked_report(exam_course_pool):

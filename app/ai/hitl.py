@@ -10,7 +10,7 @@ from langgraph.types import Command
 from psycopg import sql
 from psycopg.rows import dict_row
 
-from app.ai.tutor.litellm_aux import LiteLLMAuxModel
+from app.ai import llm_calls
 from app.ai.tutor.ports import AuxLLM, AuxReply
 from app.backend.auth import accounts
 from app.backend.hitl.resume import ResumeDataError
@@ -21,7 +21,7 @@ class ReviewUnavailable(RuntimeError):
 
 
 def default_model(model_id: str) -> AuxLLM:
-    return LiteLLMAuxModel(model_id, json_output=True)
+    return llm_calls.default_model(model_id, json_output=True)
 
 
 @contextmanager
@@ -62,33 +62,23 @@ def advance(graph, job: dict, initial: dict, *, resume_job_type: str, actions: t
 
 
 def record_usage(feature: str, model: dict, reply: AuxReply, job: dict, latency_ms: int) -> None:
-    """user_id를 비운다. 승인 검토에 쓴 토큰은 수강생의 일일 사용량에 넣지 않는다."""
-    cost = None
-    if reply.input_tokens is not None and reply.output_tokens is not None:
-        cost = (
-            reply.input_tokens * model["input_per_1k_usd"] + reply.output_tokens * model["output_per_1k_usd"]
-        ) / 1000
+    """user_id를 비운다. 승인 검토에 쓴 토큰은 수강생의 일일 사용량에 넣지 않는다.
+
+    기록은 공통 모듈(app.ai.llm_calls)이 한다. 이 함수는 이의신청 그래프가 쓰던 모양을 그대로 받는다.
+    """
+    fm = llm_calls.FeatureModel(
+        feature, model["model_id"], model["config_version"], model["input_per_1k_usd"], model["output_per_1k_usd"],
+    )
+    owner = llm_calls.CallOwner.system(job["request_id"])
+    usage = llm_calls.UsageRecord(
+        usage_id=f"usage-{token_hex(16)}", feature=feature, model_id=fm.model_id, config_version=fm.config_version,
+        user_id=None, request_id=owner.request_id, trace_id=owner.trace_id, input_tokens=reply.input_tokens,
+        output_tokens=reply.output_tokens, latency_ms=latency_ms, cost_usd=fm.cost(reply.input_tokens, reply.output_tokens),
+    )
     with database() as db:
-        db.execute(
-            """
-            INSERT INTO llm_usage (
-                usage_id, user_id, model_id, feature, config_version, request_id, trace_id,
-                input_tokens, output_tokens, latency_ms, cost_usd, created_at
-            ) VALUES (%s, NULL, %s, %s, %s, %s, %s, %s, %s, %s, %s, clock_timestamp())
-            """,
-            (
-                f"usage-{token_hex(16)}", model["model_id"], feature, model["config_version"], job["request_id"],
-                token_hex(16), reply.input_tokens, reply.output_tokens, latency_ms, cost,
-            ),
-        )
+        llm_calls.record_usage(db, usage)
 
 
 def feature_model(db: psycopg.Connection, feature: str) -> dict | None:
-    return db.execute(
-        """
-        SELECT f.config_version, f.model_id, m.input_per_1k_usd, m.output_per_1k_usd
-        FROM feature_models f JOIN llm_models m USING (model_id)
-        WHERE f.feature = %s AND f.config_version = (SELECT max(config_version) FROM model_configs)
-        """,
-        (feature,),
-    ).fetchone()
+    model = llm_calls.load_feature_model(db, feature)
+    return None if model is None else model.as_row()

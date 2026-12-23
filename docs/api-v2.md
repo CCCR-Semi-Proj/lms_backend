@@ -344,7 +344,7 @@ ID는 문자열이며 프론트는 형식을 해석하지 않는다.
 | `usage` | `LLM_USAGE`를 `request_id`로 합산 |
 - 시험 여부는 요청 `mode`가 아니라 서버의 EXAM_SESSIONS 상태로 판단한다. 진행 중인 시험이 있으면 exam 정책을 적용한다.
 - 검색 범위: study = 완료 단원 + 서버가 확인한 `unitId`, exam = 완료 단원만. 외부 MCP 검색에도 같은 범위와 시험 정책을 적용한다.
-- 관문 순서: 인증·권한·시험 상태 확인 → PRE-PII-01(마스킹) → PRE-INJ-01 → 시험·보안 관련 입력 검사 → LIM-USER-01 → LangGraph 실행(RAG·MCP·LLM 호출, LIM-STEP-01·LIM-TOKEN-01) → POST-EXAM-01(exam) → POST-SEC-02 → POST-SAFE-01 → 응답. 출력 검사 전 답변은 사용자에게 노출하지 않는다.
+- 관문 순서: 인증·권한·시험 상태 확인 → PRE-PII-01(마스킹) → PRE-INJ-01 → LIM-USER-01 → PRE-SEC-01(공격 실행 요청, LLM 입력 정책 검사) → LangGraph 실행(RAG·MCP·LLM 호출, LIM-STEP-01·LIM-TOKEN-01) → POST-EXAM-01(exam) → POST-SEC-02 → POST-SAFE-01 → 응답. 출력 검사 전 답변은 사용자에게 노출하지 않는다.
 
 #### AWS 공식 문서 설정
 
@@ -898,6 +898,7 @@ v1은 계정을 DB 초기화로 넣고, 계정 생성 API는 두지 않는다.
 - 수정은 기존 행을 바꾸지 않고 **새 버전 행을 추가**한다. 모든 API 파드는 다음 요청부터 새 버전을 쓴다(DB 운영값 우선).
 - 필수 권한 검사, 개인정보 보호(PRE-PII-01), 시험 중 정답 비노출(POST-EXAM-01)은 비활성화할 수 없다.
 - 관리자 API에서도 프롬프트 인젝션(PRE-INJ-01), 보안 안내(POST-SEC-02), 출력 안전(POST-SAFE-01) 검사를 유지한다. 인젝션 탐지 기준은 현재 값 이하로 변경할 수 있다.
+- 공격 실행 요청 차단(PRE-SEC-01)은 관리자가 끌 수 있다. 끄면 입력 정책 검사기를 부르지 않고, 출력의 POST-SEC-02와 필수 규칙은 그대로 적용한다. 차단은 신고할 수 있지만 오탐으로 확정돼도 1회용 예외 재실행은 하지 않는다(POST-SEC-02만 가능). 검사기 판단 불가·모델 미설정·공급자 오류는 차단 이벤트가 아니다.
 - 집계(계산, 버전 구분 없이 `rule_id` 기준): `blockCount` = HARNESS_EVENTS `outcome = blocked` 수, `falsePositiveCount` = AI가 오탐으로 분류한 신고 수, `confirmedFalsePositives` = `status = false_positive` 신고 수.
 - 버전이 등록된 규칙만 현재 설정 목록에 나타난다. 규칙은 등록됐지만 버전이 없으면 이력은 빈 배열이고, 등록되지 않은 규칙의 이력 조회는 `404 NOT_FOUND`를 반환한다.
 - 오탐 검토 목록은 확정 건수 내림차순이며, 규칙마다 결정 시각이 있는 최근 신고 최대 5건을 반환한다. 질문은 마스킹된 `TUTOR_TURNS.safe_message`를 사용하며 연결된 질문이 없으면 빈 문자열이다.
