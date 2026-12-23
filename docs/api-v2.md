@@ -1085,4 +1085,6 @@ GET `/admin/vision/board` — 프론트는 `refreshSec`(5초)마다 부른다.
 
 `GET /api/v1/admin/units/{unit_id}/questions`는 활성·비활성 문제의 ID, 유형, 문제, 난이도, 활성 상태, 배점을 반환한다. 단원 목록의 `questionCount`는 활성 문제 수다. `DELETE /api/v1/admin/units/{unit_id}/questions/{question_id}`는 문제를 비활성화하며 성공 시 204를 반환한다. 이미 비활성인 문제에도 204를 반환한다. 문제와 기존 풀이·시험 기록은 보존되며, 이후 생성되는 단원 문제와 모의시험의 출제 대상에서 제외된다. 이미 생성된 회차와 시험은 그대로 제출할 수 있다.
 
+`GET /api/v1/admin/units/{unit_id}/questions/{question_id}`는 관리자에게만 문제 상세와 객관식 보기·정답 번호·해설 또는 서술형 채점 기준을 반환한다. 다른 단원의 문제는 조회할 수 없으며, 비공개 채점 자료는 반환하지 않는다.
+
 `DELETE /api/v1/admin/units/{unit_id}`는 단원을 비활성화하고 성공 시 204를 반환한다. 단원 목록은 `isActive`로 상태를 표시하며, 비활성 단원은 학습 목록과 새 단원 문제·모의시험 출제에서 제외된다. 이미 생성된 회차와 시험, 학습 완료 기록, 문서, 섹션, 문제는 그대로 보존한다. 단원에 속한 문제의 활성 상태는 변경하지 않는다.

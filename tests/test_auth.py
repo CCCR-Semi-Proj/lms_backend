@@ -4126,6 +4126,28 @@ def test_admin_deactivates_unit_preserving_quiz_and_exam(exam_course_pool):
     assert db.execute("SELECT count(*) FROM section_completions WHERE user_id = 'learner'").fetchone() == (2,)
 
 
+def test_admin_question_detail_scopes_answers_and_explanation(completed_quiz_unit):
+    client, db, _, learner = completed_quiz_unit
+    db.execute("""
+        INSERT INTO users (user_id, email, name, role, password_hash)
+        SELECT 'admin', 'admin@lms.test', 'Administrator', 'admin', password_hash
+        FROM users WHERE user_id = 'learner'
+    """)
+    admin = bearer(issue_access_token("admin"))
+    base = "/api/v1/admin/units/unit-1/questions"
+    assert client.get(f"{base}/mcq-1").status_code == 401
+    assert client.get(f"{base}/mcq-1", headers=learner).status_code == 403
+    assert client.get(f"{base}/other-unit-question", headers=admin).status_code == 404
+    assert client.get(f"{base}/missing", headers=admin).status_code == 404
+    detail = client.get(f"{base}/mcq-1", headers=admin).json()
+    assert (detail["choices"], detail["correctChoice"], detail["explanation"]) == (["A", "B"], 0, "Private explanation")
+    assert "privateGradingMaterial" not in detail and "private_grading_material" not in detail
+    essay = client.get(f"{base}/essay", headers=admin).json()
+    assert essay["choices"] is None and essay["correctChoice"] is None
+    assert essay["rubric"][0]["criterion"] == "Explain redundancy"
+    assert client.get(f"{base}/mcq-21", headers=admin).json()["isActive"] is False
+
+
 def test_tutor_plan_gets_the_unit_title_and_a_guide_reply_is_saved(exam_course_pool, monkeypatch):
     client, db, headers = exam_course_pool
     planner = FakeAux('{"tasks": [{"type": "guide", "reason": "greeting"}]}')
