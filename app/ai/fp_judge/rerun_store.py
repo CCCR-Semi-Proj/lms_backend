@@ -13,8 +13,8 @@
 - release: 점유 표시를 버린다(잠금은 트랜잭션 종료 때 풀린다).
 
 한계: 외부 LLM 호출은 정확히 한 번을 보장하지 않는다. 모델이 응답한 뒤 저장 전에 워커가 죽으면 다음 시도에서
-모델을 다시 부른다(결과 저장은 한 번). 재생성 턴의 인용(citations)은 라우터의 공개 인용 검사와 같은 경로가 없어
-비워 둔다.
+모델을 다시 부른다(결과 저장은 한 번). 재생성 턴의 인용은 실행하는 쪽이 공개 인용 검사를 마치고
+citations에 넣은 값만 저장한다. 넣지 않으면 빈 배열이다.
 """
 
 from dataclasses import dataclass, field
@@ -28,7 +28,13 @@ from app.ai.fp_judge.policy import exam_state
 from app.ai.fp_judge.rerun import APPROVED_STATUS, RerunTicket, VerifiedLearner
 from app.ai.tutor.models import TutorResult
 from app.backend.learning.router import read_unit_summaries
-from app.safety.harness.context import ActiveExam, ExamNotActiveError, Feature, Mode, build_context
+from app.safety.harness.context import (
+    ActiveExam,
+    ExamNotActiveError,
+    Feature,
+    Mode,
+    build_context,
+)
 from app.safety.harness.store import save_event
 
 _TICKET_SQL = """
@@ -51,6 +57,7 @@ class PostgresRerunPorts:
     attempts: int = 0  # workflow_jobs.attempts(실제 실행·실패 횟수. 시험 보류는 들어가지 않는다)
     # 이 작업의 실행·사용량·재생성 턴이 함께 쓰는 trace_id. verify를 다시 불러도 바뀌지 않는다
     trace_id: str = field(default_factory=lambda: token_hex(16))
+    citations: list[dict] = field(default_factory=list)  # 공개 인용 검사를 통과한 인용. complete가 재생성 턴에 저장한다
     _origin: dict[str, dict] = field(default_factory=dict, repr=False)
     _leases: dict[str, str] = field(default_factory=dict, repr=False)
 
@@ -156,7 +163,7 @@ class PostgresRerunPorts:
                 (
                     turn_id, origin["thread_id"], origin["unit_id"], result.safe_message or ticket.message,
                     result.answer if result.status != "blocked" else None, result.status, self.request_id, self.trace_id,
-                    now, Jsonb([]),
+                    now, Jsonb(self.citations),
                 ),
             )
             if result.event is not None:

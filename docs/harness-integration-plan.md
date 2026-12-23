@@ -17,7 +17,7 @@
 
 2-1, 3-1, 3-2, 3-3의 연결 코드는 저장소 밖 복사본에 그대로 적용해 확인했다: 실제 `process_next_hitl_job`, 시험 제출·조회 API, `expire_overdue_exams`, `MeteredTutorModel`로 보류 반복 → 재등록 → 재생성까지 통과하고, 기존 `tests/test_auth.py`도 통과했다(모델은 가짜). 이 저장소의 담당자 파일은 바꾸지 않았다.
 
-**적용 순서**: 2-1 → 우리 쪽 `rerun_tutor` 추가 → 3-1 → 3-2·3-3. 3-2·3-3은 2-1과 관계없이 먼저 넣어도 된다(작업이 대기열에 남기만 한다).
+**적용 순서**: 2-1·2-2(#141)와 `rerun_tutor`는 끝났다. 남은 것은 3-1 → 3-2·3-3이다. 3-2·3-3을 먼저 넣어도 된다(작업이 대기열에 남기만 한다).
 
 ## 2. 도윤혁님 (튜터 라우터·runtime)
 
@@ -78,20 +78,8 @@ deps = replace(built.deps, hooks_factory=lambda context: HarnessHooks(
     exam_semantic_checker=runtime.exam_semantic_checker, exam_question=question,
 ))
 ```
-- **재실행 쪽 어댑터(함수가 생기면 우리가 `rerun_job.py`에 추가)**:
-
-```python
-def rerun_tutor(runtime: TutorRuntime) -> TutorAssembly:
-    def assemble(db, ctx, names, owner):                     # owner는 run_rerun_job이 만든 CallOwner.system(...)
-        built = assemble_tutor(db, ctx, runtime, names, owner=owner)
-        if built is None:
-            raise RerunUnavailable("tutor_not_ready")
-        return RerunTutor(
-            built.deps, built.runtime.input_policy, built.runtime.semantic_checker, owner, built.guard_failures,
-        )
-    return assemble
-```
-- **안전장치**: `RerunTutor.usage_owner`는 필수다. 넘겨준 시스템 주체와 다르면 모델을 부르지 않고 `usage_owner_mismatch`로 재시도한다. 다만 조립 함수가 owner를 돌려주기만 하고 실제 기록에 쓰지 않는 실수까지는 잡지 못하므로, 아래 검증을 함께 확인한다.
+- **재실행 쪽 어댑터(구현됨)**: `rerun_job.rerun_tutor(runtime)`이 `assemble_tutor(db, ctx, runtime, names, owner=owner, meter=meter)`를 부른다. 검사기 호출도 `GuardMeter`로 요청 토큰에 들어간다.
+- **안전장치**: `RerunTutor.usage_owner`는 필수다. 넘겨준 시스템 주체와 다르면 모델을 부르지 않고 `usage_owner_mismatch`로 재시도한다. `rerun_tutor`는 답변 모델이 실제로 쓰는 주체(`built.model.owner`)를 돌려준다. 보조 모델까지는 이 확인으로 잡지 못하므로 아래 검증을 함께 확인한다.
 - **연결 전후**: 전에는 재실행 작업이 등록만 되고 처리할 튜터 구성이 없다. 후에는 워커가 라우터와 같은 구성으로 재실행하고, 비용은 전체 사용량에만 들어간다.
 - **검증**: 기존 `tests/test_auth.py` 튜터 테스트 통과. 재실행 뒤 그 `trace_id`의 `llm_usage`가 본 모델·검사기·재작성·재정렬 모두 `user_id` NULL이어야 한다.
 
@@ -112,7 +100,7 @@ def public_citations(
         exempted_rule_ids=exempted_rule_ids,
     )
 ```
-- **우리 쪽 연결(함수가 생긴 뒤)**: `rerun_store.complete`가 `public_citations(..., exempted_rule_ids=("POST-SEC-02",))`의 결과를 `tutor_turns.citations`에 저장한다. 별도 인용 처리 로직은 만들지 않는다. 그 전까지 재생성 턴의 인용은 빈 배열이다.
+- **우리 쪽 연결(구현됨)**: `rerun_job`이 `public_citations(..., exempted_rule_ids=(승인된 규칙,))`의 결과를 `rerun_store`가 `tutor_turns.citations`에 저장한다. 검사기 호출은 `hooks.citation_check()` 구간에서 요청 토큰에 넣고, 검사기 장애나 사용량 미확인이면 답변을 저장하지 않고 재시도한다.
 - **검증**: 기존 인용 테스트 통과, 예외 인자 없이 부르면 지금과 같은 결과.
 
 ### 2-3. 검사기 계량, `usage_unknown` 503
@@ -133,7 +121,7 @@ import, 연결 코드, 테스트 계획은 `docs/llm-calls.md` 3절에 있다. �
 - **import**:
 
 ```python
-from app.ai.fp_judge.rerun_job import RERUN_JOB_TYPE, run_rerun_job, rerun_tutor   # rerun_tutor는 2-1 이후
+from app.ai.fp_judge.rerun_job import RERUN_JOB_TYPE, run_rerun_job, rerun_tutor
 from app.ai.tutor.runtime import get_tutor_runtime
 ```
 - **최소 연결 코드**:
@@ -218,8 +206,6 @@ return closed
 
 ## 5. 우리 쪽 남은 일
 
-- 2-1 이후: `rerun_tutor` 어댑터를 `rerun_job.py`에 추가
-- 2-2 이후: 재생성 턴 인용 저장
 - 실제 LLM 평가: 오탐 판정 20건, 판정 출력 상한 800 유지 여부, 튜터 토큰 측정(LIM-TOKEN-01 8000 유지)
 
 ## 6. 측정 계획 (실제 LLM 평가 때)
