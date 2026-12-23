@@ -9,6 +9,7 @@ import re
 from collections.abc import Callable
 from typing import Any
 
+from app.ai.litellm_gateway import model_route
 from app.ai.tutor.ports import AuxReply
 from app.tracing import record_tokens, span
 
@@ -57,7 +58,7 @@ class LiteLLMAuxModel:
             options["temperature"] = 0
         with span("llm.completion", **{"gen_ai.request.model": self.model}) as current:
             response = completion(
-                model=self.model,
+                **model_route(self.model),
                 messages=[{"role": "user", "content": prompt}],
                 max_completion_tokens=max_output_tokens,
                 drop_params=True,  # 모델이 받지 않는 인자는 뺀다
