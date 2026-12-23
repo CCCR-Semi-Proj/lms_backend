@@ -111,6 +111,11 @@ def _notices(state: dict) -> list[str]:
     return [reason for reason in state.get("guides", []) if reason != "greeting"]
 
 
+def _doubted_out_of_scope(state: dict) -> bool:
+    """plan이 범위 밖이라고만 판단한 요청. 판단이 틀릴 수 있어 검색해 보고, 근거가 없을 때 범위 밖 안내를 한다."""
+    return not state.get("tasks") and _notices(state) == ["out_of_scope"]
+
+
 def _results(state: dict, found: dict) -> list[TaskResult]:
     """검색·재정렬 결과를 작업별로 묶는다. 작업이 나뉘지 않았으면 근거 전부가 작업 하나의 것이다."""
     chunks = found.get("chunks", [])
@@ -268,8 +273,8 @@ class TutorNodes:
         return {"chunks": ranked, "groups": ids}
 
     def execute(self, state: TutorState) -> TutorState:
-        """plan이 정한 작업을 실행해 작업별 근거를 만든다. 안내만 하는 요청은 아무것도 찾지 않는다."""
-        if state.get("guides") and not state.get("tasks"):
+        """plan이 정한 작업을 실행해 작업별 근거를 만든다. 인사·진도 안내만 하는 요청은 아무것도 찾지 않는다."""
+        if state.get("guides") and not state.get("tasks") and not _doubted_out_of_scope(state):
             return {}
         with span("tutor.retrieve"):
             found = self._retrieve(state)
@@ -281,13 +286,16 @@ class TutorNodes:
         """작업 결과를 모아 답 하나를 만든다. 근거가 있을 때만 모델을 부른다. 안내 문구는 모델이 쓰지 않는다."""
         self._hooks.before_step()
         notices = _notices(state)
-        if state.get("guides") and not state.get("tasks"):
+        doubted = _doubted_out_of_scope(state)
+        results = state.get("results", [])
+        chunks = [*(chunk for result in results for chunk in result["chunks"]), *state.get("external", [])]
+        if state.get("guides") and not state.get("tasks") and not (doubted and chunks):
             answer = "\n".join(GUIDE_MESSAGES[reason] for reason in notices or state["guides"])
             return {"status": "answered", "answer": answer, "citations": []}
-        # 교재 질문과 섞인 안내는 답 뒤에 붙인다
+        # 교재 질문과 섞인 안내는 답 뒤에 붙인다. 범위 밖으로 봤지만 근거를 찾은 질문에는 붙이지 않는다
+        if doubted:
+            notices = []
         suffix = [MIXED_GUIDE_MESSAGES.get(reason, GUIDE_MESSAGES[reason]) for reason in notices]
-        results = state["results"]
-        chunks = [*(chunk for result in results for chunk in result["chunks"]), *state.get("external", [])]
         if not chunks:
             return {"status": "not_found", "answer": "\n\n".join([NOT_FOUND_MESSAGE, *suffix]), "citations": []}
         cfg = self._deps.config

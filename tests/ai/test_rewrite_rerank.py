@@ -302,6 +302,23 @@ def test_a_greeting_next_to_a_concept_adds_nothing():
     assert result.answer == llm.answer and "[요청 1]" not in llm.calls[0]["prompt"].split("[근거]\n")[-1]
 
 
+@pytest.mark.parametrize("greeting", [(), ("greeting",)])
+def test_a_question_judged_out_of_scope_is_still_searched_and_answered_when_there_is_evidence(greeting):
+    deps, retriever, llm, box = make(rewriter=FakeAux(guides("out_of_scope", *greeting)))
+    result = ask(deps)
+    assert result.status == "answered" and result.citations and result.answer == llm.answer
+    assert len(retriever.calls) == 1 and len(llm.calls) == 1
+    assert "[요청 1]" not in llm.calls[0]["prompt"].split("[근거]\n")[-1]
+
+
+def test_a_question_judged_out_of_scope_without_evidence_gets_the_out_of_scope_guide():
+    deps, retriever, llm, box = make(rewriter=FakeAux(guides("out_of_scope")), retriever=FakeRetriever([]))
+    result = ask(deps)
+    assert result.status == "answered" and result.citations == ()
+    assert result.answer == GUIDE_MESSAGES["out_of_scope"]
+    assert len(retriever.calls) == 1 and llm.calls == [] and box[0].calls[-1] == "check_output"
+
+
 def test_guides_alone_answer_each_request_except_a_greeting():
     deps, retriever, llm, _ = make(rewriter=FakeAux(guides("greeting", "progress", "out_of_scope")))
     result = ask(deps)

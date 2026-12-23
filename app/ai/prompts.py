@@ -77,6 +77,7 @@ PLAN_PROMPT = make_prompt(
 - 감사, 인사, 맞장구("고마워", "알겠어")는 [최근 대화]가 있어도 guide의 greeting이다.
 - 시험이나 문제에 관한 질문은 concept_search다.
 - 날씨, 음식, 잡담처럼 학습과 무관한 말은 인사가 섞이지 않았다면 out_of_scope다.
+- [과목]의 서비스, 기능, 설정, 요금을 묻는 것으로 읽을 수 있으면 이름을 말하지 않거나 말투가 일상적이어도 concept_search다.
 - 애매하면 concept_search다.
 
 [말]에 실제로 있는 요청만 적는다. 인사말이 없으면 greeting을 넣지 않는다.
