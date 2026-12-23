@@ -10,7 +10,7 @@ from collections.abc import Sequence
 
 from app.ai.tokens import count_tokens, truncate_tokens
 from app.ai.tutor.aws_documentation import AWS_DOCUMENTATION_POLICY
-from app.ai.tutor.models import GUIDE_MESSAGES, NOT_FOUND_MESSAGE, TutorDeps, TutorModelError
+from app.ai.tutor.models import GUIDE_MESSAGES, NOT_FOUND_MESSAGE, PlanContext, TutorDeps, TutorModelError
 from app.ai.tutor.ports import AuxLLM, AuxReply, Chunk
 from app.ai.tutor.prompting import (
     build_plan_prompt, build_rerank_prompt, build_tutor_prompt, parse_plan, parse_ranking,
@@ -134,7 +134,8 @@ class TutorNodes:
             return {}
         self._hooks.before_step()
         question = state["safe_message"]
-        prompt = build_plan_prompt(question, self._deps.unit_title)
+        context = PlanContext(question, self._deps.course_title, self._deps.unit_title, self._deps.history)
+        prompt = build_plan_prompt(context, self._deps.config.plan_history_token_budget)
         reply = self._aux_call(planner, prompt, self._deps.config.rewrite_max_output_tokens)
         queries, reason = parse_plan(reply.text, question)
         if reason:
@@ -234,7 +235,11 @@ class TutorNodes:
         cfg = self._deps.config
         groups = state.get("groups")
         if not groups:
-            return {"chunks": self._rank(state["safe_message"], chunks, cfg.top_k, cfg.context_token_budget)}
+            question = state["safe_message"]
+            # 앞 대화를 가리키는 질문("그건 언제 써?")은 그대로는 관련성을 판단할 수 없어 고쳐 쓴 문장을 함께 준다
+            if self._deps.history and state.get("tasks"):
+                question = f"{question}\n{state['tasks'][0]}"
+            return {"chunks": self._rank(question, chunks, cfg.top_k, cfg.context_token_budget)}
         # 작업마다 따로 정렬한다. 한 번에 정렬하면 한 작업의 근거가 모두 밀려날 수 있다
         by_id = {c["chunk_id"]: c for c in chunks}
         top_k, budget = self._share(len(groups))
@@ -266,6 +271,9 @@ class TutorNodes:
             (query, [by_id[i] for i in group if i in by_id])
             for query, group in zip(state.get("tasks", []), state.get("groups", []), strict=False)
         ]
+        tasks = state.get("tasks", [])
+        if not requests and self._deps.history and len(tasks) == 1:
+            requests = [(tasks[0], state.get("chunks", []))]  # 답변 모델은 지난 대화를 보지 않으므로 고쳐 쓴 문장을 알린다
         prompt = build_tutor_prompt(question, chunks, situation=situation, requests=requests)
         permit = self._hooks.before_model(estimate_input_tokens(prompt, cfg.token_margin), cfg.max_output_tokens)
         try:

@@ -92,6 +92,9 @@ def load_tutor_config() -> TutorConfig:
         rewrite=_flag("LMS_QUERY_REWRITE", True),
         rerank=_flag("LMS_RERANK", True),
         rerank_candidates=_number("LMS_RERANK_CANDIDATES", defaults.rerank_candidates, int, minimum=1),
+        plan_history_token_budget=_number(
+            "LMS_PLAN_HISTORY_TOKEN_BUDGET", defaults.plan_history_token_budget, int, minimum=0,
+        ),
         rerank_effort=_effort("LMS_RERANK_EFFORT", "low"),
         **{
             field: _number(name, getattr(defaults, field), int, minimum=1)

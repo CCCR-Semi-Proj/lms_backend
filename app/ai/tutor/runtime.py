@@ -14,8 +14,9 @@ from app.ai.tutor.aws_documentation import AwsDocumentation, load_aws_documentat
 from app.ai.tutor.guards import llm_exam_checker, llm_input_policy, llm_semantic_checker
 from app.ai.tutor.litellm_aux import LiteLLMAuxModel
 from app.ai.tutor.litellm_llm import LiteLLMTutorModel
-from app.ai.tutor.models import TutorConfig, TutorDeps, TutorModelError
+from app.ai.tutor.models import PlanTurn, TutorConfig, TutorDeps, TutorModelError
 from app.ai.tutor.ports import LLM, AuxLLM, AuxReply, Chunk, LLMReply, make_chunk_id
+from app.ai.tutor.prompting import MAX_HISTORY_TURNS
 from app.backend.errors import ApiError
 from app.safety.harness.context import HarnessContext
 from app.safety.harness.hooks import InputPolicy
@@ -403,6 +404,24 @@ class AssembledTutor:
     guard_failures: list[str]
 
 
+def _recent_turns(db: Connection, ctx: HarnessContext, masked) -> tuple[PlanTurn, ...]:
+    """같은 대화의 최근 문답(오래된 것부터). 근거를 달아 답한 학습 모드 문답만 쓴다.
+
+    시험 중에는 앞 대화를 넣지 않는다. 대화의 소유자는 라우터가 확인한다.
+    """
+    if ctx.is_exam or not ctx.thread_id:
+        return ()
+    rows = db.execute(
+        """
+        SELECT safe_message, answer FROM tutor_turns
+        WHERE thread_id = %s AND mode = 'study' AND status = 'answered' AND jsonb_array_length(citations) > 0
+        ORDER BY created_at DESC, turn_id DESC LIMIT %s
+        """,
+        (ctx.thread_id, MAX_HISTORY_TURNS),
+    ).fetchall()
+    return tuple(PlanTurn(masked(row["safe_message"]), masked(row["answer"] or "")) for row in reversed(rows))
+
+
 def assemble_tutor(
     db: Connection, ctx: HarnessContext, runtime: TutorRuntime, names: tuple[str, ...], *,
     owner: CallOwner | None = None, meter: GuardMeter | None = None,
@@ -430,8 +449,15 @@ def assemble_tutor(
     unit = None
     if ctx.unit_id:
         unit = db.execute("SELECT title FROM units WHERE unit_id = %s", (ctx.unit_id,)).fetchone()
+    course = db.execute("SELECT title FROM courses WHERE course_id = %s", (ctx.course_id,)).fetchone()
+
+    def masked(text: str) -> str:
+        return mask_secrets(mask_pii(text, names).text)[0]
+
     deps = TutorDeps(
-        unit_title=mask_secrets(mask_pii(unit["title"], names).text)[0] if unit else None,
+        unit_title=masked(unit["title"]) if unit else None,
+        course_title=masked(course["title"]) if course else None,
+        history=_recent_turns(db, ctx, masked) if rewriter is not None and cfg.plan_history_token_budget else (),
         retriever=DocumentRetriever(
             db, guarded.embedder, names, limit=cfg.rerank_candidates if reranker else cfg.top_k,
             keyword=cfg.keyword_search, min_score=cfg.min_score,

@@ -4,6 +4,8 @@ import json
 from collections.abc import Sequence
 
 from app.ai.prompts import PLAN_PROMPT, RERANK_PROMPT, TUTOR_PROMPT, Prompt
+from app.ai.tokens import count_tokens, truncate_tokens
+from app.ai.tutor.models import PlanContext, PlanTurn
 from app.ai.tutor.ports import Chunk
 
 
@@ -44,10 +46,50 @@ MAX_QUERY_CHARS = 300
 GUIDE_REASONS = ("greeting", "progress", "out_of_scope")
 
 
-def build_plan_prompt(question: str, unit_title: str | None = None, prompt: Prompt = PLAN_PROMPT) -> str:
-    """지시문 + 현재 단원 + 말. question은 하네스가 개인정보를 가린 safe_message여야 한다."""
-    unit = f"[현재 단원] {unit_title}\n" if unit_title else ""
-    return f"{prompt.text}\n\n{unit}[말] {question.strip()}\n"
+MAX_HISTORY_TURNS = 3
+HISTORY_QUESTION_TOKENS = 80
+HISTORY_ANSWER_TOKENS = 150
+
+
+def _one_line(text: str) -> str:
+    """줄바꿈을 없애 지난 대화가 [말] 같은 구역 표시를 흉내 내지 못하게 한다."""
+    return " ".join(text.split())
+
+
+def fit_history(history: Sequence[PlanTurn], budget: int) -> list[tuple[str, str | None]]:
+    """(질문, 답변) 목록을 예산에 맞춘다. 마지막 답변, 최신 질문, 이전 질문 순으로 채운다. 답변은 마지막 것만 넣는다."""
+    recent = list(history)[-MAX_HISTORY_TURNS:]
+    if not recent or budget <= 0:
+        return []
+    answer = truncate_tokens(_one_line(recent[-1].answer), min(HISTORY_ANSWER_TOKENS, budget // 2))
+    left = budget - count_tokens(answer)
+    fitted: list[tuple[str, str | None]] = []
+    for turn in reversed(recent):
+        question = truncate_tokens(_one_line(turn.question), HISTORY_QUESTION_TOKENS)
+        cost = count_tokens(question)
+        if not question or cost > left:
+            break
+        left -= cost
+        fitted.append((question, None if fitted else answer or None))
+    return fitted[::-1]
+
+
+def build_plan_prompt(context: PlanContext, history_budget: int, prompt: Prompt = PLAN_PROMPT) -> str:
+    """지시문 + [과목] + [현재 단원] + [최근 대화] + [말]. 고정된 것을 앞에, 요청마다 바뀌는 것을 뒤에 둔다."""
+    lines = [prompt.text, ""]
+    if context.course_title:
+        lines.append(f"[과목] {_one_line(context.course_title)}")
+    if context.unit_title:
+        lines.append(f"[현재 단원] {_one_line(context.unit_title)}")
+    history = fit_history(context.history, history_budget)
+    if history:
+        lines.append("[최근 대화]")
+        for number, (question, answer) in enumerate(history, start=1):
+            lines.append(f"{number}. 질문: {question}")
+            if answer:
+                lines.append(f"   답변: {answer}")
+    lines.append(f"[말] {context.question.strip()}")
+    return "\n".join(lines) + "\n"
 
 
 def parse_plan(text: str, question: str) -> tuple[list[str], str | None]:

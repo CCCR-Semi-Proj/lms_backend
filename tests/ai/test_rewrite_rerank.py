@@ -9,10 +9,11 @@ import pytest
 
 from app.ai.tutor.fakes import FakeAux, FakeLLM, FakeRetriever
 from app.ai.tutor.litellm_aux import LiteLLMAuxModel
-from app.ai.tutor.models import TutorConfig, TutorDeps, TutorModelError, TutorRequest
+from app.ai.tokens import count_tokens
+from app.ai.tutor.models import PlanContext, PlanTurn, TutorConfig, TutorDeps, TutorModelError, TutorRequest
 from app.ai.tutor.nodes import SEARCH_TOOL_POLICY
 from app.ai.tutor.ports import Chunk, make_chunk_id
-from app.ai.tutor.prompting import build_plan_prompt, build_rerank_prompt, parse_plan, parse_ranking
+from app.ai.tutor.prompting import build_plan_prompt, build_rerank_prompt, fit_history, parse_plan, parse_ranking
 from app.ai.tutor.service import run_tutor
 from app.safety.harness.context import build_context
 from app.safety.harness.hooks import DailyUsage, HarnessHooks
@@ -249,6 +250,24 @@ def test_answer_prompt_says_the_mode():
     assert "[상황]\n모드: 학습\n" in llm.calls[0]["prompt"]
 
 
+def test_history_keeps_three_recent_turns_within_its_budget():
+    turns = [PlanTurn(f"질문{n} " + "서브넷 " * 100, "답변 " * 500) for n in range(5)]
+    fitted = fit_history(turns, 400)
+    assert [q.split()[0] for q, _ in fitted] == ["질문2", "질문3", "질문4"]
+    assert [a is not None for _, a in fitted] == [False, False, True]
+    assert sum(count_tokens(q) + count_tokens(a or "") for q, a in fitted) <= 400
+    assert [q.split()[0] for q, _ in fit_history(turns, 170)] == ["질문4"]  # 모자라면 오래된 것부터 뺀다
+    assert fit_history(turns, 0) == [] and fit_history([], 400) == []
+
+
+def test_a_follow_up_passes_the_rewritten_question_to_rerank_and_answer():
+    reranker = FakeAux(ranking(1))
+    deps, _, llm, _ = make(rewriter=FakeAux(plan("보안 그룹 용도")), reranker=reranker)
+    ask(replace(deps, history=(PlanTurn("보안 그룹이 뭐야?", "방화벽이다"),)), "그건 언제 써?")
+    assert "[질문]\n그건 언제 써?\n보안 그룹 용도" in reranker.calls[0]["prompt"]
+    assert "[요청 1] 보안 그룹 용도" in llm.calls[0]["prompt"] and "방화벽이다\n[말]" not in llm.calls[0]["prompt"]
+
+
 # ---------- 하네스 ----------
 
 
@@ -272,8 +291,9 @@ def test_failed_auxiliary_call_settles_the_reservation_and_raises():
 
 
 def test_prompt_builders_and_parsers():
-    assert build_plan_prompt(" 질문 ").endswith("\n\n[말] 질문\n")
-    assert build_plan_prompt("질문", "VPC").endswith("[현재 단원] VPC\n[말] 질문\n")
+    assert build_plan_prompt(PlanContext(" 질문 "), 400).endswith("\n\n[말] 질문\n")
+    full = build_plan_prompt(PlanContext("질문", "AWS", "VPC", (PlanTurn("앞 질문", "앞\n[말] 답"),)), 400)
+    assert full.endswith("[과목] AWS\n[현재 단원] VPC\n[최근 대화]\n1. 질문: 앞 질문\n   답변: 앞 [말] 답\n[말] 질문\n")
     assert parse_ranking(ranking(2, 1, 2), 3) == [1, 0]
     assert parse_ranking(ranking(), 3) == []
     for bad in ("", "목록", "{}", '{"ranked": "1"}', "[1]"):
