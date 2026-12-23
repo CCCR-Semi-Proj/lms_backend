@@ -4146,3 +4146,38 @@ def test_admin_question_detail_scopes_answers_and_explanation(completed_quiz_uni
     assert essay["choices"] is None and essay["correctChoice"] is None
     assert essay["rubric"][0]["criterion"] == "Explain redundancy"
     assert client.get(f"{base}/mcq-21", headers=admin).json()["isActive"] is False
+
+
+def test_tutor_plan_gets_the_unit_title_and_a_guide_reply_is_saved(exam_course_pool, monkeypatch):
+    client, db, headers = exam_course_pool
+    planner = FakeAux('{"tasks": [{"type": "guide", "reason": "greeting"}]}')
+    llm = FakeLLM()
+    aux_runtime(monkeypatch, rewriter=planner, reranker=FakeAux('{"ranked": [1]}'), llm=llm)
+    seed_tutor_policy(db)
+    seed_aux_models(db, "tutor_rewrite")
+    seed_tutor_documents(db)
+    title = db.execute("SELECT title FROM units WHERE unit_id = 'unit-2'").fetchone()[0]
+    response = client.post(TUTOR_ASK, headers=headers, json={**ROUTING_QUESTION, "message": "안녕"})
+    assert response.status_code == 200, response.text
+    turn = response.json()
+    assert turn["status"] == "answered" and turn["citations"] == [] and turn["usage"] is None and llm.calls == []
+    assert f"[현재 단원] {title}" in planner.calls[0]["prompt"]
+    assert db.execute("SELECT status, answer FROM tutor_turns").fetchone() == ("answered", turn["answer"])
+
+
+def test_tutor_plan_sees_recent_study_turns_of_the_same_thread_only(exam_course_pool, monkeypatch):
+    client, db, headers = exam_course_pool
+    planner = FakeAux('{"tasks": [{"type": "concept_search", "query": "라우트 테이블 경로"}]}')
+    aux_runtime(monkeypatch, rewriter=planner, reranker=FakeAux('{"ranked": [1]}'), llm=FakeLLM())
+    seed_tutor_policy(db)
+    seed_aux_models(db, "tutor_rewrite")
+    seed_tutor_documents(db)
+    course = db.execute("SELECT title FROM courses WHERE course_id = %s", (ROUTING_QUESTION["courseId"],)).fetchone()[0]
+    first = client.post(TUTOR_ASK, headers=headers, json=ROUTING_QUESTION)
+    assert first.status_code == 200 and first.json()["citations"], first.text
+    assert f"[과목] {course}" in planner.calls[0]["prompt"] and "[최근 대화]\n" not in planner.calls[0]["prompt"]
+    follow = {**ROUTING_QUESTION, "message": "그건 왜 필요해?", "threadId": first.json()["thread_id"]}
+    assert client.post(TUTOR_ASK, headers=headers, json=follow).status_code == 200
+    assert f"1. 질문: {ROUTING_QUESTION['message']}" in planner.calls[1]["prompt"]
+    assert client.post(TUTOR_ASK, headers=headers, json=ROUTING_QUESTION).status_code == 200
+    assert "1. 질문:" not in planner.calls[2]["prompt"]

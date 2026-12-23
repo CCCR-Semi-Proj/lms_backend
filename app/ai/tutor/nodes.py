@@ -10,10 +10,10 @@ from collections.abc import Sequence
 
 from app.ai.tokens import count_tokens, truncate_tokens
 from app.ai.tutor.aws_documentation import AWS_DOCUMENTATION_POLICY
-from app.ai.tutor.models import NOT_FOUND_MESSAGE, TutorDeps, TutorModelError
+from app.ai.tutor.models import GUIDE_MESSAGES, NOT_FOUND_MESSAGE, PlanContext, TutorDeps, TutorModelError
 from app.ai.tutor.ports import AuxLLM, AuxReply, Chunk
 from app.ai.tutor.prompting import (
-    build_rerank_prompt, build_rewrite_prompt, build_tutor_prompt, clean_rewrite, parse_ranking,
+    build_plan_prompt, build_rerank_prompt, build_tutor_prompt, parse_plan, parse_ranking,
 )
 from app.ai.tutor.state import CitationDict, TutorState
 from app.safety.harness.context import Feature, HarnessContext
@@ -127,96 +127,154 @@ class TutorNodes:
         self._hooks.after_model(permit, reply.input_tokens, reply.output_tokens)
         return reply
 
-    def rewrite(self, state: TutorState) -> TutorState:
-        """질문을 검색용 문장으로 바꾼다. 구어체 질문이 교재 용어와 맞지 않아 놓치는 것을 줄인다."""
-        rewriter = self._deps.rewriter
-        if rewriter is None or not self._ctx.allowed_unit_ids:
+    def plan(self, state: TutorState) -> TutorState:
+        """발화를 작업으로 정리한다. 작업마다 검색 문장을 만들어 구어체와 복합 질문에서 놓치는 것을 줄인다."""
+        planner = self._deps.rewriter
+        if planner is None or not self._ctx.allowed_unit_ids:
             return {}
         self._hooks.before_step()
         question = state["safe_message"]
-        reply = self._aux_call(rewriter, build_rewrite_prompt(question), self._deps.config.rewrite_max_output_tokens)
-        search_query = clean_rewrite(reply.text, question)
-        return {"search_query": search_query} if search_query else {}
+        context = PlanContext(question, self._deps.course_title, self._deps.unit_title, self._deps.history)
+        prompt = build_plan_prompt(context, self._deps.config.plan_history_token_budget)
+        reply = self._aux_call(planner, prompt, self._deps.config.rewrite_max_output_tokens)
+        queries, reason = parse_plan(reply.text, question)
+        if reason:
+            return {"guide": reason}
+        return {"tasks": queries} if queries else {}
+
+    def route_after_plan(self, state: TutorState) -> str:
+        return "guide" if state.get("guide") else "retrieve"
+
+    def guide(self, state: TutorState) -> TutorState:
+        self._hooks.before_step()
+        return {"status": "answered", "answer": GUIDE_MESSAGES[state["guide"]], "citations": []}
+
+    def _search(self, query: str, extra_queries: Sequence[str] = ()) -> list[Chunk]:
+        # 하네스가 검증·고정한 인자로만 검색한다. 허용 단원 밖은 검색할 수 없다
+        args = self._hooks.before_tool(SEARCH_TOOL_NAME, {"query": query, "course_id": self._ctx.course_id})
+        # 다른 검색 문장이 있을 때만 넘긴다(extra_queries를 모르는 검색기도 그대로 쓸 수 있다)
+        extra = {"extra_queries": tuple(extra_queries)} if extra_queries else {}
+        return self._deps.retriever.search(
+            query=str(args["query"]), course_id=str(args["course_id"]), unit_ids=list(args["unit_ids"]), **extra,
+        )
+
+    def _candidates(self, found: Sequence[Chunk], top_k: int, token_budget: int) -> list[Chunk]:
+        cfg = self._deps.config
+        if self._deps.reranker is not None:
+            # 재정렬이 top_k개로 줄이므로 후보는 순서대로 모두 넘기고 토큰 예산은 재정렬 뒤에 적용한다
+            pool = list(found) if cfg.keyword_search else [c for c in found if c["score"] >= cfg.min_score]
+            return pool[: cfg.rerank_candidates]
+        if cfg.keyword_search:
+            return select_ranked_context(found, top_k=top_k, token_budget=token_budget)
+        return select_context(found, top_k=top_k, min_score=cfg.min_score, token_budget=token_budget)
+
+    def _share(self, count: int) -> tuple[int, int]:
+        """작업이 여러 개일 때 작업 하나에 주는 청크 수와 근거 토큰."""
+        cfg = self._deps.config
+        return max(1, cfg.top_k // count), max(1, cfg.context_token_budget // count)
+
+    def _aws_documents(self, question: str) -> list[Chunk]:
+        """허용 단원의 AWS 공식 문서를 찾는다. 학습 자료와 예산이 따로이고 재정렬하지 않는다."""
+        docs = self._deps.aws_documentation
+        if docs is None or not docs.topics_for(question, self._ctx.course_id, sorted(self._ctx.allowed_unit_ids)):
+            return []
+        checked = self._hooks.before_tool(AWS_DOCUMENTATION_POLICY.name, {})
+        topics = docs.topics_for(question, checked["course_id"], checked["unit_ids"])
+        external = docs.search(topics, self._deps.registered_names)
+        if not external:
+            return []
+        budget = self._deps.config.aws_context_token_budget
+        external = external[:budget]
+        per_page = budget // len(external)
+        return [{**chunk, "text": truncate_tokens(chunk["text"], per_page)} for chunk in external]
 
     def retrieve(self, state: TutorState) -> TutorState:
         self._hooks.before_step()
         if not self._ctx.allowed_unit_ids:
             return {"chunks": []}
-        # 하네스가 검증·고정한 인자로만 검색한다. 허용 단원 밖은 검색할 수 없다
-        args = self._hooks.before_tool(
-            SEARCH_TOOL_NAME, {"query": state["safe_message"], "course_id": self._ctx.course_id}
-        )
-        # 재작성한 문장이 있을 때만 넘긴다(extra_queries를 모르는 검색기도 그대로 쓸 수 있다)
-        extra = {"extra_queries": (state["search_query"],)} if state.get("search_query") else {}
-        found = self._deps.retriever.search(
-            query=str(args["query"]), course_id=str(args["course_id"]), unit_ids=list(args["unit_ids"]), **extra,
-        )
-        cfg = self._deps.config
-        if self._deps.reranker is not None:
-            # 재정렬이 top_k개로 줄이므로 후보는 순서대로 모두 넘기고 토큰 예산은 재정렬 뒤에 적용한다
-            pool = list(found) if cfg.keyword_search else [c for c in found if c["score"] >= cfg.min_score]
-            return {"chunks": pool[: cfg.rerank_candidates]}
-        if cfg.keyword_search:
-            chunks = select_ranked_context(found, top_k=cfg.top_k, token_budget=cfg.context_token_budget)
-        else:
-            chunks = select_context(found, top_k=cfg.top_k, min_score=cfg.min_score, token_budget=cfg.context_token_budget)
-        return {"chunks": chunks}
+        question = state["safe_message"]
+        tasks = state.get("tasks") or []
+        if len(tasks) < 2:
+            # 작업이 하나면 원래 질문과 검색 문장을 함께 써서 찾는다
+            cfg = self._deps.config
+            found = self._search(question, [query for query in tasks if query != question])
+            chunks = self._candidates(found, cfg.top_k, cfg.context_token_budget)
+            return {"chunks": chunks, "external": self._aws_documents(question)}
+        top_k, budget = self._share(len(tasks))
+        chunks: list[Chunk] = []
+        groups: list[list[str]] = []
+        seen: set[str] = set()
+        for query in tasks:
+            found = self._search(query)
+            # 재정렬 전의 후보는 작업끼리 겹쳐도 둔다. 먼저 빼면 앞 작업의 후보가 뒤 작업의 근거를 모두 가져간다
+            if self._deps.reranker is None:
+                found = [c for c in found if c["chunk_id"] not in seen]
+            picked = self._candidates(found, top_k, budget)
+            chunks += [c for c in picked if c["chunk_id"] not in seen]
+            seen.update(c["chunk_id"] for c in picked)
+            groups.append([c["chunk_id"] for c in picked])
+        return {"chunks": chunks, "groups": groups, "external": self._aws_documents(question)}
 
-    def rerank(self, state: TutorState) -> TutorState:
-        """검색 후보를 질문에 도움이 되는 순서로 다시 정렬한다. 도움이 되는 구절이 없다고 하면 근거 없음이다."""
-        reranker = self._deps.reranker
-        chunks = state.get("chunks") or []
-        if reranker is None or not chunks:
-            return {}
-        self._hooks.before_step()
+    def _rank(self, question: str, chunks: Sequence[Chunk], top_k: int, token_budget: int) -> list[Chunk]:
         cfg = self._deps.config
         # 자료가 길어도 입력이 예산을 넘지 않게 뒤 후보부터 뺀다(차단하지 않는다)
         chunks = select_ranked_context(chunks, top_k=len(chunks), token_budget=cfg.rerank_input_token_budget)
-        prompt = build_rerank_prompt(state["safe_message"], chunks, cfg.top_k)
-        reply = self._aux_call(reranker, prompt, cfg.rerank_max_output_tokens)
+        prompt = build_rerank_prompt(question, chunks, top_k)
+        reply = self._aux_call(self._deps.reranker, prompt, cfg.rerank_max_output_tokens)
         order = parse_ranking(reply.text, len(chunks))
         # 응답을 읽을 수 없으면 검색 순서를 그대로 쓴다. 이미 쓴 토큰은 정산됐다
         ranked = chunks if order is None else [chunks[i] for i in order]
-        return {"chunks": select_ranked_context(ranked, top_k=cfg.top_k, token_budget=cfg.context_token_budget)}
+        return select_ranked_context(ranked, top_k=top_k, token_budget=token_budget)
 
-    def retrieve_aws(self, state: TutorState) -> TutorState:
-        docs = self._deps.aws_documentation
-        if docs is None or not self._ctx.allowed_unit_ids:
-            return {}
-        cfg = self._deps.config
-        local = state.get("chunks", [])
-        slots = cfg.top_k - bool(local)
-        if slots < 1 or cfg.context_token_budget <= bool(local):
-            return {}
-        units = sorted(self._ctx.allowed_unit_ids)
-        if not docs.topics_for(state["safe_message"], self._ctx.course_id, units):
+    def rerank(self, state: TutorState) -> TutorState:
+        """검색 후보를 질문에 도움이 되는 순서로 다시 정렬한다. 도움이 되는 구절이 없다고 하면 근거 없음이다."""
+        chunks = state.get("chunks") or []
+        if self._deps.reranker is None or not chunks:
             return {}
         self._hooks.before_step()
-        checked = self._hooks.before_tool(AWS_DOCUMENTATION_POLICY.name, {})
-        topics = docs.topics_for(state["safe_message"], checked["course_id"], checked["unit_ids"])
-        external = docs.search(topics[:slots], self._deps.registered_names)
-        if not external:
-            return {}
-
-        # Reserve room for each official page while retaining the best local evidence.
-        aws_budget = cfg.context_token_budget // 2 if local else cfg.context_token_budget
-        external = external[:aws_budget]
-        per_page = aws_budget // len(external)
-        external = [{**chunk, "text": truncate_tokens(chunk["text"], per_page)} for chunk in external]
-        remaining = cfg.context_token_budget - sum(count_tokens(chunk["text"]) for chunk in external)
-        local = select_ranked_context(local, top_k=cfg.top_k - len(external), token_budget=remaining)
-        return {"chunks": [*local, *external]}
+        cfg = self._deps.config
+        groups = state.get("groups")
+        if not groups:
+            question = state["safe_message"]
+            # 앞 대화를 가리키는 질문("그건 언제 써?")은 그대로는 관련성을 판단할 수 없어 고쳐 쓴 문장을 함께 준다
+            if self._deps.history and state.get("tasks"):
+                question = f"{question}\n{state['tasks'][0]}"
+            return {"chunks": self._rank(question, chunks, cfg.top_k, cfg.context_token_budget)}
+        # 작업마다 따로 정렬한다. 한 번에 정렬하면 한 작업의 근거가 모두 밀려날 수 있다
+        by_id = {c["chunk_id"]: c for c in chunks}
+        top_k, budget = self._share(len(groups))
+        ranked: list[Chunk] = []
+        ids: list[list[str]] = []
+        used: set[str] = set()
+        for query, group in zip(state["tasks"], groups, strict=True):
+            candidates = [by_id[i] for i in group if i not in used]  # 앞 작업이 이미 고른 근거는 다시 넣지 않는다
+            picked = self._rank(query, candidates, top_k, budget) if candidates else []
+            used.update(c["chunk_id"] for c in picked)
+            ranked += picked
+            ids.append([c["chunk_id"] for c in picked])
+        return {"chunks": ranked, "groups": ids}
 
     def route_after_retrieve(self, state: TutorState) -> str:
-        return "generate" if state.get("chunks") else "not_found"
+        return "generate" if state.get("chunks") or state.get("external") else "not_found"
 
     def generate(self, state: TutorState) -> TutorState:
         self._hooks.before_step()
         cfg = self._deps.config
-        chunks = state["chunks"]
+        chunks = [*state.get("chunks", []), *state.get("external", [])]
         question = state["safe_message"]
         # 먼저 조립하고, 센 문자열을 그대로 모델에 보낸다
-        prompt = build_tutor_prompt(question, chunks)
+        situation = [f"모드: {'시험' if self._ctx.is_exam else '학습'}"]
+        if self._deps.unit_title:
+            situation.append(f"현재 단원: {self._deps.unit_title}")
+        by_id = {c["chunk_id"]: c for c in chunks}
+        requests = [
+            (query, [by_id[i] for i in group if i in by_id])
+            for query, group in zip(state.get("tasks", []), state.get("groups", []), strict=False)
+        ]
+        tasks = state.get("tasks", [])
+        if not requests and self._deps.history and len(tasks) == 1:
+            requests = [(tasks[0], state.get("chunks", []))]  # 답변 모델은 지난 대화를 보지 않으므로 고쳐 쓴 문장을 알린다
+        prompt = build_tutor_prompt(question, chunks, situation=situation, requests=requests)
         permit = self._hooks.before_model(estimate_input_tokens(prompt, cfg.token_margin), cfg.max_output_tokens)
         try:
             reply = self._deps.llm.generate(

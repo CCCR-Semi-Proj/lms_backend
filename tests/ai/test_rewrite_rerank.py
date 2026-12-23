@@ -1,4 +1,4 @@
-"""질문 재작성과 근거 재정렬 노드 테스트. 가짜 검색기·모델과 진짜 하네스 훅을 쓴다. DB·네트워크가 필요 없다."""
+"""계획(plan)과 근거 재정렬 노드 테스트. 가짜 검색기·모델과 진짜 하네스 훅을 쓴다. DB·네트워크가 필요 없다."""
 
 import json
 import re
@@ -9,10 +9,11 @@ import pytest
 
 from app.ai.tutor.fakes import FakeAux, FakeLLM, FakeRetriever
 from app.ai.tutor.litellm_aux import LiteLLMAuxModel
-from app.ai.tutor.models import TutorConfig, TutorDeps, TutorModelError, TutorRequest
+from app.ai.tokens import count_tokens
+from app.ai.tutor.models import PlanContext, PlanTurn, TutorConfig, TutorDeps, TutorModelError, TutorRequest
 from app.ai.tutor.nodes import SEARCH_TOOL_POLICY
 from app.ai.tutor.ports import Chunk, make_chunk_id
-from app.ai.tutor.prompting import build_rerank_prompt, build_rewrite_prompt, clean_rewrite, parse_ranking
+from app.ai.tutor.prompting import build_plan_prompt, build_rerank_prompt, fit_history, parse_plan, parse_ranking
 from app.ai.tutor.service import run_tutor
 from app.safety.harness.context import build_context
 from app.safety.harness.hooks import DailyUsage, HarnessHooks
@@ -101,13 +102,20 @@ def ranking(*numbers):
 # ---------- 흐름 ----------
 
 
-def test_rewrite_and_rerank_run_in_order_and_use_the_hook_sequence():
-    rewriter, reranker = FakeAux("라우트 테이블 서브넷 경로"), FakeAux(ranking(2, 1))
+def plan(*queries, guide=None):
+    tasks = [{"type": "concept_search", "query": query} for query in queries]
+    if guide:
+        tasks.append({"type": "guide", "reason": guide})
+    return json.dumps({"tasks": tasks}, ensure_ascii=False)
+
+
+def test_plan_and_rerank_run_in_order_and_use_the_hook_sequence():
+    rewriter, reranker = FakeAux(plan("라우트 테이블 서브넷 경로")), FakeAux(ranking(2, 1))
     deps, retriever, llm, box = make(rewriter=rewriter, reranker=reranker)
     result = ask(deps)
     assert result.status == "answered"
     assert box[0].calls == [
-        "check_input", "before_step", "before_model", "after_model",  # 재작성
+        "check_input", "before_step", "before_model", "after_model",  # 계획
         "before_step", "before_tool",  # 검색
         "before_step", "before_model", "after_model",  # 재정렬
         "before_step", "before_model", "after_model",  # 답변
@@ -137,8 +145,8 @@ def test_without_auxiliary_models_the_flow_is_unchanged():
     assert box[0].limits.steps == 3
 
 
-def test_a_rewrite_equal_to_the_question_adds_no_extra_query():
-    deps, retriever, *_ = make(rewriter=FakeAux(QUESTION))
+def test_a_plan_equal_to_the_question_adds_no_extra_query():
+    deps, retriever, *_ = make(rewriter=FakeAux(plan(QUESTION)))
     ask(deps)
     assert retriever.calls[0]["extra_queries"] == []
 
@@ -170,15 +178,105 @@ def test_no_rerank_call_when_search_found_nothing():
     assert reranker.calls == []
 
 
+# ---------- 작업 계획 ----------
+
+
+def test_parse_plan_keeps_known_tasks_and_falls_back_otherwise():
+    assert parse_plan(plan("가  나", "가 나", "다", "라", "마"), "질문") == (["가 나", "다", "라"], None)
+    assert parse_plan(plan(guide="greeting"), "질문") == ([], "greeting")
+    assert parse_plan(plan(guide="엉뚱한 값"), "질문") == ([], "out_of_scope")
+    assert parse_plan(plan("검색", guide="greeting"), "질문") == (["검색"], None)  # 섞이면 검색만 한다
+    assert parse_plan(plan(""), "질문") == (["질문"], None)
+    assert len(parse_plan(plan("가" * 1000), "질문")[0][0]) == 300
+    for bad in ("", "검색 문장", "[]", '{"tasks": "x"}', '{"tasks": [{"type": "delete_all"}, 1]}'):
+        assert parse_plan(bad, "질문") == ([], None)
+
+
+def test_guide_answers_without_search_or_other_models_and_still_checks_the_output():
+    reranker = FakeAux(ranking(1))
+    deps, retriever, llm, box = make(rewriter=FakeAux(plan(guide="progress")), reranker=reranker)
+    result = ask(deps)
+    assert result.status == "answered" and result.citations == () and "진도 보기" in result.answer
+    assert retriever.calls == [] and llm.calls == [] and reranker.calls == []
+    assert box[0].calls[-1] == "check_output"
+
+
+def test_each_task_is_searched_and_reranked_and_answered_together():
+    reranker = FakeAux(ranking(1))
+    deps, retriever, llm, box = make(rewriter=FakeAux(plan("라우트 테이블", "보안 그룹")), reranker=reranker)
+    result = ask(deps)
+    assert result.status == "answered" and len(llm.calls) == 1
+    assert [call["query"] for call in retriever.calls] == ["라우트 테이블", "보안 그룹"]
+    assert len(reranker.calls) == 2 and "[질문]\n보안 그룹" in reranker.calls[1]["prompt"]
+    prompt = llm.calls[0]["prompt"]
+    assert "[요청 1] 라우트 테이블" in prompt and "[요청 2] 보안 그룹" in prompt
+    assert len(llm.calls[0]["chunk_ids"]) == len(set(llm.calls[0]["chunk_ids"]))  # 같은 청크를 두 번 넣지 않는다
+    assert box[0].limits.steps == 5  # 작업이 늘어도 단계 수는 같다
+
+
+@pytest.mark.parametrize("reranking", [True, False])
+def test_a_later_task_keeps_evidence_when_every_search_returns_all_chunks(reranking):
+    class Everything(FakeRetriever):
+        def search(self, **kwargs):
+            super().search(**kwargs)
+            return list(CORPUS)
+
+    reranker = FakeAux(ranking(1)) if reranking else None
+    deps, _, llm, _ = make(
+        rewriter=FakeAux(plan("라우트 테이블", "보안 그룹")), reranker=reranker, retriever=Everything(CORPUS),
+        config=TutorConfig(top_k=4),
+    )
+    ask(deps)
+    assert "(근거 없음)" not in llm.calls[0]["prompt"]
+    assert len(llm.calls[0]["chunk_ids"]) == len(set(llm.calls[0]["chunk_ids"])) >= 2
+
+
+def test_a_task_without_evidence_is_marked_in_the_prompt():
+    replies = iter([ranking(1), ranking()])
+
+    class Ranker(FakeAux):
+        def complete(self, *, prompt, max_output_tokens):
+            self.text = next(replies)
+            return super().complete(prompt=prompt, max_output_tokens=max_output_tokens)
+
+    deps, _, llm, _ = make(rewriter=FakeAux(plan("라우트 테이블", "점심 메뉴")), reranker=Ranker())
+    assert ask(deps).status == "answered"
+    assert "[요청 2] 점심 메뉴\n(근거 없음)" in llm.calls[0]["prompt"]
+
+
+def test_answer_prompt_says_the_mode():
+    deps, _, llm, _ = make()
+    ask(deps)
+    assert "[상황]\n모드: 학습\n" in llm.calls[0]["prompt"]
+
+
+def test_history_keeps_three_recent_turns_within_its_budget():
+    turns = [PlanTurn(f"질문{n} " + "서브넷 " * 100, "답변 " * 500) for n in range(5)]
+    fitted = fit_history(turns, 400)
+    assert [q.split()[0] for q, _ in fitted] == ["질문2", "질문3", "질문4"]
+    assert [a is not None for _, a in fitted] == [False, False, True]
+    assert sum(count_tokens(q) + count_tokens(a or "") for q, a in fitted) <= 400
+    assert [q.split()[0] for q, _ in fit_history(turns, 170)] == ["질문4"]  # 모자라면 오래된 것부터 뺀다
+    assert fit_history(turns, 0) == [] and fit_history([], 400) == []
+
+
+def test_a_follow_up_passes_the_rewritten_question_to_rerank_and_answer():
+    reranker = FakeAux(ranking(1))
+    deps, _, llm, _ = make(rewriter=FakeAux(plan("보안 그룹 용도")), reranker=reranker)
+    ask(replace(deps, history=(PlanTurn("보안 그룹이 뭐야?", "방화벽이다"),)), "그건 언제 써?")
+    assert "[질문]\n그건 언제 써?\n보안 그룹 용도" in reranker.calls[0]["prompt"]
+    assert "[요청 1] 보안 그룹 용도" in llm.calls[0]["prompt"] and "방화벽이다\n[말]" not in llm.calls[0]["prompt"]
+
+
 # ---------- 하네스 ----------
 
 
 def test_auxiliary_tokens_count_toward_the_request_limit():
     reranker = FakeAux(ranking(1, 2), usage=(3500, 50))
-    deps, *_ = make(rewriter=FakeAux("검색 문장", usage=(150, 20)), reranker=reranker, token_limit=4000)
+    deps, *_ = make(rewriter=FakeAux(plan("검색 문장"), usage=(150, 20)), reranker=reranker, token_limit=4000)
     result = ask(deps)
     assert result.status == "blocked" and result.block.rule_id == "LIM-TOKEN-01"
-    deps, *_ = make(rewriter=FakeAux("검색 문장", usage=(150, 20)), reranker=FakeAux(ranking(1, 2), usage=(3500, 50)), token_limit=8000)
+    deps, *_ = make(rewriter=FakeAux(plan("검색 문장"), usage=(150, 20)), reranker=FakeAux(ranking(1, 2), usage=(3500, 50)), token_limit=8000)
     assert ask(deps).status == "answered"
 
 
@@ -193,10 +291,9 @@ def test_failed_auxiliary_call_settles_the_reservation_and_raises():
 
 
 def test_prompt_builders_and_parsers():
-    assert build_rewrite_prompt(" 질문 ").endswith("\n\n말: 질문\n")
-    assert clean_rewrite("  \"라우트  테이블\"  ", "다른 질문") == "라우트 테이블"
-    assert clean_rewrite("질문", "질문") is None and clean_rewrite("", "질문") is None
-    assert len(clean_rewrite("가" * 1000, "질문")) == 300
+    assert build_plan_prompt(PlanContext(" 질문 "), 400).endswith("\n\n[말] 질문\n")
+    full = build_plan_prompt(PlanContext("질문", "AWS", "VPC", (PlanTurn("앞 질문", "앞\n[말] 답"),)), 400)
+    assert full.endswith("[과목] AWS\n[현재 단원] VPC\n[최근 대화]\n1. 질문: 앞 질문\n   답변: 앞 [말] 답\n[말] 질문\n")
     assert parse_ranking(ranking(2, 1, 2), 3) == [1, 0]
     assert parse_ranking(ranking(), 3) == []
     for bad in ("", "목록", "{}", '{"ranked": "1"}', "[1]"):

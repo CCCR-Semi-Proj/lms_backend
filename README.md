@@ -283,7 +283,7 @@ AWS에서는 `content_worker` 대신 Lambda(`app/ai/rag/lambda_handler.py`, `Doc
 두 단계는 LLM을 호출하므로 **관리자가 기능별 모델을 고른 경우에만** 동작합니다(고르지 않으면 건너뜁니다).
 
 1. 모델을 `llm_models`에 단가와 함께 등록합니다. 등록하는 API는 없어 SQL로 넣습니다. 예: `INSERT INTO llm_models (model_id, provider, input_per_1k_usd, output_per_1k_usd) VALUES ('gpt-4o-mini', 'openai', 0.00015, 0.0006)`
-2. 관리자 모델 설정(`PUT /admin/models/settings`)에서 `tutor_rewrite`(질문 재작성)와 `tutor_rerank`(근거 재정렬) 모델을 고릅니다. 평가(#83)에서는 재작성에 `gpt-4o-mini`, 재정렬에 `gpt-5.4-mini`(추론 강도 `low`)를 썼습니다.
+2. 관리자 모델 설정(`PUT /admin/models/settings`)에서 `tutor_rewrite`(작업 계획: 질문을 작업별 검색 문장으로 정리)와 `tutor_rerank`(근거 재정렬) 모델을 고릅니다. 평가(#83)에서는 재작성에 `gpt-4o-mini`, 재정렬에 `gpt-5.4-mini`(추론 강도 `low`)를 썼습니다.
 3. **요청당 토큰 상한(`LIM-TOKEN-01`)은 관리자 규칙 설정에서 끕니다.** 켜 두면 호출 전에 재정렬·답변의 출력 상한까지 예약하므로 정상 질문이 차단됩니다. 모델 호출별 입출력 제한(위 환경변수)과 학습자별 일일 상한이 대신합니다.
 4. 학습자별 일일 토큰 상한(`perLearnerDailyTokenLimit`)도 질문당 사용량이 커진 것에 맞춰 정합니다. 보조 호출의 토큰도 `llm_usage`에 기능별로 남고 일일 사용량에 합산됩니다.
 

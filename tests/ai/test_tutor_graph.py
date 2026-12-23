@@ -120,8 +120,8 @@ def test_question_in_materials_is_answered_with_citations():
     assert len(llm.calls) == 1 and result.block is None and result.event is None
 
 
-def test_aws_docs_share_context_budget_with_saved_materials(monkeypatch):
-    deps, _, llm = make_deps(config=TutorConfig(context_token_budget=80))
+def test_aws_docs_have_their_own_context_budget(monkeypatch):
+    deps, _, llm = make_deps(config=TutorConfig(context_token_budget=80, aws_context_token_budget=40))
     docs = AwsDocumentation({"saa": [
         Topic("saa-u1", "S3", "/AmazonS3/latest/userguide/Welcome.html"),
         Topic("saa-u2", "SQS", "/AWSSimpleQueueService/latest/SQSDeveloperGuide/welcome.html"),
@@ -145,7 +145,10 @@ def test_aws_docs_share_context_budget_with_saved_materials(monkeypatch):
     assert calls == [["S3", "SQS"]]
     assert [citation.doc_id for citation in result.citations] == ["doc-s3", "S3", "SQS"]
     assert result.citations[1].source_url == "https://docs.aws.amazon.com/AmazonS3/latest/userguide/Welcome.html"
-    assert llm.calls[0]["context_tokens"] <= 80
+    assert llm.calls[0]["context_tokens"] <= 120
+    saved_only, _, saved_llm = make_deps(config=TutorConfig(context_token_budget=80))
+    ask("S3 SQS RDS 차이", saved_only)
+    assert llm.calls[0]["chunk_ids"][:-2] == saved_llm.calls[0]["chunk_ids"]  # 학습 자료는 덜어내지 않는다
 
     calls.clear()
     exam_deps, _, _ = make_deps(exam=True)
@@ -408,3 +411,15 @@ def test_the_model_receives_exactly_the_prompt_that_was_counted():
     (call,), (seen,) = llm.calls, hooks_seen
     assert seen == (estimate_input_tokens(call["prompt"], deps.config.token_margin), call["max_output_tokens"])
     assert "[근거]" in call["prompt"] and call["question"] in call["prompt"]
+
+
+def test_aws_docs_answer_alone_when_saved_materials_have_nothing(monkeypatch):
+    deps, _, llm = make_deps()
+    path = "/AmazonS3/latest/userguide/Welcome.html"
+    docs = AwsDocumentation({"saa": [Topic("saa-u1", "S3", path)]})
+    monkeypatch.setattr(docs, "search", lambda topics, names: [
+        {**chunk("S3", "saa-u1", "Reference text."), "source_url": "https://docs.aws.amazon.com" + path},
+    ])
+    deps = replace(deps, retriever=FakeRetriever([]), aws_documentation=docs)
+    result = ask("S3 설명", deps)
+    assert result.status == "answered" and [citation.doc_id for citation in result.citations] == ["S3"]
