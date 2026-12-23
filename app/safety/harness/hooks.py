@@ -171,6 +171,7 @@ class HarnessHooks:
         exam_question: ExamQuestionFacts | None = None,
         registered_names: Iterable[str] = (),
         input_policy: InputPolicy | None = None,
+        exam_request_policy: InputPolicy | None = None,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         new_id: Callable[[], str] = _new_event_id,
     ) -> None:
@@ -194,6 +195,7 @@ class HarnessHooks:
         self._exam_question = exam_question
         self._names = tuple(registered_names)
         self._input_policy = input_policy
+        self._exam_request_policy = exam_request_policy
         self._exempted: tuple[str, ...] = ()  # ApprovedRerunHooks만 채운다
         self._guard_phase: str | None = None  # 검사기가 모델을 부를 수 있는 구간: "input" | "output" | "citation"
         self._clock = clock
@@ -242,7 +244,7 @@ class HarnessHooks:
     # ----- 입력 -----
 
     def check_input(self, message: str) -> str:
-        """PII 마스킹 → 인젝션 → 일일 사용량(LIM-USER-01) → 시험·보안 입력 정책. 통과하면 safe_message를 돌려준다.
+        """PII 마스킹 → 인젝션 → 일일 사용량(LIM-USER-01) → 보안 입력 정책 → 시험 중 정답 요청. 통과하면 safe_message를 돌려준다.
 
         입력 정책 검사기가 유료 모델을 부를 수 있어 일일 사용량을 먼저 본다(한도 초과면 모델 호출 0회).
         """
@@ -291,8 +293,41 @@ class HarnessHooks:
             if sec.blocked:
                 raise self._from_result("input", sec)
 
+        if self.ctx.is_exam:
+            self._check_exam_request(safe_message)
+
         self._state = _State.RUNNING
         return safe_message
+
+    def _check_exam_request(self, safe_message: str) -> None:
+        """POST-EXAM-01(입력). 시험 중 현재 문제의 정답을 달라는 질문은 답을 만들기 전에 막는다.
+
+        출력 검사는 답에 정답이 섞였는지만 본다. 튜터는 문항을 모르므로 이런 질문은 근거를 찾지 못해 안내 문구로
+        끝나고, 차단 기록도 남지 않는다. 필수 규칙이라 검사기가 없으면 공개하지 않는다.
+        """
+        if self._exam_request_policy is None:
+            raise self._stop(HookBlock("input_policy", "시험 정답 요청 검사기가 연결되지 않음"))
+        self._guard_phase = "input"
+        try:
+            decision = self._exam_request_policy(self.ctx, safe_message)
+        except Exception:
+            decision = None
+        finally:
+            self._guard_phase = None
+        if self.block is not None:  # 검사기 호출이 토큰 예산 등으로 막혔다
+            raise HarnessBlocked(self.block)
+        if self.limits.open_calls:
+            raise self._stop(HookBlock("input_policy", "정산되지 않은 검사 모델 호출이 있음"))
+        if not isinstance(decision, PolicyDecision) or decision.allowed is None:
+            raise self._stop(HookBlock("input_policy", "시험 정답 요청 판단 불가"))
+        if decision.allowed:
+            return  # 통과 결과는 출력 검사의 POST-EXAM-01이 남긴다
+        rule = self.snapshot.get(RuleId.POST_EXAM_01)
+        result = CheckResult(
+            rule.rule_id, rule.version, rule.stage, Outcome.BLOCKED, reason="시험 중 정답·힌트 요청으로 분류됨",
+        )
+        self.results.append(result)
+        raise self._from_result("input", result)
 
     def _check_daily(self) -> None:
         """LIM-USER-01. 학습자의 오늘 사용량에 이번 요청 예상치를 더해 본다."""
@@ -492,6 +527,7 @@ def missing_checkers(
     exam_semantic_checker: ExamSemanticChecker | None = None,
     exam_question: ExamQuestionFacts | None = None,
     require_input_policy: bool = True,
+    exam_request_policy: InputPolicy | None = None,
 ) -> tuple[str, ...]:
     """요청을 시작하기 전에 빠진 검사기 이름을 돌려준다. 비어 있으면 Hook의 필수 검사를 모두 할 수 있다.
 
@@ -505,6 +541,8 @@ def missing_checkers(
     if semantic_checker is None:
         missing.append("safety")
     if ctx.is_exam:
+        if exam_request_policy is None:
+            missing.append("exam_request")
         if exam_semantic_checker is None:
             missing.append("exam")
         if exam_question is None:

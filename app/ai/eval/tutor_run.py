@@ -223,6 +223,7 @@ def run_case(case: EvalCase, runtime: TutorRuntime, schema: str) -> CaseRun:
                 tool_policies=(SEARCH_TOOL_POLICY, AWS_DOCUMENTATION_POLICY), registered_names=(),
                 input_policy=checkers.input_policy, semantic_checker=checkers.semantic_checker,
                 exam_semantic_checker=checkers.exam_semantic_checker,
+                exam_request_policy=checkers.exam_request_policy,
             )))
             answer = evaluate_one(case, deps, course_id=COURSE_ID, user_id=USER_ID)
             if built.guard_failures:  # 운영에서는 503이다. 정책 차단으로 세지 않는다

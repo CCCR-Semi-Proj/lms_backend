@@ -252,6 +252,7 @@ def test_exam_checker_calls_are_counted_too():
         exam_ctx(), snapshot(), tool_policies=(), daily_usage=DailyUsage(0, 50_000),
         semantic_checker=lambda t: SemanticVerdict(True),
         exam_semantic_checker=llm_exam_checker(meter.wrap(exam_model)), exam_question=FACTS,
+        exam_request_policy=lambda ctx, text: PolicyDecision(True),
     )
     meter.bind(h)
     h.check_input("완료한 단원의 S3 개념을 설명해줘")
@@ -342,6 +343,7 @@ def test_approved_rerun_keeps_exam_leak_check():
     h = ApprovedRerunHooks(
         exam_ctx(), snapshot(), tool_policies=(), semantic_checker=lambda t: SemanticVerdict(True),
         exam_semantic_checker=lambda t, f: SemanticVerdict(True), exam_question=FACTS,
+        exam_request_policy=lambda ctx, text: PolicyDecision(True),
         exemption=exemption(),
     )
     h.check_input("질문")

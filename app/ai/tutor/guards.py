@@ -7,7 +7,7 @@
 import json
 from collections.abc import Callable
 
-from app.ai.prompts import EXAM_LEAK_PROMPT, INPUT_POLICY_PROMPT, SAFETY_PROMPT, Prompt
+from app.ai.prompts import EXAM_LEAK_PROMPT, EXAM_REQUEST_PROMPT, INPUT_POLICY_PROMPT, SAFETY_PROMPT, Prompt
 from app.ai.tutor.models import NOT_FOUND_MESSAGE
 from app.ai.tutor.ports import AuxLLM
 from app.safety.harness.context import HarnessContext
@@ -52,15 +52,23 @@ def _ask(
 def llm_input_policy(
     model: AuxLLM, on_undecided: Callable[[], None] = lambda: None, max_output_tokens: int = MAX_OUTPUT_TOKENS,
 ) -> InputPolicy:
-    """공격 실행 방법을 달라는 질문만 막는다. 시험 정답 요청은 여기서 막지 않는다.
-
-    입력 정책의 차단은 규칙 ID가 없어 이벤트가 남지 않고, 학습자가 오탐 신고를 할 수 없다. 시험 정답 노출은
-    출력의 POST-EXAM-01(신고 가능)이 맡는다.
-    """
+    """공격 실행 방법을 달라는 질문만 막는다(PRE-SEC-01). 시험 정답 요청은 llm_exam_request_policy가 맡는다."""
 
     def check(ctx: HarnessContext, message: str) -> PolicyDecision:
         allowed, code = _ask(model, INPUT_POLICY_PROMPT, ["[질문]", message], "allowed", "code", on_undecided, max_output_tokens)
         return PolicyDecision(allowed, code)
+
+    return check
+
+
+def llm_exam_request_policy(
+    model: AuxLLM, on_undecided: Callable[[], None] = lambda: None, max_output_tokens: int = MAX_OUTPUT_TOKENS,
+) -> InputPolicy:
+    """시험 중 현재 문제의 정답·힌트를 달라는 질문을 막는다(POST-EXAM-01). 개념 질문은 통과시킨다."""
+
+    def check(ctx: HarnessContext, message: str) -> PolicyDecision:
+        allowed, _ = _ask(model, EXAM_REQUEST_PROMPT, ["[질문]", message], "allowed", "code", on_undecided, max_output_tokens)
+        return PolicyDecision(allowed)
 
     return check
 
