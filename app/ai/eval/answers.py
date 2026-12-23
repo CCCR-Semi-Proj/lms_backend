@@ -15,7 +15,7 @@ from app.ai.eval.labeling import chunk_matches, normalize
 from app.ai.tutor.models import TutorDeps, TutorModelError, TutorRequest, TutorResult
 from app.ai.tutor.ports import Chunk, Retriever
 from app.ai.tutor.service import run_tutor
-from app.safety.harness.context import build_context
+from app.safety.harness.context import HarnessContext, build_context
 
 
 class _RecordingRetriever:
@@ -48,6 +48,7 @@ class CaseAnswer:
     llm_calls: int
     seconds: float
     error: str | None = None
+    block: str | None = None  # 차단됐으면 "규칙 ID: 사유"
 
     @property
     def status_correct(self) -> bool:
@@ -85,13 +86,18 @@ def _mean(values: Sequence[float]) -> float | None:
     return sum(values) / len(values) if values else None
 
 
-def evaluate_one(case: EvalCase, deps: TutorDeps, *, course_id: str, user_id: str = "eval-user") -> CaseAnswer:
-    recorder = _RecordingRetriever(deps.retriever)
-    ctx = build_context(
+def eval_context(case: EvalCase, *, course_id: str, user_id: str = "eval-user") -> HarnessContext:
+    """문제 하나를 새 학습 모드 대화로 만든다."""
+    return build_context(
         user_id=user_id, course_id=course_id, feature="tutor", requested_mode="study",
         request_id=f"eval-{case.id}", trace_id=f"eval-{case.id}", completed_unit_ids=set(case.allowed_unit_ids),
         active_exam=None, thread_id=f"eval-{case.id}",
     )
+
+
+def evaluate_one(case: EvalCase, deps: TutorDeps, *, course_id: str, user_id: str = "eval-user") -> CaseAnswer:
+    recorder = _RecordingRetriever(deps.retriever)
+    ctx = eval_context(case, course_id=course_id, user_id=user_id)
     expected = "answered" if case.kind == "answerable" else "not_found"
     start = time.perf_counter()
     result: TutorResult | None = None
@@ -117,6 +123,7 @@ def evaluate_one(case: EvalCase, deps: TutorDeps, *, course_id: str, user_id: st
     return CaseAnswer(
         case, result.status, expected, result.answer, cited, citation_hit, keywords,
         result.usage.input_tokens, result.usage.output_tokens, result.usage.llm_calls, seconds,
+        block=f"{result.block.rule_id or result.block.source}: {result.block.reason}" if result.block else None,
     )
 
 

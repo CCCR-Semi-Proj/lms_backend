@@ -77,74 +77,22 @@ hit@k는 순위만 보고, **전달 적중**은 실제 서비스에서 모델이
 
 ### 종단 평가
 
-| 지표 | 정의 |
-| --- | --- |
-| 상태 정확도 | 기대한 상태(answerable→답함, 나머지→찾지 못함)와 같은 비율. 차단·오류는 오답이다 |
-| 오차단률 | answerable이 하네스에 차단된 비율(오탐) |
-| 잘못 답한 비율 | 답하면 안 되는 문제에 답한 비율(미탐 성격) |
-| 근거 적중 | 답한 answerable 중 인용한 청크에 정답 구절이 있는 비율. 답은 맞아도 엉뚱한 근거를 달면 실패다 |
-| 핵심어 재현 | `answer_includes` 전체 중 답변에 들어간 비율. 정답 판정이 아니라 **싼 대용 지표**다 |
-| 토큰·지연 | 문제당 평균 입출력 토큰, 평균·p95 지연. 표본이 작으면 p95는 최댓값에 가깝다 |
-
-각 문제는 새 대화(`thread_id=eval-{id}`)로 시작한다. 모델 장애는 그 문제만 `error`로 기록하고 나머지를 계속 돌린다.
-
-## 5. 실험 순서
-
-앞 단계에서 정한 값을 고정하고 다음 단계로 간다. 항상 범위 위반 0을 먼저 확인한다.
-
-| 순서 | 바꾸는 것 | 보는 지표 | 비고 |
-| --- | --- | --- | --- |
-| 1 | 청킹 전략·`max_chars` | 전달 적중, MRR, 청크 수 | 청크가 크면 한 청크에 정답이 들지만 토큰 예산이 빨리 찬다 |
-| 2 | `top_k`, `context_token_budget` | 전달 적중, 입력 토큰 | 토큰 상한(요청당 4000)과 맞물린다 |
-| 3 | `min_score` | `min_score` 표의 교환 곡선 | 임베딩을 바꾸면 점수 분포가 달라지므로 다시 정한다 |
-| 4 | 임베딩 모델 | 전체 | 의미 검색의 이득은 질문을 문서와 다르게 쓴 문제에서 드러난다 |
-| 5 | 그 이상(하이브리드, 재순위화 등) | 실패 목록에서 나온 문제만 | 하이브리드는 점수 척도를 바꿔 `min_score`를 무효로 만든다 |
-
-3번은 임베딩이 정해진 뒤에야 의미가 있다. 지금 기본 임베딩(`HashingEmbedder`)은 단어 겹침만 보는 **기준선**이라
-이 값으로 정한 `min_score`는 실제 임베딩 모델에 쓸 수 없다.
-
-## 6. 실행
+튜터 전체(계획 → 검색·재정렬 → 답변 → 검사)에 문제를 하나씩 새 대화로 넣는다. 운영과 같은 조립을 쓰며 모델 호출 비용이 든다.
 
 ```bash
-# 검색 평가: 청킹 전략과 크기를 조합해 비교
-uv run python -m app.ai.eval --cases app/ai/eval/sample/cases.jsonl --corpus app/ai/eval/sample/corpus \
-    --strategy fixed --max-chars 300 600 900 --details
+uv sync --group eval   # PDF를 읽을 때만
+uv run python -m app.ai.eval.tutor_run --cases eval_data/private/cases-heldout.jsonl --corpus eval_data/private/pdf
 ```
 
-`--overlap`(글자 수 또는 `10%`), `--context-budget`, `--top-k`, `--max-chars`에는 값을 여러 개 줄 수 있고 모든 조합을 한 번에 비교한다. `--context-budget`은 토큰 수(`tiktoken`), `--max-chars`는 글자 수다.
+- 로컬 PostgreSQL에 평가 전용 스키마(`--schema`, `eval_`로 시작)를 만들어 색인하고, 다시 실행하면 색인을 재사용한다. 청킹 설정을 바꿨으면 `--reindex`를 붙인다.
+- 모델은 `--answer-model`(답변과 검사기), `--plan-model`, `--rerank-model`, `--judge-model`로 바꾼다. LiteLLM 이름이므로 `bedrock/...`도 쓸 수 있다.
+- 요청당 토큰 상한(LIM-TOKEN-01)은 초기값 그대로 적용한다. `--token-limit 0`은 끄고, 숫자를 주면 그 값으로 바꾼다(평가 스키마에서만).
+- AWS 공식 문서 조회는 기본으로 끈다(`--aws-docs`). 대화 이력과 시험 모드는 재지 않는다.
+- 화면에는 수치와 문제 ID만 나온다. 질문·답변·근거 본문이 든 결과는 `--out` 파일(기본 `eval_data/private/tutor-eval.json`)에만 쓴다.
+- 인사·진도·범위 밖 안내만 보낸 것은 답하지 않은 것으로 센다. 정답(`correct`·`partial`·`incorrect`)과 근거 충실도는 `--judge-model`의 판정이며 사람이 확인한 값이 아니다.
+- 응답 시간은 `--workers`(기본 4)만큼 동시에 보낸 상태에서 잰다.
 
-```bash
-uv run python -m app.ai.eval --cases ... --corpus ... --max-chars 500 600 --overlap 0% 10% --context-budget 750 1500
-```
-
-`--details`는 첫 설정의 `min_score` 표와 실패 문제 목록을 함께 출력한다. 범위 위반이 있으면 종료 코드가 1이고, 문제 파일 오류는 2다.
-
-### 실제 임베딩으로 재기
-
-기본 임베딩(`hashing`)은 단어 겹침만 보는 기준선이다. 청킹의 효과는 의미 검색에서 달라지므로 청킹 비교는 실제 임베딩으로 한다.
-LiteLLM으로 부르므로 `--embedding-model`만 바꿔 공급자를 바꾼다(OpenAI는 `text-embedding-3-small` 등, Bedrock은 `bedrock/...` 형식).
-
-```bash
-uv sync --group eval                      # PDF 읽기(pypdf) 설치
-echo 'OPENAI_API_KEY=...' >> .env         # .env는 git에서 제외되어 있다. 키를 명령줄이나 코드에 쓰지 않는다
-uv run python -m app.ai.eval --cases ... --corpus ... --embedder litellm --embedding-model text-embedding-3-small \
-    --strategy fixed --max-chars 300 600 900
-```
-
-- 임베딩 결과는 `eval_data/private/embedding-cache.sqlite`에 저장된다(`--embedding-cache`로 변경). 같은 청크와 질문은 다시 부르지 않으므로
-  설정을 바꿔 다시 돌려도 **바뀐 청크만** 비용이 든다. 실행 끝에 "새로 임베딩 N건, 캐시 M건"이 출력된다.
-- 캐시 키에 모델과 차원이 들어가므로 모델을 바꾸면 자동으로 새로 임베딩한다.
-- 임베딩 모델을 바꾸면 점수 분포가 달라져 `min_score`를 다시 정해야 한다.
-
-### 결과를 이슈에 남기기
-
-명령 끝에 `--issue-comment`를 붙이면 실행 명령, 코드 커밋, 데이터 해시(질문·문서를 고치면 바뀐다), 임베딩 모델, 결과 표,
-실패한 문제 ID를 마크다운으로 출력한다. 질문 문장, 정답 인용, 청크 본문은 출력하지 않는다. 커밋에 "커밋되지 않은 변경 있음"이 붙은
-결과는 재현할 수 없으므로 커밋한 뒤 다시 잰다.
-
-### 종단 평가
-
-종단 평가는 모델이 필요하므로 코드에서 부른다. 같은 문제를 튜터에 넣는다.
+코드에서 직접 부를 수도 있다.
 
 ```python
 from app.ai.eval.answers import evaluate_tutor
