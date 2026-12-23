@@ -122,7 +122,7 @@ class DocumentRetriever:
                     FROM document_versions v
                     JOIN documents d USING (doc_id)
                     JOIN units u USING (unit_id)
-                    WHERE u.course_id = %s AND u.unit_id = ANY(%s::text[]) AND v.status = 'completed'
+                    WHERE u.course_id = %s AND u.is_active AND u.unit_id = ANY(%s::text[]) AND v.status = 'completed'
                     ORDER BY v.doc_id, v.version DESC
                 ), scored AS (
                     SELECT c.doc_id, c.doc_version, c.chunk_no, c.unit_id, c.body, l.title,
@@ -193,7 +193,7 @@ class DocumentRetriever:
                 FROM document_versions v
                 JOIN documents d USING (doc_id)
                 JOIN units u USING (unit_id)
-                WHERE u.course_id = %s AND u.unit_id = ANY(%s::text[]) AND v.status = 'completed'
+                WHERE u.course_id = %s AND u.is_active AND u.unit_id = ANY(%s::text[]) AND v.status = 'completed'
                 ORDER BY v.doc_id, v.version DESC
             ), scope AS (
                 SELECT c.doc_id, c.doc_version, c.chunk_no, c.unit_id, c.body, l.title, c.search_vec,

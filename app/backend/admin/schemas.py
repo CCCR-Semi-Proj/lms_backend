@@ -34,6 +34,17 @@ class AdminUnit(BaseModel):
     summary: str
     sectionCount: int
     docCount: int
+    questionCount: int
+    isActive: bool
+
+
+class AdminQuestion(BaseModel):
+    id: str
+    questionType: Literal["mcq", "essay"]
+    prompt: str
+    difficulty: Literal["easy", "medium", "hard"] | None
+    isActive: bool
+    maxScore: float
 
 
 class ContentDocument(BaseModel):

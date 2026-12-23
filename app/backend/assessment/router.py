@@ -37,7 +37,7 @@ def start_quiz_session(
 ) -> UnitQuizSession:
     # Hold the unit steady while checking completion against the current sections.
     unit = db.execute(
-        "SELECT course_id, title FROM units WHERE unit_id = %s FOR SHARE",
+        "SELECT course_id, title FROM units WHERE unit_id = %s AND is_active FOR SHARE",
         (unit_id,),
     ).fetchone()
     if unit is None:
