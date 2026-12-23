@@ -143,9 +143,10 @@ def start_exam(body: StartExam, learner: Learner, db: AuthDatabase, request: Req
     questions = db.execute(
         """
         SELECT q.question_id FROM questions q JOIN units u USING (unit_id)
-        WHERE u.course_id = %s AND q.question_type = 'mcq' AND q.is_active
+        WHERE u.course_id = %s AND u.is_active AND q.question_type = 'mcq' AND q.is_active
         ORDER BY random()
         LIMIT 10
+        FOR SHARE OF u
         """,
         (body.courseId,),
     ).fetchall()
