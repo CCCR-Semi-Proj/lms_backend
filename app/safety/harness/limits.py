@@ -8,7 +8,7 @@ RequestLimits는 요청 하나에 하나씩 만든다. 상한은 RuleSnapshot에
 여러 스레드나 여러 프로세스(파드)에서 같은 객체를 쓰는 경우는 검증하지 않았고 지원하지 않는다.
 """
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from itertools import count
 
 from app.safety.harness.context import CheckResult, HarnessContext, Outcome
@@ -28,6 +28,18 @@ class ModelCallPermit:
     call_no: int
     reserved_tokens: int
     owner: object = field(repr=False, compare=False)
+
+
+@dataclass(frozen=True)
+class CallUsage:
+    """모델 호출 한 건의 예약과 정산 결과. status: open(정산 전) | settled | failed. 사용량 None은 미확인."""
+
+    call_no: int
+    purpose: str
+    reserved: int
+    status: str = "open"
+    input_tokens: int | None = None
+    output_tokens: int | None = None
 
 
 class RequestLimits:
@@ -53,6 +65,14 @@ class RequestLimits:
         self._reserved: dict[int, int] = {}
         self._call_numbers = count(1)
         self.blocked_by: CheckResult | None = None
+        # 첫 차단의 원인. "limit_exceeded"(규칙 위반) 또는 "usage_unknown"(사용량 확인 실패, 규칙 위반이 아님)
+        self.block_cause: str | None = None
+        self._calls: dict[int, CallUsage] = {}
+
+    @property
+    def calls(self) -> tuple["CallUsage", ...]:
+        """호출별 예약·사용량 기록(측정용). 원문은 담지 않는다."""
+        return tuple(self._calls.values())
 
     @property
     def total_tokens(self) -> int:
@@ -77,7 +97,9 @@ class RequestLimits:
         self.steps += 1
         return self._pass(rule)
 
-    def before_model(self, estimated_input_tokens: int, max_output_tokens: int) -> tuple[CheckResult, ModelCallPermit | None]:
+    def before_model(
+        self, estimated_input_tokens: int, max_output_tokens: int, *, purpose: str = "model",
+    ) -> tuple[CheckResult, ModelCallPermit | None]:
         """LIM-TOKEN-01 호출 전 검사. 통과하면 permit을 돌려주고 예상치를 예약한다.
 
         예약분은 total_tokens에 더하지 않는다. 확정 사용량은 after_model에서만 더한다.
@@ -87,13 +109,14 @@ class RequestLimits:
         if self.blocked_by:
             return self.blocked_by, None
         if not self.usage_known:
-            return self._block(rule, "이전 모델 호출의 사용량을 확인할 수 없어 추가 호출을 막음"), None
+            return self._block(rule, "이전 모델 호출의 사용량을 확인할 수 없어 추가 호출을 막음", "usage_unknown"), None
         planned = self.total_tokens + sum(self._reserved.values()) + need
         if rule.enabled and planned > rule.threshold_value:
             reason = f"요청 토큰 예산 부족 (사용 {self.total_tokens} + 예약 {sum(self._reserved.values())} + 예상 {need} > 상한 {rule.threshold_value})"
             return self._block(rule, reason), None
         call_no = next(self._call_numbers)
         self._reserved[call_no] = need
+        self._calls[call_no] = CallUsage(call_no, str(purpose), need)
         self.llm_calls += 1
         return self._pass(rule), ModelCallPermit(call_no, need, self)
 
@@ -120,12 +143,17 @@ class RequestLimits:
         used_in = None if input_tokens is None else _tokens("input_tokens", input_tokens)
         used_out = None if output_tokens is None else _tokens("output_tokens", output_tokens)
         del self._reserved[permit.call_no]
+        failed = unknown_reason.startswith("실패한")
+        self._calls[permit.call_no] = replace(
+            self._calls[permit.call_no], status="failed" if failed else "settled",
+            input_tokens=used_in, output_tokens=used_out,
+        )
         # 확인된 쪽은 보존한다. 하나라도 모르면 total_tokens는 하한값이 되고 추가 실행을 막는다.
         self.input_tokens += used_in or 0
         self.output_tokens += used_out or 0
         if used_in is None or used_out is None:
             self.usage_known = False
-            return self._block(rule, unknown_reason)
+            return self._block(rule, unknown_reason, "usage_unknown")
         if self.blocked_by:
             return self.blocked_by
         if rule.enabled and self.total_tokens > rule.threshold_value:
@@ -135,10 +163,11 @@ class RequestLimits:
     def _pass(self, rule) -> CheckResult:
         return CheckResult(rule.rule_id, rule.version, rule.stage, Outcome.PASSED)
 
-    def _block(self, rule, reason: str) -> CheckResult:
+    def _block(self, rule, reason: str, cause: str = "limit_exceeded") -> CheckResult:
         # 첫 차단 사유를 유지한다
         if self.blocked_by is None:
             self.blocked_by = CheckResult(rule.rule_id, rule.version, rule.stage, Outcome.BLOCKED, reason=reason)
+            self.block_cause = cause
         return self.blocked_by
 
 

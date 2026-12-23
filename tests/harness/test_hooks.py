@@ -171,7 +171,9 @@ def test_input_policy_slot_blocks_and_fails_closed():
     blocked = hooks(input_policy=lambda ctx, text: PolicyDecision(False, "exam_answer_request"))
     with pytest.raises(HarnessBlocked) as err:
         blocked.check_input("정답 알려줘")
-    assert "exam_answer_request" in err.value.block.reason and blocked.event is None
+    # PRE-SEC-01(2026-12-22 확정): 입력 정책의 차단은 규칙 위반 이벤트로 남고 신고할 수 있다
+    assert "exam_answer_request" in err.value.block.reason
+    assert blocked.event is not None and blocked.event.rule_id == "PRE-SEC-01"
     for policy in (lambda c, t: PolicyDecision(None), lambda c, t: 1 / 0):
         with pytest.raises(HarnessBlocked):
             hooks(input_policy=policy).check_input("질문")
