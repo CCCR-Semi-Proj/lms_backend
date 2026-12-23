@@ -3,7 +3,7 @@ from hashlib import sha256
 from secrets import token_hex
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Path, Query, Request
+from fastapi import APIRouter, Body, Depends, Path, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from psycopg.types.json import Jsonb
@@ -30,6 +30,7 @@ from app.backend.admin.schemas import (
     HarnessRuleVersion,
     ImportResult,
     ImportSections,
+    QuestionInput,
     ModelSettings,
     RegisterContent,
     RolePermission,
@@ -59,7 +60,9 @@ class ContentRoute(ApiRoute):
             try:
                 return await handler(request)
             except RequestValidationError as exc:
-                if self.path.endswith("/sections:import"):
+                if self.path.endswith("/questions:import"):
+                    error = ApiError(400, "INVALID_QUESTION", "?? ??? ?? ??? ?????.")
+                elif self.path.endswith("/sections:import"):
                     error = ApiError(400, "INVALID_SECTION", "섹션의 키, 제목, 종류 및 본문을 확인하세요.")
                 elif self.path.endswith("/users/{user_id}") or (self.path.endswith("/users") and request.method == "POST"):
                     error = ApiError(400, "INVALID_USER", "계정 역할, 활성 상태 및 과목 목록을 확인하세요.")
@@ -487,3 +490,29 @@ def import_sections(unit_id: str, body: ImportSections, admin: Admin, db: AuthDa
         {"sections": before}, {"sections": after, **result.model_dump()},
     )
     return result
+
+
+@router.post("/units/{unit_id}/questions:import", response_model=ImportResult)
+def import_questions(unit_id: str, body: Annotated[list[QuestionInput], Body(min_length=1)], admin: Admin, db: AuthDatabase, request: Request):
+    ids = [item.question_id for item in body]
+    if len(ids) != len(set(ids)):
+        raise ApiError(400, "DUPLICATE_QUESTION_ID", "?? ID? ???????.")
+    with db.transaction():
+        if db.execute("SELECT 1 FROM units WHERE unit_id = %s FOR NO KEY UPDATE", (unit_id,)).fetchone() is None:
+            raise ApiError(404, "NOT_FOUND", "??? ????.")
+        for item in body:
+            inserted = db.execute(
+                """INSERT INTO questions (question_id, unit_id, question_type, prompt, difficulty, is_active,
+                    max_score, explanation, private_grading_material, choices, correct_choice, rubric, source_refs)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (question_id) DO NOTHING RETURNING question_id""",
+                (item.question_id, unit_id, item.question_type, item.prompt, item.difficulty, item.is_active,
+                 item.max_score, item.explanation, Jsonb(item.private_grading_material) if item.private_grading_material is not None else None,
+                 Jsonb(item.choices) if item.choices is not None else None, item.correct_choice,
+                 Jsonb(item.rubric) if item.rubric is not None else None, Jsonb(item.source_refs)),
+            ).fetchone()
+            if inserted is None:
+                raise ApiError(409, "QUESTION_ID_EXISTS", f"?? ???? ?? ID???: {item.question_id}")
+        audit_change(db, admin, request, "question.import", unit_id, None, {"questionIds": ids, "created": len(ids)})
+    db.commit()
+    return ImportResult(created=len(ids), updated=0)
