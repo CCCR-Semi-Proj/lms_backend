@@ -23,7 +23,13 @@ from app.safety.harness.hooks import (
 )
 from app.safety.harness.metering import GuardMeter, GuardMeterError
 from app.safety.harness.output_checks import ExamQuestionFacts, SemanticVerdict
-from app.safety.harness.rules import INITIAL_RULE_VERSIONS, MandatoryRuleError, RuleConfigError, RuleId, RuleSnapshot
+from app.safety.harness.rules import (
+    INITIAL_RULE_VERSIONS,
+    MandatoryRuleError,
+    RuleConfigError,
+    RuleId,
+    RuleSnapshot,
+)
 
 ALLOW = '{"allowed": true, "code": "ok"}'
 SAFE_JSON = '{"safe": true, "category": "ok"}'
@@ -389,3 +395,44 @@ def test_approved_rerun_is_not_charged_to_the_learner_daily_limit():
     assert err.value.block.rule_id == "LIM-TOKEN-01"
     with pytest.raises(TypeError):  # 학습자 사용량을 넘겨 섞어 쓸 수 없다
         ApprovedRerunHooks(study_ctx(), snapshot(), tool_policies=(), daily_usage=DailyUsage(0, 1), exemption=exemption(CT_Q))
+
+
+# ---------- 인용 재검사 구간 ----------
+
+
+def checked_hooks(limit=4000, usage=(50, 5)):
+    """출력 검사를 통과한 요청과, 그 요청 예산에 묶인 검사 모델."""
+    meter = GuardMeter(lambda prompt: 100)
+    hooks = HarnessHooks(
+        study_ctx(), snapshot(limit), tool_policies=(), daily_usage=DailyUsage(1_000, 50_000),
+        semantic_checker=lambda text: SemanticVerdict(True), input_policy=lambda ctx, message: PolicyDecision(True),
+    )
+    meter.bind(hooks)
+    hooks.check_input("라우팅 테이블이 무엇인가요?")
+    return hooks, meter.wrap(FakeAux(SAFE_JSON, usage=usage))
+
+
+def test_citation_check_spends_the_same_request_budget():
+    hooks, model = checked_hooks()
+    hooks.check_output("경로 규칙입니다.")
+    with hooks.citation_check():
+        model.complete(prompt="p", max_output_tokens=10)
+    assert (hooks.limits.llm_calls, hooks.limits.total_tokens, hooks.block) == (1, 55, None)
+    with pytest.raises(HookOrderError):  # 구간 밖에서는 여전히 부를 수 없다
+        model.complete(prompt="p", max_output_tokens=10)
+
+
+def test_citation_check_before_the_output_check_is_an_order_error():
+    hooks, _ = checked_hooks()
+    with pytest.raises(HookOrderError), hooks.citation_check():
+        pass
+
+
+@pytest.mark.parametrize("limit, usage, source, has_event", [(4000, (None, None), "usage_unknown", False), (105, (50, 5), "limit", True)])
+def test_block_inside_the_citation_check_is_raised_on_exit(limit, usage, source, has_event):
+    hooks, model = checked_hooks(limit, usage)
+    hooks.check_output("경로 규칙입니다.")
+    # 안쪽 raises처럼 검사기가 예외를 삼켜도 구간을 나갈 때 다시 알린다
+    with pytest.raises(HarnessBlocked) as caught, hooks.citation_check(), pytest.raises(HarnessBlocked):
+        model.complete(prompt="p", max_output_tokens=10)
+    assert caught.value.block.source == source and (hooks.event is not None) is has_event

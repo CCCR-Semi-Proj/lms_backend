@@ -12,12 +12,13 @@ AI 실행 쪽은 요청마다 HarnessHooks를 하나 만들고 다음 순서로 
 - HarnessHooks는 1회용 예외를 받지 않는다. 강사가 오탐으로 확정한 재실행만 ApprovedRerunHooks로 예외를 넘긴다.
   필수 규칙은 넣을 수 없고, 예외 가능 범위는 output_checks와 같다(현재 POST-SEC-02). 예외 소비 기록은 호출한 쪽이 한다.
 - 입력 정책·출력 검사기가 모델을 부르면 before_guard_model / after_guard_model / fail_guard_model로
-  같은 요청의 LIM-TOKEN-01 예산을 쓴다. 검사 단계(check_input, check_output) 안에서만 부를 수 있다.
+  같은 요청의 LIM-TOKEN-01 예산을 쓴다. 검사 단계(check_input, check_output, citation_check) 안에서만 부를 수 있다.
 """
 
 import hashlib
 import uuid
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -25,7 +26,12 @@ from enum import StrEnum
 from app.safety.harness import input_checks, output_checks
 from app.safety.harness.context import CheckResult, Feature, HarnessContext, Outcome
 from app.safety.harness.limits import ModelCallPermit, RequestLimits, check_daily_usage
-from app.safety.harness.output_checks import ExamQuestionFacts, ExamSemanticChecker, SemanticChecker, _exemptions
+from app.safety.harness.output_checks import (
+    ExamQuestionFacts,
+    ExamSemanticChecker,
+    SemanticChecker,
+    _exemptions,
+)
 from app.safety.harness.rules import RuleId, RuleSnapshot
 
 # ---------- 차단과 이벤트 ----------
@@ -189,7 +195,7 @@ class HarnessHooks:
         self._names = tuple(registered_names)
         self._input_policy = input_policy
         self._exempted: tuple[str, ...] = ()  # ApprovedRerunHooks만 채운다
-        self._guard_phase: str | None = None  # 검사기가 모델을 부를 수 있는 구간: "input" | "output"
+        self._guard_phase: str | None = None  # 검사기가 모델을 부를 수 있는 구간: "input" | "output" | "citation"
         self._clock = clock
         self._new_id = new_id
         self._state = _State.NEW
@@ -456,6 +462,26 @@ class HarnessHooks:
                 raise self._from_result("output", blocked)
             raise self._stop(HookBlock("output", "공개 가능한 답변 없음"))
         return out.public_answer
+
+    @contextmanager
+    def citation_check(self) -> Iterator[None]:
+        """출력 검사를 통과한 답변을 인용과 함께 다시 검사하는 구간. 이 안의 검사기 호출도 같은 요청 예산을 쓴다.
+
+        구간을 나갈 때 토큰 상한이나 사용량 미확인으로 막혔으면 HarnessBlocked를 던진다. 그러면 이미 통과한 답변도 공개하지 않는다.
+        """
+        if self.block is not None:
+            raise HarnessBlocked(self.block)
+        if self._state is not _State.FINISHED:
+            raise self._stop(HookBlock("order", "출력 검사 전에 인용 검사 호출"), HookOrderError)
+        self._guard_phase = "citation"
+        try:
+            yield
+        finally:
+            self._guard_phase = None
+        if self.block is not None:
+            raise HarnessBlocked(self.block)
+        if self.limits.open_calls:
+            raise self._stop(HookBlock("output", "정산되지 않은 검사 모델 호출이 있어 공개할 수 없음"))
 
 
 def missing_checkers(
