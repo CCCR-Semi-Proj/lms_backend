@@ -9,6 +9,7 @@ import logging
 from collections.abc import Callable, Sequence
 from typing import Any
 
+from app.ai.litellm_gateway import model_route
 from app.ai.tutor.litellm_aux import unwrap_json
 from app.ai.tutor.ports import Chunk, LLMReply
 from app.tracing import record_tokens, span
@@ -30,7 +31,7 @@ class LiteLLMTutorModel:
             completion = litellm.completion
         with span("llm.completion", **{"gen_ai.request.model": self.model}) as current:
             response = completion(
-                model=self.model,
+                **model_route(self.model),
                 messages=[{"role": "user", "content": prompt}],
                 max_completion_tokens=max_output_tokens,
                 response_format={"type": "json_object"},
