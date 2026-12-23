@@ -2,7 +2,7 @@
 
 AI 기능마다 따로 있던 "기능별 모델 조회 → 호출 → 사용량 기록"을 한 곳에 모았다.
 오탐 판정(`app/ai/fp_judge/graph.py`)은 이 모듈을 쓴다. 이의신청 그래프는 기존 `app.ai.hitl.feature_model`·`record_usage`를 그대로 부르고, 그 두 함수가 이 모듈을 쓴다(호출부와 동작은 바꾸지 않았다).
-튜터(`app/ai/tutor/runtime.py`의 `_feature_model`, `_record_usage`, `MeteredTutorModel`, `MeteredAuxModel`)와 채점·출제 호출부는 **바꾸지 않았다.** 각 담당자가 아래 예시로 옮길 수 있다.
+튜터(`app/ai/tutor/runtime.py`의 `MeteredTutorModel`, `MeteredAuxModel`)도 이 모듈을 쓰며, 아래 3절의 검사기 계량과 `docs/harness-integration-plan.md` 2-1·2-2를 연결했다. 채점·출제 호출부는 **바꾸지 않았다.**
 튜터 의존성 공통 조립, 인용 재검사 예외 인자, 워커·시험 제출 연결은 `docs/harness-integration-plan.md` 2~3절에 있다.
 
 ## 1. 구성
