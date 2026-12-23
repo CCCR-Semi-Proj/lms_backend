@@ -20,22 +20,23 @@ Status = Literal["answered", "not_found", "blocked"]
 class TutorConfig:
     """튜터 동작 설정. 값은 시작값이며 평가(AI-04~06)로 조정한다.
 
-    LIM-TOKEN-01(요청당 토큰 상한) 안에 답변 호출, 질문 재작성, 근거 재정렬의 토큰이 모두 들어가야 한다.
-    재정렬은 후보 20개를 입력으로 받아 입력이 가장 크다(약 3,200토큰). 질문 재작성과 재정렬을 켜려면
-    상한을 8,000 이상으로 둔다.
+    토큰 제한은 모델 호출마다 둔다(출력 상한, 근거·재정렬 입력 예산). 출력 상한은 정상 답변이 잘리지 않게 넉넉히 둔다.
+    LIM-TOKEN-01(요청당 토큰 상한)을 켜 두면 호출 전에 출력 상한까지 예약하므로 긴 자료에서 차단될 수 있다(#138).
     """
 
     top_k: int = 6
     keyword_search: bool = False  # True면 벡터 검색에 키워드 검색을 더해 순위를 합친다(검색기가 정한 순서를 그대로 쓴다)
     min_score: float = 0.0  # 키워드 검색을 켜면: 가장 높은 벡터 점수가 이보다 낮을 때 근거 없음. 끄면: 이보다 낮은 청크를 뺀다
     context_token_budget: int = 1000  # 모델에 주는 근거 본문의 총 토큰 수 상한
-    max_output_tokens: int = 500
+    max_output_tokens: int = 2000
+    guard_max_output_tokens: int = 1000  # 입력 정책, 안전성, 시험 정답 검사기
     token_margin: float = 0.15  # 호출 전 입력 토큰 추정에 더하는 비율
     rewrite: bool = False  # 질문을 검색용 문장으로 바꿔 원래 질문과 함께 검색한다(모델이 설정돼 있을 때만 동작)
     rerank: bool = False  # 검색 후보를 모델이 다시 정렬해 top_k개만 전달한다(모델이 설정돼 있을 때만 동작)
     rerank_candidates: int = 20  # 재정렬에 넘기는 후보 수
-    rewrite_max_output_tokens: int = 120
-    rerank_max_output_tokens: int = 600  # 추론 모델은 추론 토큰이 포함되므로 너무 작으면 응답이 잘린다
+    rerank_input_token_budget: int = 6000  # 재정렬에 넣는 후보 본문의 총 토큰 수. 넘으면 뒤 후보부터 뺀다
+    rewrite_max_output_tokens: int = 300
+    rerank_max_output_tokens: int = 1000  # 추론 모델은 추론 토큰이 포함되므로 너무 작으면 응답이 잘린다
     rerank_effort: str | None = "low"  # 추론 모델의 추론 강도. None이면 지정하지 않는다
 
 

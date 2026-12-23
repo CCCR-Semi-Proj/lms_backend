@@ -56,3 +56,17 @@ def test_service_runtime_uses_the_configured_model_name(monkeypatch):
 def test_reads_json_wrapped_in_a_code_block():
     reply, _ = call('```json\n{"answer": "답", "cited_chunk_ids": ["d:1:1"]}\n```')
     assert (reply.answer, reply.cited_chunk_ids) == ("답", ("d:1:1",))
+
+
+@pytest.mark.parametrize("content, finish_reason, truncated", [
+    ('{"answer": "잘림', "length", True),
+    ('{"answer": "a", "cited_chunk_ids": []}', "length", False),  # 상한에 걸려도 온전하면 그대로 쓴다
+    ('{"answer": "잘림', "stop", False),
+])
+def test_only_an_unreadable_reply_at_the_output_limit_counts_as_truncated(content, finish_reason, truncated):
+    reply_body = response(content)
+    reply_body.choices[0].finish_reason = finish_reason
+    reply = LiteLLMTutorModel("some-model", completion_fn=lambda **params: reply_body).generate(
+        prompt="PROMPT", question="q", chunks=[], max_output_tokens=500,
+    )
+    assert reply.truncated is truncated

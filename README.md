@@ -254,6 +254,13 @@ AWS에서는 `content_worker` 대신 Lambda(`app/ai/rag/lambda_handler.py`, `Doc
 | `LMS_RERANK` | `true` |
 | `LMS_RERANK_CANDIDATES` | 20 (`LMS_RETRIEVAL_TOP_K` 이상) |
 | `LMS_RERANK_EFFORT` | `low` (`none`, `minimal`, `low`, `medium`, `high`) |
+| `LMS_RERANK_INPUT_TOKEN_BUDGET` | 6000 (재정렬 후보 본문. 넘으면 뒤 후보부터 뺌) |
+| `LMS_ANSWER_MAX_OUTPUT_TOKENS` | 2000 (답변 생성) |
+| `LMS_RERANK_MAX_OUTPUT_TOKENS` | 1000 |
+| `LMS_GUARD_MAX_OUTPUT_TOKENS` | 1000 (입력 정책·안전성·시험 검사) |
+| `LMS_REWRITE_MAX_OUTPUT_TOKENS` | 300 |
+
+토큰 제한은 모델 호출마다 둡니다. 하네스의 요청당 토큰 상한(`LIM-TOKEN-01`)은 호출 전에 출력 상한까지 예약하므로, 위 기본값에서는 관리자 화면에서 끄거나 크게 올려야 정상 질문이 차단되지 않습니다.
 
 `LMS_RETRIEVAL_KEYWORD`가 켜져 있으면 벡터 검색과 키워드 검색(PostgreSQL `tsvector`, 한국어는 글자 2-gram)의 순위를 RRF로 합칩니다. 이때 `LMS_RETRIEVAL_MIN_SCORE`는 청크별이 아니라 질문 단위로 적용됩니다(가장 높은 벡터 점수가 기준보다 낮으면 근거 없음). 키워드 검색은 마이그레이션 `0005`가 만드는 `document_chunks.search_vec`(생성 컬럼)와 GIN 인덱스를 씁니다. 기존 문서도 마이그레이션으로 채워지므로 재처리는 필요 없습니다.
 

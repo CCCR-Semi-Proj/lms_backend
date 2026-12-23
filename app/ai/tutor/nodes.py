@@ -170,6 +170,8 @@ class TutorNodes:
             return {}
         self._hooks.before_step()
         cfg = self._deps.config
+        # 자료가 길어도 입력이 예산을 넘지 않게 뒤 후보부터 뺀다(차단하지 않는다)
+        chunks = select_ranked_context(chunks, top_k=len(chunks), token_budget=cfg.rerank_input_token_budget)
         prompt = build_rerank_prompt(state["safe_message"], chunks, cfg.top_k)
         reply = self._aux_call(reranker, prompt, cfg.rerank_max_output_tokens)
         order = parse_ranking(reply.text, len(chunks))

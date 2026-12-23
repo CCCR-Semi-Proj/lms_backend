@@ -321,6 +321,12 @@ class MeteredTutorModel:
             "model": model_id, "inputTokens": input_tokens, "outputTokens": output_tokens,
             "latencyMs": latency_ms, "costUsd": float(cost) if cost is not None else None,
         }
+        if reply.truncated:
+            # 사용량을 남긴 뒤 올린다. 잘린 답은 '근거 없음'이 아니라 장애다
+            logging.getLogger(__name__).error(
+                "tutor answer truncated at %d output tokens (LMS_ANSWER_MAX_OUTPUT_TOKENS)", max_output_tokens,
+            )
+            raise TutorModelError("Tutor answer was truncated")
         return reply
 
 
@@ -364,10 +370,11 @@ def with_llm_guards(db: Connection, ctx: HarnessContext, runtime: TutorRuntime) 
         return runtime, []
     model = MeteredAuxModel(db, ctx, runtime, "tutor", json_output=True)
     failures: list[str] = []
+    limit = runtime.config.guard_max_output_tokens
     guarded = replace(
         runtime,
-        input_policy=runtime.input_policy or llm_input_policy(model, lambda: failures.append("input_policy")),
-        semantic_checker=runtime.semantic_checker or llm_semantic_checker(model, lambda: failures.append("safety")),
-        exam_semantic_checker=runtime.exam_semantic_checker or llm_exam_checker(model, lambda: failures.append("exam")),
+        input_policy=runtime.input_policy or llm_input_policy(model, lambda: failures.append("input_policy"), limit),
+        semantic_checker=runtime.semantic_checker or llm_semantic_checker(model, lambda: failures.append("safety"), limit),
+        exam_semantic_checker=runtime.exam_semantic_checker or llm_exam_checker(model, lambda: failures.append("exam"), limit),
     )
     return guarded, failures

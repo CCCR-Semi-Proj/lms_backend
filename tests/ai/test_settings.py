@@ -9,7 +9,7 @@ from app.backend.admin import content_worker
 
 NAMES = ["LMS_EMBEDDING_MODEL", "LMS_CHUNK_MAX_CHARS", "LMS_CHUNK_OVERLAP_CHARS", "LMS_RETRIEVAL_TOP_K",
          "LMS_CONTEXT_TOKEN_BUDGET", "LMS_RETRIEVAL_MIN_SCORE", "LMS_RETRIEVAL_KEYWORD",
-         "LMS_QUERY_REWRITE", "LMS_RERANK", "LMS_RERANK_CANDIDATES", "LMS_RERANK_EFFORT"]
+         "LMS_QUERY_REWRITE", "LMS_RERANK", "LMS_RERANK_CANDIDATES", "LMS_RERANK_EFFORT", *settings.TOKEN_LIMITS]
 
 
 @pytest.fixture(autouse=True)
@@ -126,4 +126,18 @@ def test_rewrite_and_rerank_defaults_and_overrides(monkeypatch):
 def test_bad_rerank_settings_are_rejected(monkeypatch, name, value):
     monkeypatch.setenv(name, value)
     with pytest.raises(settings.SettingsError):
+        settings.load_tutor_config()
+
+
+def test_token_limits_per_model_call_come_from_the_environment(monkeypatch):
+    config = settings.load_tutor_config()
+    assert [getattr(config, field) for field in settings.TOKEN_LIMITS.values()] == [6000, 2000, 1000, 1000, 300]
+
+    for number, name in enumerate(settings.TOKEN_LIMITS, start=1):
+        monkeypatch.setenv(name, str(number * 111))
+    config = settings.load_tutor_config()
+    assert [getattr(config, field) for field in settings.TOKEN_LIMITS.values()] == [111, 222, 333, 444, 555]
+
+    monkeypatch.setenv("LMS_ANSWER_MAX_OUTPUT_TOKENS", "0")
+    with pytest.raises(settings.SettingsError, match="LMS_ANSWER_MAX_OUTPUT_TOKENS"):
         settings.load_tutor_config()

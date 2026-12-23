@@ -261,3 +261,18 @@ def test_aux_model_does_not_pick_a_verdict_from_ambiguous_text(content):
 def test_aux_model_keeps_code_blocks_in_plain_text():
     reply = LiteLLMAuxModel("m", completion_fn=Capture("```\n글\n```")).complete(prompt="p", max_output_tokens=5)
     assert reply.text == "```\n글\n```"
+
+
+def test_rerank_input_is_cut_to_its_budget_instead_of_blocking():
+    long_chunks = [chunk(n, "라우트 테이블은 서브넷의 경로를 정한다 " * 30) for n in range(20)]
+    reranker = FakeAux('{"ranked": [1]}')
+    deps = make(
+        reranker=reranker, retriever=FakeRetriever(long_chunks),
+        config=TutorConfig(top_k=2, rerank_input_token_budget=1000),
+    )[0]
+
+    result = run_tutor(TutorRequest("라우트 테이블 경로", ctx()), deps)
+
+    assert result.status == "answered"
+    prompt = reranker.calls[0]["prompt"]
+    assert "[1] " in prompt and "[20] " not in prompt

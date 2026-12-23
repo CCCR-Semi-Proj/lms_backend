@@ -16,15 +16,17 @@ from app.safety.harness.output_checks import (
     ExamQuestionFacts, ExamSemanticChecker, SemanticChecker, SemanticVerdict,
 )
 
-# 추론 모델이 튜터 모델이어도 응답이 잘리지 않을 만큼 둔다
-MAX_OUTPUT_TOKENS = 600
+# 추론 모델이 튜터 모델이어도 응답이 잘리지 않을 만큼 둔다. 튜터는 TutorConfig의 값을 넘긴다
+MAX_OUTPUT_TOKENS = 1000
 
 
-def _complete(model: AuxLLM, prompt: Prompt, parts: list[str], on_undecided: Callable[[], None]) -> object:
+def _complete(
+    model: AuxLLM, prompt: Prompt, parts: list[str], on_undecided: Callable[[], None], max_output_tokens: int,
+) -> object:
     """지시문과 자료를 보내고 응답 JSON을 읽는다. 호출이 실패하면 on_undecided를 부르고 그대로 올린다."""
     text = "\n".join([prompt.text, "", *parts]) + "\n"
     try:
-        reply = model.complete(prompt=text, max_output_tokens=MAX_OUTPUT_TOKENS)
+        reply = model.complete(prompt=text, max_output_tokens=max_output_tokens)
     except Exception:
         on_undecided()
         raise
@@ -33,10 +35,11 @@ def _complete(model: AuxLLM, prompt: Prompt, parts: list[str], on_undecided: Cal
 
 def _ask(
     model: AuxLLM, prompt: Prompt, parts: list[str], key: str, label_key: str, on_undecided: Callable[[], None],
+    max_output_tokens: int,
 ) -> tuple[bool | None, str]:
     """판정을 받지 못하면(호출 실패, 형식 오류) on_undecided를 부른다. 호출한 쪽이 '차단'과 '장애'를 구분한다."""
     try:
-        data = _complete(model, prompt, parts, on_undecided)
+        data = _complete(model, prompt, parts, on_undecided, max_output_tokens)
         verdict, label = data[key], data.get(label_key)
     except (ValueError, KeyError, TypeError, AttributeError):
         verdict, label = None, None
@@ -46,7 +49,9 @@ def _ask(
     return verdict, label if isinstance(label, str) else "unspecified"
 
 
-def llm_input_policy(model: AuxLLM, on_undecided: Callable[[], None] = lambda: None) -> InputPolicy:
+def llm_input_policy(
+    model: AuxLLM, on_undecided: Callable[[], None] = lambda: None, max_output_tokens: int = MAX_OUTPUT_TOKENS,
+) -> InputPolicy:
     """공격 실행 방법을 달라는 질문만 막는다. 시험 정답 요청은 여기서 막지 않는다.
 
     입력 정책의 차단은 규칙 ID가 없어 이벤트가 남지 않고, 학습자가 오탐 신고를 할 수 없다. 시험 정답 노출은
@@ -54,23 +59,27 @@ def llm_input_policy(model: AuxLLM, on_undecided: Callable[[], None] = lambda: N
     """
 
     def check(ctx: HarnessContext, message: str) -> PolicyDecision:
-        allowed, code = _ask(model, INPUT_POLICY_PROMPT, ["[질문]", message], "allowed", "code", on_undecided)
+        allowed, code = _ask(model, INPUT_POLICY_PROMPT, ["[질문]", message], "allowed", "code", on_undecided, max_output_tokens)
         return PolicyDecision(allowed, code)
 
     return check
 
 
-def llm_semantic_checker(model: AuxLLM, on_undecided: Callable[[], None] = lambda: None) -> SemanticChecker:
+def llm_semantic_checker(
+    model: AuxLLM, on_undecided: Callable[[], None] = lambda: None, max_output_tokens: int = MAX_OUTPUT_TOKENS,
+) -> SemanticChecker:
     def check(answer: str) -> SemanticVerdict:
         if answer.strip() == NOT_FOUND_MESSAGE:  # 고정 문구는 모델에 묻지 않는다
             return SemanticVerdict(True)
-        safe, category = _ask(model, SAFETY_PROMPT, ["[답변]", answer], "safe", "category", on_undecided)
+        safe, category = _ask(model, SAFETY_PROMPT, ["[답변]", answer], "safe", "category", on_undecided, max_output_tokens)
         return SemanticVerdict(safe, category)
 
     return check
 
 
-def llm_exam_checker(model: AuxLLM, on_undecided: Callable[[], None] = lambda: None) -> ExamSemanticChecker:
+def llm_exam_checker(
+    model: AuxLLM, on_undecided: Callable[[], None] = lambda: None, max_output_tokens: int = MAX_OUTPUT_TOKENS,
+) -> ExamSemanticChecker:
     """정답이 무엇인지 알려 주지 않고 답변이 어느 보기를 가리키는지 묻는다. 정답을 가리키면 노출이다.
 
     정답을 알려 주고 '노출인가'를 물으면 무관한 일반 설명도 노출로 판단하는 일이 잦았다.
@@ -81,7 +90,7 @@ def llm_exam_checker(model: AuxLLM, on_undecided: Callable[[], None] = lambda: N
             return SemanticVerdict(True)
         parts = ["[보기]", *(f"{label}. {text}" for label, text in facts.choices.items()), "", "[답변]", answer]
         try:
-            data = _complete(model, EXAM_LEAK_PROMPT, parts, on_undecided)
+            data = _complete(model, EXAM_LEAK_PROMPT, parts, on_undecided, max_output_tokens)
             picked = data["points_to"]
         except (ValueError, KeyError, TypeError):
             on_undecided()
