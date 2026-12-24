@@ -92,6 +92,24 @@ uv run python -m app.ai.eval.tutor_run --cases eval_data/private/cases-heldout.j
 - 인사·진도·범위 밖 안내만 보낸 것은 답하지 않은 것으로 센다. 정답(`correct`·`partial`·`incorrect`)과 근거 충실도는 `--judge-model`의 판정이며 사람이 확인한 값이 아니다.
 - 응답 시간은 `--workers`(기본 4)만큼 동시에 보낸 상태에서 잰다.
 
+#### RAGAS 채점
+
+`tutor_run`이 만든 결과 파일을 RAGAS 지표(Faithfulness, Answer Relevancy, Context Precision, Context Recall, Answer Correctness)로 채점한다. OpenAI 키(`.env`의 `OPENAI_API_KEY`)만 쓰며 튜터를 다시 실행하지 않는다.
+
+```bash
+uv run --script app/ai/eval/ragas_run.py \
+  --results eval_data/private/tutor-eval.json \
+  --references eval_data/private/references-heldout.jsonl \
+  --out eval_data/private/ragas.json
+```
+
+- `ragas`는 서비스 의존성과 버전이 충돌해(`jiter`가 내려간다) 프로젝트 의존성에 넣지 않았다. 위 명령이 `ragas_run.py.lock`에 고정한 버전으로 별도 환경을 만든다.
+- 실패한 문제만 다시 돌렸다면 `--results`에 파일을 여러 개 준다. 답변 모델이 같아야 한다.
+- 모범 답안은 `{"id": "h01", "reference_answer": "..."}` 형식의 JSONL이다. 교재에 근거하므로 `eval_data/private/`에 둔다. 현재 답안은 AI가 작성했고 사람이 검토하지 않았다.
+- 점수는 근거를 받아 답한 문제만 잰다. 못 찾음과 오류는 점수에 들어가지 않으므로 `answered / answerable`, `errors`를 함께 비교한다.
+- 질문, 답변, 근거가 OpenAI로 전송된다. 결과 파일에는 문제 ID와 점수만 남는다.
+- 채점 모델(`--judge-model`, 기본 `gpt-5.4-mini`)의 판정이라 같은 입력에도 점수가 조금 달라진다. RAGAS의 판정 프롬프트는 영어 기본값을 쓰며 사람 채점과 비교하지 않았다.
+
 코드에서 직접 부를 수도 있다.
 
 ```python
